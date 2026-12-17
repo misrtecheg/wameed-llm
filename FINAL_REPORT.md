@@ -100,7 +100,7 @@ python .\scripts\serve_openai_api.py
 - **Pretraining data on disk:** `dataset/pretrain_t2t_mini.jsonl` holds `200` samples of the form `{"text": ...}` (`12 KB`), and the Arabic seed corpus in `dataset/wameed_tokenizer.txt` holds `1,000` sentences — both are placeholder-scale.
 - **Tokenizer/model gap:** the checkpoint was trained against the `6400`-entry vocabulary in `model/tokenizer.json`, so the `531`-symbol Arabic tokenizer in `dataset/` cannot be dropped in without retraining the embedding and output layers.
 - **Code health:** 22/22 Python files pass `python -m py_compile`; the README has balanced code fences and no broken relative links; the forbidden-brand scan is clean across the repository.
-- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git; six thematic commits pushed (35 tracked files, no weights or datasets).
+- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git (public, verified by anonymous HTTPS read). Every commit listed in §3 plus the follow-up corrections are on `main` (35 tracked files, no weights or datasets).
 
 ## 6. Next steps / الخطوات التالية
 
