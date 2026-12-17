@@ -2,7 +2,6 @@ datasets==3.6.0
 datasketch==1.6.4
 Flask==3.0.3
 Flask_Cors==4.0.0
-jieba==0.42.1
 jsonlines==4.0.0
 marshmallow==3.22.0
 ngrok==1.4.0
@@ -28,7 +27,6 @@ wandb==0.22.3
 streamlit==1.50.0
 einops==0.8.1
 swanlab==0.9.8
-modelscope==1.37.0
 fastapi==0.120.1
 uvicorn==0.38.0
 # torch==2.6.0

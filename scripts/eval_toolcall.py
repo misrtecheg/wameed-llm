@@ -17,7 +17,7 @@ warnings.filterwarnings('ignore')
 
 TOOLS = [
     {"type": "function", "function": {"name": "calculate_math", "description": "Calculate the result of a math expression, supporting add/subtract/multiply/divide, exponentiation, square root, etc. / حساب نتيجة تعبير رياضي مع دعم الجمع والطرح والضرب والقسمة والأس والجذر التربيعي", "parameters": {"type": "object", "properties": {"expression": {"type": "string", "description": "Math expression, e.g. 123+456, 2**10, sqrt(144) / تعبير رياضي مثل 123+456 و2**10 وsqrt(144)"}}, "required": ["expression"]}}},
-    {"type": "function", "function": {"name": "get_current_time", "description": "Get the current date and time, with optional timezone support / الحصول على التاريخ والوقت الحاليين مع دعم اختيار المنطقة الزمنية", "parameters": {"type": "object", "properties": {"timezone": {"type": "string", "description": "Timezone name, e.g. Asia/Shanghai, America/New_York / اسم المنطقة الزمنية مثل Asia/Shanghai وAmerica/New_York", "default": "Asia/Shanghai"}}, "required": []}}},
+    {"type": "function", "function": {"name": "get_current_time", "description": "Get the current date and time, with optional timezone support / الحصول على التاريخ والوقت الحاليين مع دعم اختيار المنطقة الزمنية", "parameters": {"type": "object", "properties": {"timezone": {"type": "string", "description": "Timezone name, e.g. Asia/Riyadh, America/New_York / اسم المنطقة الزمنية مثل Asia/Riyadh وAmerica/New_York", "default": "Asia/Riyadh"}}, "required": []}}},
     {"type": "function", "function": {"name": "random_number", "description": "Generate a random number within a given range / توليد رقم عشوائي ضمن نطاق محدد", "parameters": {"type": "object", "properties": {"min": {"type": "integer", "description": "Minimum value / القيمة الدنيا", "default": 0}, "max": {"type": "integer", "description": "Maximum value / القيمة القصوى", "default": 100}}, "required": []}}},
     {"type": "function", "function": {"name": "text_length", "description": "Count the characters and words of a text / حساب عدد الأحرف والكلمات في نص", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "Text to count / النص المراد إحصاؤه"}}, "required": ["text"]}}},
     {"type": "function", "function": {"name": "unit_converter", "description": "Convert units, supporting length, weight, temperature, etc. / تحويل الوحدات مع دعم الطول والوزن والحرارة وغيرها", "parameters": {"type": "object", "properties": {"value": {"type": "number", "description": "Value to convert / القيمة المراد تحويلها"}, "from_unit": {"type": "string", "description": "Source unit, e.g. km, miles, kg, pounds, celsius, fahrenheit / الوحدة المصدر مثل km وmiles وkg وpounds وcelsius وfahrenheit"}, "to_unit": {"type": "string", "description": "Target unit / الوحدة الهدف"}}, "required": ["value", "from_unit", "to_unit"]}}},
@@ -28,12 +28,12 @@ TOOLS = [
 
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
-    "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Shanghai")},
+    "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Riyadh")},
     "random_number": lambda args: {"result": random.randint(int(args.get("min", 0)), int(args.get("max", 100)))},
     "text_length": lambda args: {"characters": len(args.get("text", "")), "words": len(args.get("text", "").split())},
     "unit_converter": lambda args: {"result": round(float(args.get("value", 0)) * 0.621371, 2), "from": f"{args.get('value', 0)} {args.get('from_unit', '')}", "to": args.get("to_unit", "")},
     "get_current_weather": lambda args: {"city": args.get("location"), "temperature": "22°C", "humidity": "65%", "condition": "Sunny / مشمس"},
-    "get_exchange_rate": lambda args: {"from": args.get("from_currency", ""), "to": args.get("to_currency", ""), "rate": 7.15},
+    "get_exchange_rate": lambda args: {"from": args.get("from_currency", ""), "to": args.get("to_currency", ""), "rate": 3.75},
     "translate_text": lambda args: {"translated": "hello world"},
 }
 

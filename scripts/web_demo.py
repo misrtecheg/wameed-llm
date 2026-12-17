@@ -75,7 +75,7 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 # Multi-language texts / نصوص متعددة اللغات
 LANG_TEXTS = {
-    'zh': {
+    'ar': {
         'settings': 'Model settings / إعدادات النموذج',
         'history_rounds': 'History rounds / جولات السجل',
         'max_length': 'Max length / أقصى طول',
@@ -105,12 +105,12 @@ LANG_TEXTS = {
 
 def get_text(key):
     lang = st.session_state.get('lang', 'en')
-    return LANG_TEXTS.get(lang, {}).get(key, LANG_TEXTS['zh'].get(key, key))
+    return LANG_TEXTS.get(lang, {}).get(key, LANG_TEXTS['ar'].get(key, key))
 
 # Tool definitions / تعريفات الأدوات
 TOOLS = [
     {"type": "function", "function": {"name": "calculate_math", "description": "Calculate a math expression / حساب تعبير رياضي", "parameters": {"type": "object", "properties": {"expression": {"type": "string", "description": "Math expression / تعبير رياضي"}}, "required": ["expression"]}}},
-    {"type": "function", "function": {"name": "get_current_time", "description": "Get the current time / الحصول على الوقت الحالي", "parameters": {"type": "object", "properties": {"timezone": {"type": "string", "default": "Asia/Shanghai"}}, "required": []}}},
+    {"type": "function", "function": {"name": "get_current_time", "description": "Get the current time / الحصول على الوقت الحالي", "parameters": {"type": "object", "properties": {"timezone": {"type": "string", "default": "Asia/Riyadh"}}, "required": []}}},
     {"type": "function", "function": {"name": "random_number", "description": "Generate a random number / توليد رقم عشوائي", "parameters": {"type": "object", "properties": {"min": {"type": "integer"}, "max": {"type": "integer"}}, "required": ["min", "max"]}}},
     {"type": "function", "function": {"name": "text_length", "description": "Count text length / حساب طول النص", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}},
     {"type": "function", "function": {"name": "unit_converter", "description": "Convert units / تحويل الوحدات", "parameters": {"type": "object", "properties": {"value": {"type": "number"}, "from_unit": {"type": "string"}, "to_unit": {"type": "string"}}, "required": ["value", "from_unit", "to_unit"]}}},
@@ -131,7 +131,7 @@ def execute_tool(tool_name, args):
         if tool_name == 'calculate_math':
             return {"result": safe_math_eval(args.get('expression', '0'))}
         elif tool_name == 'get_current_time':
-            tz = args.get('timezone', 'Asia/Shanghai')
+            tz = args.get('timezone', 'Asia/Riyadh')
             return {"result": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
         elif tool_name == 'random_number':
             return {"result": random.randint(args.get('min', 0), args.get('max', 100))}
@@ -142,7 +142,7 @@ def execute_tool(tool_name, args):
         elif tool_name == 'get_current_weather':
             return {"result": f"{args.get('city', 'Unknown')}: Sunny, 7~10°C / مشمس، 7~10°C"}
         elif tool_name == 'get_exchange_rate':
-            return {"result": f"1 {args.get('from_currency', 'USD')} = 7.2 {args.get('to_currency', 'CNY')}"}
+            return {"result": f"1 {args.get('from_currency', 'USD')} = 3.75 {args.get('to_currency', 'SAR')}"}
         elif tool_name == 'translate_text':
             return {"result": f"[Translated result / نتيجة الترجمة]: hello world"}
         return {"result": "Unknown tool"}
@@ -165,7 +165,7 @@ def process_assistant_content(content, is_streaming=False):
     
     # When streaming with thinking enabled, put the content inside a collapsible block from the start / عند البث مع تفعيل التفكير، ضع المحتوى في كتلة قابلة للطي منذ البداية
     if is_streaming and st.session_state.get('enable_thinking', False) and '</think>' not in content and '<think>' not in content:
-        m = re.search(r'(\n\n(?:我是|您好|你好)[^\n]*)', content)  # Detects Chinese answer-start markers / يكشف بادئات الإجابة الصينية
+        m = re.search(r'(\n\n(?:أنا|نحن|مرحبًا|أهلاً|Hello|Hi |Good )[^\n]*)', content)  # Detects the start of the final answer / يكشف بداية الإجابة النهائية
         if m and m.start(1) > 5:
             i = m.start(1)
             think_part = content[:i]
@@ -255,14 +255,14 @@ if not MODEL_PATHS:
 # Model selection / اختيار النموذج
 selected_model = st.sidebar.selectbox('Model', list(MODEL_PATHS.keys()), index=0)
 model_path = MODEL_PATHS[selected_model][0]
-slogan = f"I am {MODEL_PATHS[selected_model][1]}, how can I help you? / أنا {MODEL_PATHS[selected_model][1]}، كيف يمكنني مساعدتك؟" if st.session_state.get('lang', 'en') == 'zh' else f"I am {MODEL_PATHS[selected_model][1]}, how can I help you?"
+slogan = f"I am {MODEL_PATHS[selected_model][1]}, how can I help you? / أنا {MODEL_PATHS[selected_model][1]}، كيف يمكنني مساعدتك؟" if st.session_state.get('lang', 'en') == 'ar' else f"I am {MODEL_PATHS[selected_model][1]}, how can I help you?"
 
 st.sidebar.markdown('<hr style="margin: 12px 0 16px 0;">', unsafe_allow_html=True)
 
 # Language selection / اختيار اللغة
-lang_options = {'العربية': 'zh', 'English': 'en'}
+lang_options = {'العربية': 'ar', 'English': 'en'}
 current_lang = st.session_state.get('lang', 'en')
-lang_index = 0 if current_lang == 'zh' else 1
+lang_index = 0 if current_lang == 'ar' else 1
 lang_label = st.sidebar.radio('Language / اللغة', list(lang_options.keys()), index=lang_index, horizontal=True)
 if lang_options[lang_label] != current_lang:
     st.session_state.lang = lang_options[lang_label]
@@ -290,12 +290,9 @@ with st.sidebar.expander(get_text('tools')):
         if checked and len(st.session_state.selected_tools) < 4:
             st.session_state.selected_tools.append(name)
 
-image_url = "https://www.modelscope.cn/api/v1/studio//wameed/repo?Revision=master&FilePath=images%2Flogo2.png&View=true"
-
 st.markdown(
     f'<div style="display: flex; flex-direction: column; align-items: center; text-align: center; margin: 0; padding: 0;">'
     '<div style="font-style: italic; font-weight: 900; margin: 0; padding-top: 4px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; width: 100%;">'
-    f'<img src="{image_url}" style="width: 40px; height: 40px; "> '
     f'<span style="font-size: 26px; margin-left: 10px;">{slogan}</span>'
     '</div>'
     f'<span style="color: #bbb; font-style: italic; margin-top: 6px; margin-bottom: 10px;">{get_text("disclaimer")}</span>'

@@ -2,7 +2,7 @@
 
 # WAMEED-LLM — دليل الإعداد (Windows PowerShell)
 
-**Arabic Small Language Model from Scratch — based on the wameed architecture.** / **نموذج لغوي صغير عربي مبني من الصفر — استنادًا إلى بنية wameed.**
+**Arabic Small Language Model from Scratch.** / **نموذج لغوي صغير عربي مبني من الصفر.**
 
 ---
 

@@ -11,11 +11,11 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
     if any(conv.get('tools') for conv in conversations): return conversations
 
     SYSTEM_PROMPTS = [
-        "你是一个知识丰富的AI，尽力为用户提供准确的信息。",
-        "你是wameed，一个小巧但有用的语言模型。",
-        "你是一个专业的AI助手，请提供有价值的回答。",
-        "你是wameed，请尽力帮助用户解决问题。",
-        "你是一个可靠的AI，请给出准确的回答。",
+        "أنت نموذج ذكاء اصطناعي غني بالمعلومات، تبذل قصارى جهدك لتقديم معلومات دقيقة.",
+        "أنت wameed، نموذج لغوي صغير لكنه مفيد.",
+        "أنت مساعد ذكاء اصطناعي محترف، قدّم إجابات قيّمة.",
+        "أنت wameed، ساعد المستخدم على حل المشكلات بأفضل طريقة ممكنة.",
+        "أنت ذكاء اصطناعي موثوق، أعطِ إجابات دقيقة.",
         "You are a helpful AI assistant.",
         "You are wameed, a lightweight intelligent assistant.",
         "You are a friendly chatbot. Please answer the user's questions carefully.",
