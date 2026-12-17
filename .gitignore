@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 .DS_Store
+venv/
+.venv/
 out
 checkpoints/
 website/

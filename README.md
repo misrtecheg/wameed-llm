@@ -192,7 +192,7 @@ wameed-llm/
 ├── dataset/                     # Tokenizer + training corpora / المجزّئ + بيانات التدريب
 │   ├── pretrain_t2t_mini.jsonl  # Pretraining samples / عيّنات التدريب المسبق
 │   ├── wameed_tokenizer.json    # Arabic BPE tokenizer (fast) / مجزّئ BPE العربي (سريع)
-│   ├── wameed_tokenizer.txt     # Arabic BPE vocabulary (text) / مفردات BPE العربية (نص)
+│   ├── wameed_tokenizer.txt     # Arabic sentences used to train the tokenizer / جمل عربية دُرّب عليها المجزّئ
 │   └── lm_dataset.py            # Dataset classes / أصناف مجموعات البيانات
 ├── model/                       # Architecture + default tokenizer / البنية + المجزّئ الافتراضي
 ├── trainer/                     # Training scripts / سكربتات التدريب
@@ -210,6 +210,10 @@ Get-ChildItem .\dataset\pretrain_t2t_mini.jsonl, .\dataset\wameed_tokenizer.json
 > The training scripts load the tokenizer from the `model/` folder (default `tokenizer_path='../model'` in `trainer/trainer_utils.py`). To train with the Arabic Wameed tokenizer, copy `dataset/wameed_tokenizer.json` to `model/tokenizer.json` (and keep a matching `model/tokenizer_config.json`), or pass another folder to `init_model`.
 >
 > تقرأ سكربتات التدريب المجزّئ من مجلد model/ (القيمة الافتراضية tokenizer_path='../model' في trainer/trainer_utils.py). وللتدريب بالمجزّئ العربي الخاص بـ Wameed انسخ dataset/wameed_tokenizer.json إلى model/tokenizer.json مع إبقاء model/tokenizer_config.json مطابقًا، أو مرّر مجلدًا آخر إلى init_model.
+>
+> `dataset/wameed_tokenizer.json` is the Arabic tokenizer trained on the 1,000 Arabic sentences of `dataset/wameed_tokenizer.txt`; it holds `531` symbols, whereas the mainline vocabulary described in the Data Introduction section below has `6,400` entries. Use the Arabic one for Arabic experiments and keep the mainline file for reproducing the mainline results.
+>
+> ملف dataset/wameed_tokenizer.json هو المجزّئ العربي الذي دُرّب على 1000 جملة عربية داخل dataset/wameed_tokenizer.txt، ويحوي 531 رمزًا، بينما مفردات الخط الرئيسي الموضّحة في قسم «مقدمة البيانات» أدناه تبلغ 6400 مدخلًا؛ استخدم العربي للتجارب العربية وأبقِ الملف الرئيسي لإعادة الإنتاج.
 
 ---
 
