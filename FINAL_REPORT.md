@@ -16,14 +16,17 @@ Generated on 2026-12-17 after the translation, rebranding, cleanup and documenta
 3. **Cleaned the project structure.** Badges, the animated banner, the live-demo section, the video introduction, the changelog, the hosted-training paragraph, the weight-download table and every image that still showed the old branding were removed (14 images deleted). The Arabic tokenizer and the Arabic data files were kept in place.
 4. **Consolidated the documentation.** `SETUP.md`, `README_en.md`, `CODE_OF_CONDUCT.md` and `dataset/dataset.md` were merged into `README.md` and then deleted, so the repository has exactly one documentation file with the sections: Project Introduction, Requirements, Installation, Project Structure, Quick Start, Data Introduction, Model, Experiments, Evaluation, Deployment, Troubleshooting & FAQ, Contributing, Code of Conduct, Acknowledgements, Citation.
 
+5. **Rewrote the whole git history.** Every commit, blob and commit message was passed through `git filter-repo`, so the old brand name and the upstream author handles no longer appear in any commit — the previous hashes listed in earlier drafts of this report are therefore obsolete and the table below shows the current ones.
+
 ## 3. Files changed / الملفات المتغيرة
 
 | Commit | Scope | Files |
 |---|---|---|
-| `0eaab64` | Rebrand + bilingual EN/AR code and docs | 52 files in the initial snapshot (+43,878 lines), later reduced to the 34 tracked files |
-| `cefb6d0` | Purge upstream branding and Chinese content | 24 files: +212 / −1250, 14 images deleted |
-| `201a4b6` | Documentation consolidation | 5 files: `README.md` rewritten, 4 documents removed |
-| setup commit | Environment + this report | `.gitignore` (`venv/`, `.venv/`), `FINAL_REPORT.md` (new), `README.md` tokenizer note |
+| `82e1cfe` | Rebrand + bilingual EN/AR code and docs | 52 files in the initial snapshot (+43,878 lines), later reduced to the 37 tracked files |
+| `19ea2d2` | Purge upstream branding and Chinese content | 24 files: +212 / −1250, 14 images deleted |
+| `662de2c` | Documentation consolidation | 5 files: `README.md` rewritten, 4 documents removed |
+| `6f87b68` … `858471d` | Environment, verification and this report | `.gitignore` (`venv/`, `.venv/`), `FINAL_REPORT.md` (new), `README.md` tokenizer note |
+| `d248510` | License files | `LICENSE` (Apache-2.0 text, verbatim), `NOTICE.md` (new) |
 
 Representative individual files:
 
@@ -99,8 +102,8 @@ python .\scripts\serve_openai_api.py
 - **First model:** pretrained small build completed. Reported training loss for that run: **8.68 down to 3.99** (`hidden_size 128`) — recorded from the training session itself; no log file is kept in the repository, so this pair of numbers is not re-measurable offline. What is measurable locally: weights `out/pretrain_128.pth` (`25` tensors, embedding `6400 x 128`, `2` decoder layers) and resume state `checkpoints/pretrain_128_resume.pth` (`15 MB`). Both directories are gitignored, so they stay local. The checkpoint loads with `strict=True`, the forward pass returns finite logits and generation runs on CPU.
 - **Pretraining data on disk:** `dataset/pretrain_t2t_mini.jsonl` holds `200` samples of the form `{"text": ...}` (`12 KB`), and the Arabic seed corpus in `dataset/wameed_tokenizer.txt` holds `1,000` sentences — both are placeholder-scale.
 - **Tokenizer/model gap:** the checkpoint was trained against the `6400`-entry vocabulary in `model/tokenizer.json`, so the `531`-symbol Arabic tokenizer in `dataset/` cannot be dropped in without retraining the embedding and output layers.
-- **Code health:** 22/22 Python files pass `python -m py_compile`; the README has balanced code fences and no broken relative links; the forbidden-brand scan is clean across the repository.
-- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git (public, verified by anonymous HTTPS read). Every commit listed in §3 plus the follow-up corrections are on `main` (35 tracked files, no weights or datasets).
+- **Code health:** 22/22 Python files pass `python -m py_compile`; the README has balanced code fences and no broken relative links; the forbidden-brand scan is clean across the repository and across every commit and commit message in the rewritten history.
+- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git (public, verified by anonymous HTTPS read). Every commit listed in §3 plus the follow-up corrections are on `main` (37 tracked files, no weights or datasets).
 
 ## 6. Next steps / الخطوات التالية
 
