@@ -55,7 +55,7 @@ python -c "import torch; print(torch.cuda.is_available())"
 
 ### 4.2 Tokenizer / المجزّئ
 
-The Arabic tokenizer already exists: `dataset/wameed_tokenizer.json` (`531` symbols, trained on the 1,000 Arabic sentences in `dataset/wameed_tokenizer.txt`). To use it for training, copy it over the default one:
+The Arabic tokenizer already exists: `dataset/wameed_tokenizer.json` (`531` symbols, matching the 1,000 Arabic sentences kept in `dataset/wameed_tokenizer.txt`). Copying it over the default one changes only the tokenizer — `trainer/train_pretrain.py` builds `WameedConfig` without a vocabulary argument, so the model keeps the `6400` default in `model/model_wameed.py` until that value is adjusted and training starts from scratch:
 
 ```powershell
 Copy-Item .\dataset\wameed_tokenizer.json .\model\tokenizer.json -Force
@@ -97,14 +97,15 @@ python .\scripts\serve_openai_api.py
 
 - **Tokenizer:** trained and verified — `531` symbols (`272` merges, `3` added tokens) covering Arabic, English and the template markers (`dataset/wameed_tokenizer.json`, `27.7 KB`). A 40-character Arabic sentence encodes to `11` symbols and decodes back byte-identically, so the round trip is exact.
 - **First model:** pretrained small build completed — training loss moved from **8.68 down to 3.99** (`hidden_size 128`). Weights: `out/pretrain_128.pth` (`25` tensors, embedding `6400 x 128`, `2` decoder layers); resume state: `checkpoints/pretrain_128_resume.pth` (`15 MB`). Both directories are gitignored, so they stay local. The checkpoint loads with `strict=True`, the forward pass returns finite logits and generation runs on CPU.
+- **Pretraining data on disk:** `dataset/pretrain_t2t_mini.jsonl` holds `200` samples of the form `{"text": ...}` (`12 KB`), and the Arabic seed corpus in `dataset/wameed_tokenizer.txt` holds `1,000` sentences — both are placeholder-scale.
 - **Tokenizer/model gap:** the checkpoint was trained against the `6400`-entry vocabulary in `model/tokenizer.json`, so the `531`-symbol Arabic tokenizer in `dataset/` cannot be dropped in without retraining the embedding and output layers.
 - **Code health:** 22/22 Python files pass `python -m py_compile`; the README has balanced code fences and no broken relative links; the forbidden-brand scan is clean across the repository.
-- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git; five thematic commits pushed (35 tracked files, no weights or datasets).
+- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git; six thematic commits pushed (35 tracked files, no weights or datasets).
 
 ## 6. Next steps / الخطوات التالية
 
-1. **Expand the Arabic dataset** — grow `dataset/pretrain_t2t_mini.jsonl` (`12 KB`) from the current 1,000-sentence Arabic seed corpus toward several hundred MB of cleaned Arabic text, and add an `sft_t2t_mini.jsonl` with Arabic conversations.
-2. **Retrain with the Arabic tokenizer** — copy `dataset/wameed_tokenizer.json` into `model/`, match `vocab_size` to its `531` symbols, then re-run pretraining and SFT from scratch; the existing `6400`-wide checkpoint cannot be reused because its embedding and output layers have the wrong width.
+1. **Expand the Arabic dataset** — grow `dataset/pretrain_t2t_mini.jsonl` (`200` samples) and the `1,000`-sentence seed corpus toward several hundred MB of cleaned Arabic text, and add an `sft_t2t_mini.jsonl` with Arabic conversations.
+2. **Retrain with the Arabic tokenizer** — copy `dataset/wameed_tokenizer.json` into `model/`, pass the matching `vocab_size` (`531`) to `WameedConfig` in the training script instead of the `6400` default, then re-run pretraining and SFT from scratch; the existing checkpoint cannot be reused because its embedding and output layers have the wrong width.
 3. **Scale the model** — move from the `128` smoke-test width to `hidden_size 768` once the Arabic corpus is large enough to support it.
 4. **Evaluate** — run `eval_llm.py` plus the objective benchmarks after each stage and record the numbers in the Experiments section of `README.md`.
 5. **Keep documentation in one place** — every behavioural change must land in `README.md`, which is the single documentation entry point.
