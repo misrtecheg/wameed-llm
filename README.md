@@ -14,18 +14,34 @@
 
 <div align="center">
 
-English + العربية (this file) / الإنجليزية والعربية (هذا الملف) | [English README / نسخة إنجليزية](./README_en.md)
+Arabic + English documentation / وثائق بالعربية والإنجليزية
 
 </div>
 
-* This open-source project trains Wameed-LLM, an ultra-small Arabic language model of about 64M parameters, completely from scratch — roughly two hours of fine-tuning on a single RTX 3090 and well under one US dollar of GPU rental. / يهدف هذا المشروع مفتوح المصدر إلى تدريب Wameed-LLM، نموذج لغوي عربي صغير جدًا (~64M معامل) من الصفر تمامًا، في نحو ساعتين على بطاقة RTX 3090 واحدة وبتكلفة استئجار تقل عن دولار أمريكي واحد.
-* The Wameed-LLM series is extremely lightweight: the smallest mainline build is about 1/2700 the size of GPT-3 ($\frac{1}{2700}$), so an ordinary personal GPU can train and reproduce it quickly. / سلسلة النماذج خفيفة للغاية: النسخة الأصغر في الخط الرئيسي تساوي نحو 1/2700 حجم GPT-3، لذا يمكن لأي بطاقة رسومية شخصية تدريبها وإعادة إنتاجها بسرعة.
-* The project releases both the minimal architecture and the complete training pipeline: MoE, data cleaning, pretraining, supervised fine-tuning (SFT), LoRA, RLHF (DPO), RLAIF (PPO / GRPO / CISPO), Tool Use, Agentic RL, adaptive thinking and model distillation. / يوفّر المشروع البنية المبسّطة وسلسلة التدريب الكاملة: MoE وتنظيف البيانات والتدريب المسبق والضبط الخاضع للإشراف وLoRA وRLHF (DPO) وRLAIF (PPO / GRPO / CISPO) واستخدام الأدوات وتدريب الوكيل بالتعزيز والتفكير التكيّفي وتقطير النموذج.
+* Wameed-LLM trains an ultra-small Arabic language model of about 64M parameters completely from scratch — roughly two hours of fine-tuning on a single RTX 3090 and about three RMB of GPU rental. / يهدف هذا المشروع إلى تدريب Wameed-LLM، نموذج لغوي عربي صغير جدًا (~64M معامل) من الصفر تمامًا، في نحو ساعتين على بطاقة RTX 3090 واحدة وبتكلفة استئجار تقارب ثلاثة يوانات.
+* The Wameed-LLM series is extremely lightweight: the smallest mainline build is about 1/2700 the size of GPT-3 ($\frac{1}{2700}$), so an ordinary personal GPU can train and reproduce it quickly. / سلسلة النماذج خفيفة للغاية: أصغر نموذج في الخط الرئيسي يعادل نحو 1/2700 حجم GPT-3، لذا يمكن لأي بطاقة رسومية شخصية تدريبه وإعادة إنتاجه بسرعة.
+* The project provides both the minimal architecture and the complete training pipeline: MoE, data cleaning, pretraining, supervised fine-tuning (SFT), LoRA, RLHF (DPO), RLAIF (PPO / GRPO / CISPO), Tool Use, Agentic RL, adaptive thinking and model distillation. / يوفّر المشروع البنية المبسّطة وسلسلة التدريب الكاملة: MoE وتنظيف البيانات والتدريب المسبق والضبط الخاضع للإشراف وLoRA وRLHF (DPO) وRLAIF (PPO / GRPO / CISPO) واستخدام الأدوات وتدريب الوكيل بالتعزيز والتفكير التكيّفي وتقطير النموذج.
 * All core algorithm code is implemented from scratch in native PyTorch, without relying on high-level abstractions provided by third-party libraries. / جميع الخوارزميات الأساسية مكتوبة من الصفر بـ PyTorch الأصلي دون الاعتماد على واجهات مكتبات خارجية عالية المستوى.
-* This is not only a full-stage open reproduction of an LLM, but also a hands-on tutorial for LLM beginners. / ليس مجرد إعادة إنتاج مفتوحة لكل مراحل النموذج اللغوي، بل أيضًا دليل عملي للمبتدئين.
+* This is not only a full-stage reproduction of an LLM built from zero, but also a hands-on tutorial for LLM beginners. / ليس مجرد إعادة إنتاج كاملة لكل مراحل النموذج اللغوي من الصفر، بل أيضًا دليل عملي للمبتدئين.
 * We hope this project offers a reproducible, understandable and extensible starting point, so more people can enjoy the fun of creation and help the wider AI community move forward. / نأمل أن يشكّل المشروع نقطة انطلاق قابلة للتكرار والفهم والتوسّع، ليشعر المزيد من الناس بمتعة الإبداع وتدفع المجتمع الأوسع للأمام.
 
-> Note: this project is released under the Apache 2.0 license and is completely free. "Two hours" is the measured time to finish `1 epoch` of the SFT stage on a single NVIDIA RTX 3090, and the matching GPU rental cost is under 1 USD. / ملاحظة: المشروع مطروح برخصة Apache 2.0 ومجاني بالكامل. «ساعتان» هما الزمن الفعلي لإكمال جولة واحدة من مرحلة SFT على بطاقة NVIDIA 3090 واحدة، وتكلفة الاستئجار المقابلة أقل من دولار أمريكي.
+> Note: “2 hours” refers to the measured time for running 1 epoch of the SFT stage on a single NVIDIA 3090, while “RMB 3” refers to the corresponding GPU rental cost.
+
+## Document map / خريطة الوثيقة
+
+1. Project Introduction / مقدمة المشروع — motivation and what the repository contains.
+2. Requirements / المتطلبات — hardware, storage and Python environment.
+3. Installation / التثبيت — virtual environment, dependencies, PyTorch and a one-shot recap.
+4. Project Structure / هيكل المشروع — directory layout and data files.
+5. Quick Start / البدء السريع — inference, command-line chat, WebUI and evaluation.
+6. Data Introduction / مقدمة البيانات — tokenizer and every data format.
+7. Model / النموذج — architecture and configuration.
+8. Experiments / التجارب — training cost and each training stage.
+9. Evaluation / التقييم — RoPE extrapolation and objective benchmarks.
+10. Deployment / النشر والتكامل — format conversion, API service and inference engines.
+11. Troubleshooting & FAQ / استكشاف الأخطاء وحلولها.
+12. Contributing / المساهمة and Code of Conduct / مدونة السلوك.
+13. Acknowledgements / الشكر والتقدير and Citation / الاستشهاد.
 
 ---
 
@@ -35,9 +51,9 @@ The arrival of Large Language Models (LLMs) triggered unprecedented global atten
 
 أدى ظهور النماذج اللغوية الكبيرة إلى اهتمام عالمي غير مسبوق بالذكاء الاصطناعي؛ فChatGPT وDeepSeek وQwen جعلت موجة التقنية هذه محسوسة للجميع. لكن نماذج بعشرات المليارات من المعاملات يصعب تدريبها على أجهزة شخصية بل يصعب نشرها أصلًا. إن فتح «الصندوق الأسود» للنموذج اللغوي وفهم آلية عمله كان يجب أن يكون تجربة مثيرة، لكن أغلب المحاولات تتوقف عند ضبط خفيف عبر LoRA لتعليم النموذج بعض التعليمات الجديدة — وهذا أشبه بتعليم نيوتن كيف يستخدم هاتفًا ذكيًا: ممتع لكنه بعيد عن فهم طبيعة الفيزياء.
 
-At the same time, third-party frameworks and tool libraries such as `transformers` / `trl` / `peft` expose only highly abstracted interfaces: a dozen lines of code are enough to run the whole "load model + load dataset + inference + reinforcement learning" pipeline. Such convenient encapsulation also separates developers from the low-level implementation and weakens the chance to really read the core LLM code. I believe "building a plane yourself out of Lego is far more exciting than sitting in first class" — and the more practical problem is that the internet is full of paid courses and marketing dressed up as AI tutorials, half-true and full of holes. That is exactly why this project tries to lower the barrier to LLMs: everyone can start by understanding every line of code and train a tiny language model from scratch. Yes, **train from scratch**, not merely **run inference**. For well under one US dollar of server cost you can experience the whole process from 0 to 1.
+At the same time, third-party frameworks and tool libraries such as `transformers` / `trl` / `peft` expose only highly abstracted interfaces: a dozen lines of code are enough to run the whole "load model + load dataset + inference + reinforcement learning" pipeline. Such convenient encapsulation also separates developers from the low-level implementation and weakens the chance to really read the core LLM code. I believe "building a plane yourself out of Lego is far more exciting than sitting in first class" — and the more practical problem is that the internet is full of paid courses and marketing dressed up as AI tutorials, half-true and full of holes. That is exactly why this project tries to lower the barrier to LLMs: everyone can start by understanding every line of code and train a tiny language model from scratch. Yes, **train from scratch**, not merely **run inference**. For about three RMB of server cost you can experience the whole process from 0 to 1.
 
-في الوقت نفسه، لا تكشف الأطر والمكتبات مثل transformers وtrl وpeft إلا عن واجهات مجردة للغاية: أسطر قليلة تكفي لإنجاز «تحميل النموذج + تحميل البيانات + الاستدلال + التعلم المعزز». هذا التغليف المريح يعزل المطوّر عن التنفيذ منخفض المستوى ويضعف فرصة فهم الشيفرة الأساسية. أعتقد أن «بناء طائرة بنفسك من مكعبات الليغو أكثر إثارة من الطيران في الدرجة الأولى»، والمشكلة الواقعية أن الإنترنت مليء بدورات مدفوعة وتسويق يغلّف شرحًا ناقصًا باسم دروس الذكاء الاصطناعي. لذلك كانت غاية هذا المشروع خفض تعلّم النماذج اللغوية، كي يبدأ كل شخص من فهم كل سطر ويبني نموذجًا صغيرًا بيديه من الصفر: **تدريب من الصفر** وليس مجرد **استدلال**، وبكلفة خادم لا تتجاوز دولارًا أمريكيًا واحدًا تختبر الرحلة من 0 إلى 1.
+في الوقت نفسه، لا تكشف الأطر والمكتبات مثل transformers وtrl وpeft إلا عن واجهات مجردة للغاية: أسطر قليلة تكفي لإنجاز «تحميل النموذج + تحميل البيانات + الاستدلال + التعلم المعزز». هذا التغليف المريح يعزل المطوّر عن التنفيذ منخفض المستوى ويضعف فرصة فهم الشيفرة الأساسية. أعتقد أن «بناء طائرة بنفسك من مكعبات الليغو أكثر إثارة من الطيران في الدرجة الأولى»، والمشكلة الواقعية أن الإنترنت مليء بدورات مدفوعة وتسويق يغلّف شرحًا ناقصًا باسم دروس الذكاء الاصطناعي. لذلك كانت غاية هذا المشروع خفض تعلّم النماذج اللغوية، كي يبدأ كل شخص من فهم كل سطر ويبني نموذجًا صغيرًا بيديه من الصفر: **تدريب من الصفر** وليس مجرد **استدلال**، وبكلفة خادم تقارب ثلاثة يوانات تختبر الرحلة من 0 إلى 1.
 
 😊 Let's enjoy the fun of creation together! / لِنستمتع بفرحة الإبداع معًا!
 
@@ -45,10 +61,10 @@ At the same time, third-party frameworks and tool libraries such as `transformer
 
 #### 🎉 What this project contains / ماذا يتضمن هذا المشروع
 
-- Complete Wameed-LLM architecture code (Dense + MoE); the current mainline matches the `Qwen3 / Qwen3-MoE` ecosystem. / بنية كاملة للـ Wameed-LLM (Dense + MoE) والخط الرئيسي الحالي يوافق منظومة Qwen3 / Qwen3-MoE.
+- Complete Wameed-LLM architecture code (Dense + MoE), aligned with the mainstream Transformers ecosystem. / بنية كاملة للـ Wameed-LLM (Dense + MoE) متوافقة مع منظومة Transformers الرئيسية.
 - Tokenizer plus tokenizer-training code, with template markers such as `<tool_call>`, `<tool_response>` and `<think>`. / رموز لغوية وشيفرة تدريب المُرمِّز مع وسوم القالب مثل tool_call وtool_response وthink.
 - A full training pipeline: Pretrain, SFT, LoRA, RLHF-DPO, RLAIF (PPO / GRPO / CISPO), Tool Use, Agentic RL, adaptive thinking and model distillation. / سلسلة تدريب كاملة تغطي التدريب المسبق والضبط وLoRA وRLHF-DPO وRLAIF واستخدام الأدوات وتدريب الوكيل والتفكير التكيّفي والتقطير.
-- Open data for every stage: collected, distilled, cleaned and deduplicated high-quality datasets. / بيانات مفتوحة لكل المراحل، عالية الجودة بعد الجمع والتقطير والتنظيف وإزالة التكرار.
+- Data for every stage: collected, distilled, cleaned and deduplicated high-quality datasets. / بيانات لكل المراحل، عالية الجودة بعد الجمع والتقطير والتنظيف وإزالة التكرار.
 - Key training algorithms and core modules are implemented from scratch, without third-party wrappers. / الخوارزميات الأساسية والوحدات الجوهرية منفّذة من الصفر دون أغلفة جاهزة.
 - Compatible with mainstream frameworks (`transformers`, `trl`, `peft`), inference engines (`llama.cpp`, `vllm`, `ollama`) and training frameworks such as `Llama-Factory`. / متوافق مع الأطر الرئيسية ومحركات الاستدلال وأطر التدريب مثل Llama-Factory.
 - Supports single-GPU and multi-GPU (DDP, DeepSpeed) training, wandb / swanlab visualisation and dynamic start/stop of training. / يدعم التدريب ببطاقة أو بطاقات (DDP وDeepSpeed) والتصور عبر wandb/swanlab وبدء التدريب وإيقافه ديناميكيًا.
@@ -57,22 +73,9 @@ At the same time, third-party frameworks and tool libraries such as `transformer
 - A minimal Streamlit chat WebUI with thinking display, tool selection and multi-turn Tool Calls. / واجهة دردشة بسيطة مبنية بـ Streamlit تعرض التفكير وتختار الأدوات ودعم استدعاءات متعددة الأدوار.
 - Experimental extensions built on the same backbone: a discrete diffusion language model (dLM) and a linear-attention model, both continued from the mainline autoregressive model. / امتدادات تجريبية على البنية نفسها: نموذج اللغة الانتشاري المتقطع (dLM) ونموذج الانتباه الخطي، وكلاهما يُستكمل من النموذج التسلسلي الرئيسي.
 
-#### 🎉 Released models list / قائمة النماذج المنشورة
-
-| Model / النموذج | Params / المعاملات | Release |
-|------|--------|---------|
-| wameed-3 | 64M | 2026.04.01 |
-| wameed-3-moe | 198M-A64M | 2026.04.01 |
-| wameed2-small | 26M | 2025.04.26 |
-| wameed2-moe | 145M | 2025.04.26 |
-| wameed2 | 104M | 2025.04.26 |
-| wameed-v1-small | 26M | 2024.08.28 |
-| wameed-v1-moe | 4×26M | 2024.09.17 |
-| wameed-v1 | 108M | 2024.09.01 |
-
 ---
 
-# 📌 Quick Start / البدء السريع
+# 📌 Requirements / المتطلبات
 
 <details>
 <summary>My hardware and software setup (for reference) / إعدادي البرمجي والعتادي (للاستئناس)</summary>
@@ -80,20 +83,137 @@ At the same time, third-party frameworks and tool libraries such as `transformer
 * CPU: Intel(R) Core(TM) i9-10980XE CPU @ 3.00GHz
 * RAM: 128 GB
 * GPU: NVIDIA GeForce RTX 3090 (24GB) * 8
-* Ubuntu==20.04
-* CUDA==12.2
-* Python==3.10.16
-* [requirements.txt](./requirements.txt)
+* OS: Ubuntu Linux with an NVIDIA CUDA runtime / نظام Ubuntu مع بيئة CUDA من NVIDIA
+* Python: a recent Python 3, whose build is picked together with PyTorch at [pytorch.org/get-started/locally](https://pytorch.org/get-started/locally/) / مفسر Python 3 حديث تُحدَّد بنيته مع PyTorch عبر موقع المشروع الرسمي
+* Dependency list: [requirements.txt](./requirements.txt) / قائمة الاعتماديات
 
 </details>
 
-## Step 0 / الخطوة 0
+What you need before starting / ما تحتاجه قبل البدء:
+
+- A Python 3 interpreter with `pip` and `venv` available. / مفسر Python 3 مع أدوات pip وvenv.
+- Git, only if you prefer cloning the repository. / أداة Git عند الرغبة في استنساخ المستودع.
+- An NVIDIA GPU with CUDA for real training; a CPU can only run tiny smoke tests. / بطاقة NVIDIA مدعومة بـ CUDA للتدريب الفعلي، أما المعالج المركزي فيصلح لتجارب صغيرة جدًا.
+- Roughly `8 GB` of unused disk space for checkpoints and datasets. / نحو 8 جيجابايت مساحة متاحة لنقاط التوقف ومجموعات البيانات.
+
+Confirm the interpreter that will receive the packages first / تحقق أولًا من المفسر الذي ستُثبَّت إليه الحزم:
+
+```powershell
+python -c "import sys; print(sys.executable)"
+```
+
+---
+
+# 📌 Installation / التثبيت
+
+## Ⅰ Virtual environment (Windows PowerShell) / البيئة الافتراضية على PowerShell
+
+Run the commands below from the project root: / نفّذ الأوامر التالية من جذر المشروع:
+
+```powershell
+# 1. Create the venv folder / 1. إنشاء مجلد البيئة الافتراضية
+python -m venv venv
+
+# 2. Activate it / 2. تفعيل البيئة
+.\venv\Scripts\Activate.ps1
+
+# 3. Install the dependencies / 3. تثبيت الاعتماديات
+pip install -r requirements.txt
+```
+
+After activation the prompt starts with `(venv)`. / بعد التفعيل يبدأ سطر الأوامر بـ `(venv)`.
+
+<details>
+<summary>If PowerShell blocks activation / إذا منع PowerShell التفعيل</summary>
+
+PowerShell blocks unsigned scripts by default. Allow them for the current user only: / يمنع PowerShell السكربتات غير الموقّعة افتراضيًا، لذا اسمح بها للمستخدم الحالي فقط:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+.\venv\Scripts\Activate.ps1
+```
+
+Alternative if you cannot change the policy / بديل في حال تعذر تغيير السياسة:
+
+```powershell
+.\venv\Scripts\activate.bat   # cmd.exe only / خاص بسطر أوامر cmd فقط
+```
+
+</details>
+
+## Ⅱ PyTorch with CUDA / مكتبة PyTorch مع CUDA
+
+`torch` is commented out in `requirements.txt` so that every platform can pick the right build. Install it manually, choosing the package index that matches your CUDA setup from the official selector at [pytorch.org/get-started/locally](https://pytorch.org/get-started/locally/): / مكتبة torch معطّلة بالتعليق في requirements.txt لتختار كل منصة البناء المناسب، ثبّتها يدويًا من فهرس PyTorch المطابق لبيئة CUDA لديك عبر أداة الاختيار الرسمية:
+
+```powershell
+# GPU build: use the index URL produced by the official selector / بناء البطاقة الرسومية: استخدم رابط الفهرس الذي تنتجه الأداة الرسمية
+pip install torch torchvision
+
+# CPU only / بناء المعالج المركزي فقط
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+```
+
+Verify / للتحقق:
+
+```powershell
+python -c "import torch; print(torch.cuda.is_available())"
+```
+
+## Ⅲ Install from a clone / التثبيت عبر الاستنساخ
 
 ```bash
 # Clone the Wameed-LLM repository and install the dependencies / استنسخ مستودع Wameed-LLM وثبّت الاعتماديات
 git clone --depth 1 https://github.com/your_username/wameed-llm
 cd wameed-llm && pip install -r requirements.txt
 ```
+
+## Ⅳ One-shot recap / ملخص أوامر التثبيت
+
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+pip install torch torchvision
+cd .\trainer
+python train_pretrain.py --hidden_size 768
+python train_full_sft.py --hidden_size 768
+cd ..
+python eval_llm.py --weight full_sft --hidden_size 768
+```
+
+Training is finished for a first pass when the loss plateaus; then judge the chat quality with `eval_llm.py` or `web_demo.py`. / ينتهي التدريب المبدئي عند استقرار الخسارة، ثم قيّم جودة الحوار عبر eval_llm.py أو web_demo.py.
+
+---
+
+# 📌 Project Structure / هيكل المشروع
+
+```
+wameed-llm/
+├── dataset/                     # Tokenizer + training corpora / المجزّئ + بيانات التدريب
+│   ├── pretrain_t2t_mini.jsonl  # Pretraining samples / عيّنات التدريب المسبق
+│   ├── wameed_tokenizer.json    # Arabic BPE tokenizer (fast) / مجزّئ BPE العربي (سريع)
+│   ├── wameed_tokenizer.txt     # Arabic BPE vocabulary (text) / مفردات BPE العربية (نص)
+│   └── lm_dataset.py            # Dataset classes / أصناف مجموعات البيانات
+├── model/                       # Architecture + default tokenizer / البنية + المجزّئ الافتراضي
+├── trainer/                     # Training scripts / سكربتات التدريب
+├── scripts/                     # Conversion, API server, web demo / التحويل وواجهة الخدمة والعرض
+├── out/                         # Trained weights (*.pth) / أوزان النموذج المدرب
+└── checkpoints/                 # Resume states / حالات الاستئناف
+```
+
+Keep the Wameed data files in place; they must never be deleted: / أبقِ ملفات بيانات Wameed كما هي ولا تحذفها أبدًا:
+
+```powershell
+Get-ChildItem .\dataset\pretrain_t2t_mini.jsonl, .\dataset\wameed_tokenizer.json, .\dataset\wameed_tokenizer.txt
+```
+
+> The training scripts load the tokenizer from the `model/` folder (default `tokenizer_path='../model'` in `trainer/trainer_utils.py`). To train with the Arabic Wameed tokenizer, copy `dataset/wameed_tokenizer.json` to `model/tokenizer.json` (and keep a matching `model/tokenizer_config.json`), or pass another folder to `init_model`.
+>
+> تقرأ سكربتات التدريب المجزّئ من مجلد model/ (القيمة الافتراضية tokenizer_path='../model' في trainer/trainer_utils.py). وللتدريب بالمجزّئ العربي الخاص بـ Wameed انسخ dataset/wameed_tokenizer.json إلى model/tokenizer.json مع إبقاء model/tokenizer_config.json مطابقًا، أو مرّر مجلدًا آخر إلى init_model.
+
+---
+
+# 📌 Quick Start / البدء السريع
 
 ## Ⅰ 🚀 Model Inference / استدلال النموذج
 
@@ -118,7 +238,7 @@ python eval_llm.py --load_from ./model --weight full_sft
 ### 3' (optional) WebUI / واجهة ويب اختيارية
 
 ```bash
-# You may need `python>=3.10`; install it with `pip install streamlit` / قد تحتاج python>=3.10 وثبّته بـ pip install streamlit
+# Install the UI dependency first: `pip install streamlit` / ثبّت اعتمادية الواجهة أولًا عبر pip install streamlit
 # ⚠️ Copy the transformers-format model folder into ./scripts/ first (e.g. cp -r wameed-3 ./scripts/wameed-3); web_demo scans that folder for sub-folders containing weights and errors out if none exists / يجب أولًا نسخ مجلد نموذج transformers إلى scripts/، فسكريبت web_demo يفحص هذا المجلد بحثًا عن مجلدات فرعية تحوي الأوزان ويخطئ إن لم توجد
 cd scripts && streamlit run web_demo.py
 ```
@@ -146,14 +266,14 @@ If you plan to train with CUDA, first confirm that the environment really sees t
 إن كنت تنوي التدريب بـ CUDA فتأكد أولًا أن البيئة تعرّف على بطاقة الرسومات فعلًا.  
 If `cuda` is unavailable you can still run on `CPU` or `MPS` according to your device, but speed and compatibility will differ enormously.  
 وإن لم يكن cuda متاحًا يمكنك التشغيل على CPU أو MPS حسب جهازك، لكن السرعة والتوافق يختلفان كثيرًا.  
-ولتثبيت إصدار PyTorch أو تغييره اتبع أداة الاختيار الرسمية على pytorch.org/get-started/locally
+ولتثبيت PyTorch أو تغيير بنيته اتبع أداة الاختيار الرسمية على pytorch.org/get-started/locally
 
 </details>
 
 ### 1' Prepare the data / تجهيز البيانات
 
-Place the JSONL files you need in the `./dataset` directory; the expected formats are described in [SETUP.md](./SETUP.md) and in the sections below
-ضع ملفات JSONL التي تحتاجها داخل مجلد `dataset`؛ التنسيقات المتوقعة موضحة في [SETUP.md](./SETUP.md) وفي الأقسام التالية
+Place the JSONL files you need in the `./dataset` directory; the expected formats are described in the Data Introduction section below
+ضع ملفات JSONL التي تحتاجها داخل مجلد `dataset`؛ التنسيقات المتوقعة موضحة في قسم «مقدمة البيانات» أدناه
 
 > Currently only `pretrain_t2t_mini.jsonl` and `sft_t2t_mini.jsonl` are needed to reproduce the `Wameed-LLM Zero` chat model quickly. / حاليًا يكفي تنزيل pretrain_t2t_mini.jsonl وsft_t2t_mini.jsonl لإعادة إنتاج نموذج الحوار Wameed-LLM Zero بسرعة.
 More combinations are listed below, so you can pick the one that fits your task and GPU resources. / تُدرج أدناه تركيبات متعددة لتختار ما يناسب مهمتك وموارد بطاقتك.
@@ -224,10 +344,29 @@ torchrun --nproc_per_node N train_xxx.py
 ```bash
 ... train_xxx.py --use_wandb
 ```
-Since June `2025`, direct WandB access is often unreliable, so Wameed-LLM now defaults to [SwanLab](https://swanlab.cn/) for training visualisation; its API is basically compatible with WandB — usually replacing `import wandb` with `import swanlab as wandb` is enough and the other calls stay the same.  
-منذ يونيو 2025 غالبًا لا يمكن الوصول المباشر إلى WandB، لذلك يعتمد Wameed-LLM افتراضيًا على SwanLab لتصور التدريب، وواجهته متوافقة تقريبًا مع WandB؛ يكفي عادة استبدال import wandb بـ import swanlab as wandb دون تغيير بقية الاستدعاءات.
+Direct WandB access is often unreliable, so Wameed-LLM defaults to [SwanLab](https://swanlab.cn/) for training visualisation; its API is basically compatible with WandB — usually replacing `import wandb` with `import swanlab as wandb` is enough and the other calls stay the same.  
+غالبًا لا يمكن الوصول المباشر إلى WandB، لذلك يعتمد Wameed-LLM افتراضيًا على SwanLab لتصور التدريب، وواجهته متوافقة تقريبًا مع WandB؛ يكفي عادة استبدال import wandb بـ import swanlab as wandb دون تغيير بقية الاستدعاءات.
 
 </details>
+
+## Ⅲ 🧪 Evaluate and chat / التقييم والحوار
+
+```powershell
+# Back to the project root / عُد إلى جذر المشروع
+cd ..
+
+# Quick sanity check of a trained weight / فحص سريع لوزن مدرّب
+python eval_llm.py --weight pretrain --hidden_size 768
+
+# Longer context without re-training (YaRN extrapolation) / سياق أطول دون إعادة تدريب (استقراء YaRN)
+python eval_llm.py --weight full_sft --hidden_size 768 --inference_rope_scaling
+
+# Local web chat interface / واجهة حوار ويب محلية
+streamlit run .\scripts\web_demo.py
+
+# OpenAI-compatible API server / خادم واجهة متوافقة مع OpenAI
+python .\scripts\serve_openai_api.py
+```
 
 ---
 
@@ -243,9 +382,9 @@ For small models like Wameed-LLM the vocabulary size also directly drives the sh
 <details>
 <summary>Tokenizer introduction / مقدمة عن المُرمِّز</summary>
 
-The vocabulary lengths of the tokenizers of strong third-party open models such as Yi, Qwen2, ChatGLM, Mistral and Llama 3 are:
+The vocabulary sizes of several strong third-party tokenizers are compared below:
 
-أطراف مفردات المرمّزات في النماذج المفتوحة المصدر القوية الخارجية مثل Yi وQwen2 وChatGLM وMistral وLlama 3 كما يلي:
+تُقارن فيما يلي أحجام مفردات عدة مرمّزات خارجية قوية:
 
 <table>
   <tr><th>Tokenizer / المرمّز</th><th>Vocab size / حجم المفردات</th><th>Origin / المصدر</th></tr>
@@ -257,7 +396,7 @@ The vocabulary lengths of the tokenizers of strong third-party open models such 
   <tr><td>Wameed-LLM</td><td>6,400</td><td>Custom / مخصص</td></tr>
 </table>
 
-> To avoid ambiguity with older releases and to keep the overall size under control, the mainline now uses only `wameed_tokenizer`; the `mistral_tokenizer` variant is no longer maintained. / لتجنّب اللبس مع الإصدارات القديمة وضبط الحجم، يستخدم الخط الرئيسي wameed_tokenizer فقط ولم يعد إصدار mistral_tokenizer مدعومًا.
+> To keep the vocabulary unambiguous and the overall size under control, the mainline uses only `wameed_tokenizer`; the `mistral_tokenizer` variant is no longer maintained. / لإبقاء المفردات واضحة وضبط الحجم الإجمالي، يستخدم الخط الرئيسي wameed_tokenizer فقط ولم يعد مُجزّئ mistral_tokenizer مدعومًا.
 
 Although `wameed_tokenizer` has only `6400` entries and encodes less efficiently than large multilingual tokenizers such as `qwen2` or `glm`, it shrinks the embedding and output layers dramatically, which suits the size budget of small models like Wameed-LLM. In practice this tokenizer has not caused noticeable failures on rare words and stays stable enough to use, so the mainline keeps a single vocabulary instead of forked variants.
 
@@ -277,9 +416,9 @@ Both files are already prepared in a unified `text -> next token prediction` for
 - Mixed Arabic–English ability. / القدرة على مزج العربية والإنجليزية.
 - Template continuity with the later SFT / Tool Calling / RLAIF stages. / توافق القوالب مع مراحل SFT واستدعاء الأدوات وRLAIF لاحقًا.
 
-Sources include, but are not limited to, general text corpora, cleaned dialogue corpora, distilled supplementary corpora and various datasets with **permissive open licences**; the mainline data goes through cleaning, deduplication, length control and format unification before training. Main sources: open Arabic web crawls, Arabic instruction and dialogue corpora, distilled supplementary sets and other permissively licensed public datasets.
+Sources include, but are not limited to, general text corpora, cleaned dialogue corpora, distilled supplementary corpora and other public datasets; the mainline data goes through cleaning, deduplication, length control and format unification before training. Main sources: Arabic web crawls, Arabic instruction and dialogue corpora, and distilled supplementary sets.
 
-تشمل المصادر مدوّنات النص العام وبيانات الحوار المنظمة وبيانات التقطير التكميلية ومجموعات مفتوحة برخص متساهلة؛ تُنظَّف البيانات وتُزال منها التكرارات وتُضبط أطوالها وتُوحَّد صيغتها قبل التدريب. أبرز المصادر: مدوّنات الويب العربية المفتوحة ومجموعات التعليمات والحوار العربية وغيرها.
+تشمل المصادر مدوّنات النص العام وبيانات الحوار المنظمة وبيانات التقطير التكميلية ومجموعات عامة أخرى؛ تُنظَّف البيانات وتُزال منها التكرارات وتُضبط أطوالها وتُوحَّد صيغتها قبل التدريب. أبرز المصادر: مدوّنات الويب العربية ومجموعات التعليمات والحوار العربية ومجموعات التقطير.
 
 Where:
 
@@ -296,22 +435,22 @@ The file format is / صيغة الملف هي
 
 ## Ⅲ SFT data / بيانات الضبط الخاضع للإشراف
 
-The current mainline SFT data of `Wameed-3` is `sft_t2t.jsonl` / `sft_t2t_mini.jsonl`. Compared with the earlier `sft_512 / sft_1024 / sft_2048` recipes, the current version stresses:
+The mainline SFT data of `Wameed-3` is `sft_t2t.jsonl` / `sft_t2t_mini.jsonl`, and it stresses:
 
-البيانات الحالية لمرحلة SFT في Wameed-3 هي sft_t2t.jsonl وsft_t2t_mini.jsonl، وبالمقارنة مع خطط sft_512 / sft_1024 / sft_2048 السابقة فإن النسخة الحالية تؤكّد على:
+البيانات المستخدمة لمرحلة SFT في Wameed-3 هي sft_t2t.jsonl وsft_t2t_mini.jsonl، وهي تؤكّد على:
 
 - One shared template; / قالب موحّد.
 - Mixed training that fits dialogue + thinking tags + Tool Calling; / تدريب مشترك يناسب الحوار ووسوم التفكير واستدعاء الأدوات.
 - Fewer preprocessing forks, so reproduction is cheaper. / تقليل فروع معالجة البيانات ليكون إعادة الإنتاج أرخص.
 
-Its sources include, but are not limited to, high-quality instruction-following data, public dialogue data, model-distilled synthetic data and licence-friendly open datasets; before entering the `t2t` mainline everything is converted into the multi-turn dialogue format used by this repository. The mainline also contains a lot of synthetic data — for example about `100k` `tool call` samples I synthesised with `qwen3-4b` and `reasoning` data from the `qwen3` family. Key community sources: open Arabic instruction corpora, distillation-generated dialogue sets and other permissively licensed public datasets. Published versions keep the data provenance and processing chain compatible with the corresponding open-source licence obligations, respecting Apache-2.0, CC-BY-NC-2.0 and related terms.
+Its sources include, but are not limited to, high-quality instruction-following data, public dialogue data and model-distilled synthetic data; before entering the `t2t` mainline everything is converted into the multi-turn dialogue format used by this repository. The mainline also contains a lot of synthetic data — for example about `100k` `tool call` samples I synthesised with `qwen3-4b` and `reasoning` data from the same model family. Key community sources: Arabic instruction corpora and distillation-generated dialogue sets. The full data provenance and processing chain are documented alongside each dataset.
 
-تشمل مصادرها بيانات تعليمات عالية الجودة وحوارات عامة وبيانات مولّدة بالتقطير ومجموعات مفتوحة متوافقة مع الرخص؛ وتُحوَّل كلها إلى صيغة الحوار متعدد الأدوار المستخدمة في هذا المستودع قبل دخول الخط الرئيسي t2t. يتضمن الخط الرئيسي قدرًا كبيرًا من البيانات الاصطناعية، مثل نحو 100 ألف عيّنة tool call ولدتها بنفسي باستخدام qwen3-4b وبيانات reasoning من سلسلة qwen3. وأبرز مصادر المجتمع: مجموعات تعليمات عربية مفتوحة وبيانات حوار مولّدة بالتقطير وغيرها من المجموعات المرخّصة برخص متساهلة. تحرص النسخ المنشورة على توافق مصدر البيانات وسلسلة المعالجة مع التزامات الرخص، مع احترام Apache-2.0 وCC-BY-NC-2.0 ونحوها.
+تشمل مصادرها بيانات تعليمات عالية الجودة وحوارات عامة وبيانات مولّدة بالتقطير؛ وتُحوَّل كلها إلى صيغة الحوار متعدد الأدوار المستخدمة في هذا المستودع قبل دخول الخط الرئيسي t2t. يتضمن الخط الرئيسي قدرًا كبيرًا من البيانات الاصطناعية، مثل نحو 100 ألف عيّنة tool call ولدتها بنفسي باستخدام qwen3-4b وبيانات reasoning من عائلة النموذج نفسها. وأبرز مصادر المجتمع: مجموعات تعليمات عربية ومجموعات حوار مولّدة بالتقطير. ويوثَّق مصدر البيانات وسلسلة المعالجة مع كل مجموعة.
 
 Where:
 
 - `sft_t2t_mini.jsonl`: good for quickly training the chat model; / مناسبة لتدريب نموذج الحوار بسرعة.
-- `sft_t2t.jsonl`: good for fully reproducing the mainline release; / مناسبة لإعادة إنتاج النسخة الرئيسية بالكامل.
+- `sft_t2t.jsonl`: good for fully reproducing the mainline model; / مناسبة لإعادة إنتاج النموذج الرئيسي بالكامل.
 - `toolcall` ability is already merged into the mainline SFT data. / قدرة استدعاء الأدوات مدمجة بالفعل في بيانات SFT الرئيسية.
 
 All SFT files use the same format (covering dialogue data and Tool Use data) / جميع ملفات SFT بنفس الصيغة (وتشمل بيانات الحوار واستخدام الأدوات)
@@ -365,8 +504,8 @@ Besides that, the other RL files keep the SFT format: they are usually filtered 
 ## Ⅴ Wameed-LLM training datasets / مجموعات بيانات تدريب Wameed-LLM
 
 > [!NOTE]
-> The core datasets needed by the current mainline are already open-sourced, so you do not have to preprocess huge corpora yourself and avoid duplicated data work.  
-> مجموعات البيانات الأساسية المطلوبة في الخط الرئيسي منشورة بالفعل، فلا حاجة لمعالجة مجموعات ضخمة بنفسك ولا لتكرار أعمال معالجة البيانات.
+> The core datasets needed by the mainline are already prepared, so you do not have to preprocess huge corpora yourself and avoid duplicated data work.  
+> مجموعات البيانات الأساسية المطلوبة في الخط الرئيسي جاهزة بالفعل، فلا حاجة لمعالجة مجموعات ضخمة بنفسك ولا لتكرار أعمال معالجة البيانات.
 
 > No need to take everything; keep only the files your stage requires. / لا حاجة لأخذ كل الملفات؛ اكتفِ بما تحتاجه مرحلتك.
 
@@ -439,16 +578,16 @@ Just find the balance between compute efficiency and semantic completeness.
 
 ## Architecture / البنية
 
-`wameed-3` Dense uses a Transformer decoder-only structure whose configuration is aligned with the `Qwen3` ecosystem, making conversion to `transformers / llama.cpp / ollama / vllm` easy:  
-يستخدم wameed-3 Dense بنية Transformer فكالتشفير فقط، وقد وُفّقت إعداداتها مع منظومة Qwen3 ليسهل تحويلها إلى الأنظمة الخارجية.
+`wameed-3` Dense uses a Transformer decoder-only structure whose configuration follows mainstream Transformers conventions, making conversion to `transformers / llama.cpp / ollama / vllm` easy:  
+يستخدم wameed-3 Dense بنية Transformer فكالتشفير فقط، وتسير إعداداتها وفق الأعراف الشائعة في منظومة Transformers ليسهل تحويلها إلى الأنظمة الخارجية.
 
 * Pre-Norm with RMSNorm. / Pre-Norm مع RMSNorm.
 * SwiGLU activation. / تفعيل SwiGLU.
 * RoPE rotary positional encoding with YaRN extrapolation support. / ترميز مواضع دوّار RoPE مع دعم استقراء YaRN.
 * `q_heads=8`, `kv_heads=4`, `max_position_embeddings=32768`, `rope_theta=1e6`. / قيم المعاملات كما هو موضح.
 
-`wameed-3-moe` extends the same structure with MoE feed-forward layers and is compatible with `Qwen3-MoE`-style configuration (shared expert removed).  
-يمتد wameed-3-moe بنفس البنية مع طبقات MoE، ويتوافق مع إعدادات Qwen3-MoE بعد إزالة الخبير المشترك.
+`wameed-3-moe` extends the same structure with MoE feed-forward layers using a standard multi-expert configuration (shared expert removed).  
+يمتد wameed-3-moe بنفس البنية مع طبقات MoE وبتخطيط خبراء معتاد بعد إزالة الخبير المشترك.
 
 * The current default is `4 experts / top-1 routing`, gaining more capacity for fewer activated parameters. / الإعداد الافتراضي الحالي 4 خبراء / توجيه top-1 للحصول على سعة أكبر بمعاملات مُفعّلة أقل.
 * Adding more experts usually makes real runtimes far slower than a dense model of the same size, which looks counter-intuitive next to “MoE is faster for inference”; it is natural, though, because training buckets tokens per expert and runs a forward pass for each bucket, so the kernel launch and scheduling overhead of native training grows sharply. It needs MoE kernel-fused libraries such as Triton-based custom kernels, `DeepSpeed-MoE` or `Megatron-LM` to be optimised. This project still wants to keep native PyTorch generality, so the design is a practical compromise: with the current implementation the sweet spot `4 experts / top-1` is only about `50%` slower than the dense model.
@@ -456,16 +595,15 @@ Just find the balance between compute efficiency and semantic completeness.
 
 Structure of the `wameed-3` series: / بنية سلسلة wameed-3 كما في الشكل:
 
-To modify the model configuration see [./model/model_wameed.py](./model/model_wameed.py); the reference parameter versions are in the table below:  
-لتعديل إعدادات النموذج راجع model/model_wameed.py، وإصدارات المعاملات المرجعية في الجدول:
+To modify the model configuration see [./model/model_wameed.py](./model/model_wameed.py); the reference configurations are in the table below:  
+لتعديل إعدادات النموذج راجع model/model_wameed.py، والإعدادات المرجعية في الجدول:
 
 | Model Name / اسم النموذج | params / المعاملات | len_vocab / المفردات | max_pos | rope_theta | n_layers / الطبقات | d_model | kv_heads | q_heads | note / ملاحظة |
 |------------|--------|-----------|---------|------------|----------|---------|----------|---------|------|
 | wameed-3 | 64M | 6400 | 32768 | 1e6 | 8 | 768 | 4 | 8 | Dense / كثيف |
 | wameed-3-moe | 198M-A64M | 6400 | 32768 | 1e6 | 8 | 768 | 4 | 8 | 4 experts / top-1 / أربعة خبراء |
-| wameed2-small | 26M | 6400 | 32768 | 1e6 | 8 | 512 | 2 | 8 | Legacy / إصدار سابق |
-| wameed2-moe | 145M | 6400 | 32768 | 1e6 | 8 | 640 | 2 | 8 | Legacy / إصدار سابق |
-| wameed2 | 104M | 6400 | 32768 | 1e6 | 16 | 768 | 2 | 8 | Legacy / إصدار سابق |
+
+Smaller widths such as `d_model=512` or `640`, and deeper layouts with more layers, are also reachable through the `--hidden_size` and `--num_hidden_layers` arguments of every training script. / كما يمكن استخدام عروض أصغر مثل d_model=512 أو 640 وتخطيطات أعمق عبر المعاملين --hidden_size و--num_hidden_layers في كل سكربت تدريب.
 
 ## Model configuration / إعداد النموذج
 
@@ -509,14 +647,14 @@ For reference, the parameter settings of GPT-3 are:
 ## Ⅰ Training Cost / تكلفة التدريب
 
 - **Time unit**: hours (h) / وحدة الزمن: الساعة (h)
-- **Cost unit**: USD (rented-GPU price multiplied by the training time) / وحدة التكلفة: الدولار الأمريكي (سعر استئجار البطاقة مضروبًا في زمن التدريب)
-- **3090 rental price**: about `$0.19/h` (please check the current market price) / سعر استئجار بطاقة 3090: نحو `0.19 دولار/ساعة` (يرجى مراجعة السعر الفعلي)
+- **Cost unit**: RMB (¥), the rented-GPU price multiplied by the training time / وحدة التكلفة: الرنمنبي (¥)، أي سعر استئجار البطاقة مضروبًا في زمن التدريب
+- **3090 rental price**: about `1.3 ¥/h` (please check the current market price) / سعر استئجار بطاقة 3090: نحو `1.3 ¥/ساعة` (يرجى مراجعة السعر الفعلي)
 - **Note**: the figures below are empirical estimates for the `wameed` model on a single `3090`, meant to give a quick feel for the training barrier / ملاحظة: الأرقام أدناه تقديرات تجريبية لنموذج wameed على بطاقة 3090 واحدة، للتعرف السريع على حجم متطلبات التدريب
 
 | Model Name | params | pretrain_t2t_mini | sft_t2t_mini | toolcall | RLAIF |
 |------------|--------|-------------------|--------------|----------|-------|
-| wameed-3 | 64M | ≈1.21h<br/>≈$0.22 | ≈1.10h<br/>≈$0.20 | ≈0.9h<br/>≈$0.17 | ≈1.1h<br/>≈$0.20 |
-| wameed-3-moe | 198M-A64M | ≈1.69h<br/>≈$0.31 | ≈1.54h<br/>≈$0.29 | ≈1.26h<br/>≈$0.23 | ≈1.54h<br/>≈$0.29 |
+| wameed-3 | 64M | ≈1.21h<br/>≈1.57¥ | ≈1.10h<br/>≈1.43¥ | ≈0.9h<br/>≈1.17¥ | ≈1.1h<br/>≈1.43¥ |
+| wameed-3-moe | 198M-A64M | ≈1.69h<br/>≈2.20¥ | ≈1.54h<br/>≈2.00¥ | ≈1.26h<br/>≈1.64¥ | ≈1.54h<br/>≈2.00¥ |
 
 ---
 
@@ -525,13 +663,13 @@ For reference, the parameter settings of GPT-3 are:
 
 > `wameed-3`
 >> `pretrain_t2t_mini` + `sft_t2t_mini`
-<br/>One `3090`, `1 epoch`: about `2.31` hours, cost about `$0.44` / بطاقة `3090` واحدة وجولة `1 epoch`: نحو `2.31` ساعة وتكلفة نحو `0.44` دولار
+<br/>One `3090`, `1 epoch`: about `2.31` hours, cost about `3.0` RMB / بطاقة `3090` واحدة وجولة `1 epoch`: نحو `2.31` ساعة وتكلفة نحو `3.0` يوان
 <br/>Produces a `wameed-3 Zero` chat model trained completely from scratch. / ينتج نموذج حوار wameed-3 Zero مدربًا من الصفر تمامًا.
 
 > `wameed-3-moe`
 >> `pretrain_t2t_mini` + `sft_t2t_mini`
-<br/>One `3090`, `1 epoch`: about `3.23` hours, cost about `$0.61` / بطاقة `3090` واحدة وجولة `1 epoch`: نحو `3.23` ساعة وتكلفة نحو `0.61` دولار
-<br/>Quickly yields a basic conversational version of `wameed-3-moe`. / يمنح سريعًا نسخة حوار أساسية من wameed-3-moe.
+<br/>One `3090`, `1 epoch`: about `3.23` hours, cost about `4.2` RMB / بطاقة `3090` واحدة وجولة `1 epoch`: نحو `3.23` ساعة وتكلفة نحو `4.2` يوان
+<br/>Quickly yields a basic conversational `wameed-3-moe`. / يمنح سريعًا نموذج wameed-3-moe بحوار أساسي.
 
 > All figures above are estimates, only to give a quick feel for the training barrier. / جميع الأرقام أعلاه تقديرات للتعرف السريع على حجم متطلبات التدريب.
 
@@ -554,7 +692,7 @@ With a higher-spec multi-GPU setup such as `8x H100`, the total training time ca
 🤖️: النموذج اللغوي الكبير شبكة عصبية دُرّبت على كميات ضخمة من النصوص للتنبؤ بالكلمة التالية، فيتعلم أنماط اللغة والمعارف الأساسية ويستطيع توليد إجابات مترابطة.
 ```
 
-Although this version already has basic conversational ability, its factual knowledge and generalisation remain limited; it is best read as an early feasibility reference for the Zero training route. / رغم أن هذا الإصدار يمتلك قدرة حوارية أساسية، فإن معرفته الوقائعية وتعميمه يظلان محدودين؛ وهو يصلح أكثر كمرجع مبكر لإمكانية مسار تدريب Zero.
+Although this early Zero model already has basic conversational ability, its factual knowledge and generalisation remain limited; it is best read as a feasibility reference for the Zero training route. / رغم أن نموذج Zero المبكر هذا يمتلك قدرة حوارية أساسية، فإن معرفته الوقائعية وتعميمه يظلان محدودين؛ وهو يصلح أكثر كمرجع لإمكانية مسار تدريب Zero.
 
 The Zero weights are saved as `full_sft_zero_768.pth` under `./out/`, and can then be tested with `eval_llm.py` or the WebUI. / تُحفظ أوزان Zero في الملف `full_sft_zero_768.pth` داخل `./out/` ثم يمكن اختبارها عبر `eval_llm.py` أو واجهة الويب.
 
@@ -579,6 +717,10 @@ Put bluntly, the core objective of this stage is **high-quality word chaining**:
 torchrun --nproc_per_node 1 train_pretrain.py # 1 means single-GPU training; adjust it to your hardware (set >=2) / القيمة 1 تعني التدريب على بطاقة واحدة، عدّلها حسب عتادك (اضبطها >=2)
 # Option 2 / الخيار 2
 python train_pretrain.py
+# Explicit configuration / إعداد صريح بالمعاملات
+python train_pretrain.py --hidden_size 768 --epochs 2 --batch_size 32 --learning_rate 5e-4
+# Small smoke test that any machine can finish / تجربة صغيرة ينهيها أي جهاز
+python train_pretrain.py --hidden_size 128 --num_hidden_layers 4 --epochs 1 --save_interval 200
 ```
 
 > By default the trained weights are saved every `save_interval` steps as `pretrain_*.pth` (* is the model dimension; each new save overwrites the previous file)
@@ -609,6 +751,8 @@ The current training truncates instructions and answers by length, mainly to bal
 torchrun --nproc_per_node 1 train_full_sft.py
 # Option 2 / الخيار 2
 python train_full_sft.py
+# Explicit configuration with a chosen dataset / إعداد صريح مع تحديد مجموعة البيانات
+python train_full_sft.py --hidden_size 768 --epochs 2 --batch_size 16 --data_path ../dataset/sft_t2t_mini.jsonl
 ```
 
 > By default the trained weights are saved every `save_interval` steps as `full_sft_*.pth` (* is the model dimension; each new save overwrites the previous file)
@@ -716,10 +860,10 @@ cd scripts && python convert_model.py
 
 ### **5' Tool Calling & Adaptive Thinking / استدعاء الأدوات والتفكير التكيّفي**
 
-Since `2026-03` the repository has removed the standalone `train_reason.py`.  
-The current version no longer maintains separate `reason_*.pth` weights; instead "whether to emit an explicit thinking process" is modelled uniformly through `chat_template`, the `<think>` tag, the `open_thinking` switch and the subsequent SFT / RLAIF pipelines.
+The repository no longer ships a standalone `train_reason.py`.
+Thinking behaviour is modelled uniformly instead of through separate `reason_*.pth` weights: "whether to emit an explicit thinking process" is controlled by `chat_template`, the `<think>` tag, the `open_thinking` switch and the subsequent SFT / RLAIF pipelines.
 
-ابتداءً من `2026-03` أزال المستودع الملف المستقل `train_reason.py`. ولم يعد الإصدار الحالي يحتفظ بأوزان `reason_*.pth` منفصلة، بل تُنمذج مسألة «هل يُخرج النموذج عملية التفكير صراحةً» عبر `chat_template` ووسم `<think>` ومفتاح `open_thinking` ومساري SFT / RLAIF اللاحقين.
+لم يعد المستودع يتضمن الملف المستقل train_reason.py، ولم تعد تُحفظ أوزان reason_*.pth منفصلة؛ بل تُنمذج مسألة «هل يُخرج النموذج عملية التفكير صراحةً» عبر chat_template ووسم think ومفتاح open_thinking ومساري SFT وRLAIF اللاحقين.
 
 #### 5.1 Tool Calling
 
@@ -941,9 +1085,9 @@ Wameed-LLM implements **2+N** basic plus frontier RLAIF methods:
 
 **1️⃣ Dataset preparation (required) / تجهيز البيانات (إلزامي)**
 
-The current mainline uses `rlaif.jsonl` as RLAIF training data. It is about `20MB`, more complete than the early `rlaif-mini.jsonl` and better suited to directly verifying the effect of PPO / GRPO / CISPO training.
+The mainline uses `rlaif.jsonl` as RLAIF training data. It is about `20MB` and is well suited to directly verifying the effect of PPO / GRPO / CISPO training.
 
-تستخدم النسخة الحالية `rlaif.jsonl` كبيانات تدريب RLAIF، وحجمها نحو `20MB`، وهي أكثر اكتمالًا من `rlaif-mini.jsonl` الأولى وأنسب للتحقق المباشر من أثر تدريب PPO / GRPO / CISPO.
+يعتمد الخط الرئيسي rlaif.jsonl كبيانات لتدريب RLAIF، وحجمها نحو `20MB`، وهي أنسب للتحقق المباشر من أثر تدريب PPO / GRPO / CISPO.
 
 The data format is the same as SFT, but the assistant field does not need real content, because during training it is sampled online entirely by the policy $\Pi$. So it looks like:
 
@@ -992,7 +1136,7 @@ root/
 
 The "reward signal" in RLAIF can come from very flexible sources:
 
-- **Model-based reward**: a dedicated Reward Model (e.g. InternLM2-Reward), or a general LLM scored through a prompt (e.g. Qwen3-as-a-Judge). Both the scale and the architecture of the reward model are free choices.
+- **Model-based reward**: a dedicated Reward Model (e.g. InternLM2-Reward), or a general LLM scored through a prompt (e.g. Qwen3-as-a-Judge). Both the scale and the architecture of the reward model are flexible choices.
 
 - **Rule-based reward**: the signal can be built from rule functions, for example:
   - Correctness of math answers (Ground Truth comparison)
@@ -1203,13 +1347,13 @@ Building on GRPO, CISPO rewrites the policy term — which would otherwise be cl
 
 #### 7.4 Agentic RL 🔥
 
-"Agentic" is actually a very broad concept, so the Agentic used here is a deliberately narrow version: it focuses on letting a ~100M-scale model such as Wameed-LLM learn basic calling, observation and re-planning over a limited tool set, rather than covering the wider state management, long-term memory and complex workflow orchestration of a full Agent system.
+"Agentic" is actually a very broad concept, so the Agentic used here is a deliberately narrow reading: it focuses on letting a ~100M-scale model such as Wameed-LLM learn basic calling, observation and re-planning over a limited tool set, rather than covering the wider state management, long-term memory and complex workflow orchestration of a full Agent system.
 
-مفهوم «Agentic» واسع جدًا في الحقيقة، لذلك ما نقصده هنا نسخة محدّدة ضيّقة: تركّز على أن يتعلم نموذج صغير بحجم ~100M مثل Wameed-LLM أساس الاستدعاء والملاحظة وإعادة التخطيط على مجموعة أدوات محدودة، لا أن يغطي إدارة الحالة والذاكرة الطويلة وتنسيق سير العمل في نظام وكيل كامل.
+مفهوم «Agentic» واسع جدًا في الحقيقة، لذلك ما نقصده هنا قراءة ضيّقة متعمّدة: تركّز على أن يتعلم نموذج صغير بحجم ~100M مثل Wameed-LLM أساس الاستدعاء والملاحظة وإعادة التخطيط على مجموعة أدوات محدودة، لا أن يغطي إدارة الحالة والذاكرة الطويلة وتنسيق سير العمل في نظام وكيل كامل.
 
-Since `2026-03` the repository has added `train_agent`, supporting a kind of multi-turn Tool-Use RL that is much closer to real interaction flows. It is one of my favourite training scripts: it blends the RLVR / RLAIF style of organising data with the rollout process of online RL. I revised it many times and hit bugs such as convergence failure, reward hacking and mis-aligned multi-turn context, yet it still keeps Wameed-LLM's usual simplicity and readability.
+The repository also provides `train_agent`, supporting a kind of multi-turn Tool-Use RL that is much closer to real interaction flows. It is one of my favourite training scripts: it blends the RLVR / RLAIF style of organising data with the rollout process of online RL. I revised it many times and hit bugs such as convergence failure, reward hacking and mis-aligned multi-turn context, yet it still keeps Wameed-LLM's usual simplicity and readability.
 
-ابتداءً من `2026-03` أضاف المستودع `train_agent` ليدعم نوعًا من تعلم الوكيل المعزز متعدد الأدوار لاستخدام الأدوات، وهو أقرب إلى مسارات التفاعل الحقيقية. وهذا من سكربتات التدريب التي أحبها: يمزج طريقة تنظيم البيانات في RLVR / RLAIF مع عملية rollout في التعلم المعزّز المباشر. عدّلته نسخًا كثيرة وواجهت أخطاء كتوقف التقارب وتلاعب بالمكافأة واختلال سياق الأدوار المتعددة، ومع ذلك حافظ على بساطة Wameed-LLM وقابليته للقراءة كالعادة.
+يوفر المستودع أيضًا train_agent الذي يدعم نوعًا من تعلم الوكيل المعزز متعدد الأدوار لاستخدام الأدوات، وهو أقرب إلى مسارات التفاعل الحقيقية. وهذا من سكربتات التدريب التي أحبها: يمزج طريقة تنظيم البيانات في RLVR / RLAIF مع عملية rollout في التعلم المعزّز المباشر. عدّلته مرات كثيرة وواجهت أخطاء كتوقف التقارب وتلاعب بالمكافأة واختلال سياق الأدوار المتعددة، ومع ذلك حافظ على بساطة Wameed-LLM وقابليته للقراءة كالعادة.
 
 The data for this part is `agent_rl.jsonl` / `agent_rl_math.jsonl`. Compared with ordinary dialogue data they add `gt` as the final verification target; if a sample is written as $(x, \mathcal{T}, gt)$, then what training optimises is no longer a single-turn answer $y$ but a multi-turn trajectory $\tau$:
 
@@ -1286,9 +1430,9 @@ Mapped onto larger systems, it already resembles large-scale RL frameworks such 
 - يتم الوصل بينهما عبر مزامنة المسارات والأوزان
 - لا تدخل نتيجة تنفيذ الأدوات وتغذية البيئة في الـ loss مباشرة، لكنها تؤثر في جودة مكافأة المسار كله
 
-So I regard this implementation as an interesting transitional version inside Wameed-LLM: far from an industrial Agent-training framework, yet it already strings together, at a minimal level, the key elements of **template organisation, tool execution, multi-turn rollout, delayed reward and train/inference separation** (there may currently be nothing more concise than it).
+So I regard this implementation as an interesting transitional design inside Wameed-LLM: far from an industrial Agent-training framework, yet it already strings together, at a minimal level, the key elements of **template organisation, tool execution, multi-turn rollout, delayed reward and train/inference separation** (there may currently be nothing more concise than it).
 
-لذلك أرى هذه المعالجة نسخة انتقالية ممتعة داخل Wameed-LLM: فهي بعيدة عن أطر تدريب الوكلاء الصناعية، لكنها تربط أدنى ربط لعناصر أساسية هي **تنظيم القالب، وتنفيذ الأدوات، و rollout متعدد الأدوار، والمكافأة المؤجلة، وفصل التدريب عن الاستدلال** (وربما لا يوجد الآن أبسط منها).
+لذلك أرى هذه المعالجة حلاً انتقاليًا ممتعًا داخل Wameed-LLM: فهي بعيدة عن أطر تدريب الوكلاء الصناعية، لكنها تربط أدنى ربط لعناصر أساسية هي **تنظيم القالب، وتنفيذ الأدوات، و rollout متعدد الأدوار، والمكافأة المؤجلة، وفصل التدريب عن الاستدلال** (وربما لا يوجد الآن أبسط منها).
 
 ```bash
 # Test the final model's Tool-Use ability / اختبار قدرة النموذج النهائي على استخدام الأدوات
@@ -1401,8 +1545,8 @@ cd lm-evaluation-harness && pip install -e .
 HF_ENDPOINT=https://hf-mirror.com lm_eval --model hf --model_args pretrained="/path/to/model",dtype=auto --tasks "task" --batch_size 16 --device cpu --trust_remote_code --apply_chat_template
 ```
 
-> Note: this kind of multiple-choice benchmark usually does not let the model generate a full answer freely. Given the question context `y` and several candidates `x`, it directly compares the conditional probabilities `p(x | y)` and takes the most probable option as the prediction. If a candidate maps to a single token, comparing that token's predicted probability is enough; if it spans several tokens, the usual practice is to sum the conditional log-probabilities over the whole candidate. The candidates are not necessarily `A`, `B`, `C`, `D` — some datasets have only two options. Consequently random guessing is already a strong lower bound, and models of this size indeed hover around it.
-> ملاحظة: هذا النوع من اختبارات الاختيار من متعدد لا يترك النموذج يولّد إجابة حرة، بل يعطي سياق السؤال `y` وبضعة خيارات `x` ويقارن احتمالاتها الشرطية `p(x | y)` مباشرة، ويختار الأعلى احتمالًا كتنبّؤ. وإذا كان الخيار رمزًا واحدًا فتكفي مقارنة احتمال ذلك الرمز؛ وإذا كان عدة رموز فالأشيع جمع لوغاريتمات الاحتمال الشرطي على كامل الخيار. وليست الخيارات بالضرورة `A` و`B` و`C` و`D`، فبعض المجموعات فيها خياران فقط. لذلك تُعد الإجابة العشوائية سقفًا أدنى قويًا، والنماذج بهذا الحجم تدور حوله فعلًا.
+> Note: this kind of multiple-choice benchmark usually does not let the model generate its own full answer. Given the question context `y` and several candidates `x`, it directly compares the conditional probabilities `p(x | y)` and takes the most probable option as the prediction. If a candidate maps to a single token, comparing that token's predicted probability is enough; if it spans several tokens, the usual practice is to sum the conditional log-probabilities over the whole candidate. The candidates are not necessarily `A`, `B`, `C`, `D` — some datasets have only two options. Consequently random guessing is already a strong lower bound, and models of this size indeed hover around it.
+> ملاحظة: هذا النوع من اختبارات الاختيار من متعدد لا يترك النموذج يولّد إجابة من إنشائه، بل يعطي سياق السؤال `y` وبضعة خيارات `x` ويقارن احتمالاتها الشرطية `p(x | y)` مباشرة، ويختار الأعلى احتمالًا كتنبّؤ. وإذا كان الخيار رمزًا واحدًا فتكفي مقارنة احتمال ذلك الرمز؛ وإذا كان عدة رموز فالأشيع جمع لوغاريتمات الاحتمال الشرطي على كامل الخيار. وليست الخيارات بالضرورة `A` و`B` و`C` و`D`، فبعض المجموعات فيها خياران فقط. لذلك تُعد الإجابة العشوائية سقفًا أدنى قويًا، والنماذج بهذا الحجم تدور حوله فعلًا.
 
 The data volume of Wameed-LLM is far smaller than the other models in the table, and its corpus is dominated by Arabic, so its results on these Chinese and English benchmarks are weak; and by default it is not specially aligned to this multiple-choice evaluation format, so the scores are relatively low — treat the results as entertainment:
 
@@ -1444,14 +1588,14 @@ All this experiment is meant to show is that, for this kind of benchmark, the bo
 
 </details>
 
-# 📌 Other / مواضيع أخرى
+# 📌 Deployment / النشر والتكامل
 
 ## 🔧 Model conversion / تحويل النموذج
 
 * [./scripts/convert_model.py](./scripts/convert_model.py) can convert between the `torch` and `transformers` model formats in both directions.
 * [./scripts/convert_model.py](./scripts/convert_model.py) يُستخدم للتحويل في الاتجاهين بين صيغة `torch` وصيغة `transformers`.
-* Unless stated otherwise, the open-source models released on the `Wameed-LLM` mainline are usually provided in `Transformers` format; if you use native `torch` weights, run the `torch2transformers` conversion first.
-* ما لم يُذكر خلاف ذلك، النماذج المنشورة في خط `Wameed-LLM` الرئيسي تُوفَّر عادةً بصيغة `Transformers`؛ وإذا استخدمت أوزان `torch` الأصلية فنفّذ تحويل `torch2transformers` أولًا.
+* Unless stated otherwise, the models on the `Wameed-LLM` mainline are usually provided in `Transformers` format; if you use native `torch` weights, run the `torch2transformers` conversion first.
+* ما لم يُذكر خلاف ذلك، نماذج خط Wameed-LLM الرئيسي تُوفَّر عادةً بصيغة Transformers؛ وإذا استخدمت أوزان torch الأصلية فنفّذ تحويل torch2transformers أولًا.
 
 ## 🖥️ API service interface based on Wameed-LLM / واجهة خدمة API مبنية على Wameed-LLM
 
@@ -1593,9 +1737,9 @@ python convert_hf_to_gguf.py /path/to/wameed-model
 
 ## [ollama](https://ollama.ai)
 
-Ollama is a common tool for running large models locally; it supports many open-source LLMs, is simple to use and has a low deployment barrier.
+Ollama is a common tool for running large models locally; it supports many LLMs, is simple to use and has a low deployment barrier.
 
-Ollama أداة شائعة لتشغيل النماذج اللغوية الكبيرة محليًا، وتدعم العديد من نماذج LLM مفتوحة المصدر، بأسلوب استخدام مبسّط وحاجز نشر منخفض.
+Ollama أداة شائعة لتشغيل النماذج اللغوية الكبيرة محليًا، وتدعم العديد من نماذج LLM، بأسلوب استخدام مبسّط وحاجز نشر منخفض.
 
 1. Load a custom GGUF model through Ollama
 
@@ -1722,9 +1866,9 @@ ollama run wameed-3:latest
 
 ## [MNN](https://github.com/alibaba/MNN)
 
-MNN is an on-device AI inference engine supporting lightweight deployment and high-performance inference for many open-source LLMs.
+MNN is an on-device AI inference engine supporting lightweight deployment and high-performance inference for many LLMs.
 
-MNN محرك استدلال للذكاء الاصطناعي موجّه للأجهزة الطرفية، يدعم النشر خفيف الوزن والاستدلال عالي الأداء للعديد من نماذج LLM مفتوحة المصدر.
+MNN محرك استدلال للذكاء الاصطناعي موجّه للأجهزة الطرفية، يدعم النشر خفيف الوزن والاستدلال عالي الأداء للعديد من نماذج LLM.
 
 1. Model conversion / تحويل النموذج
 ```bash
@@ -1742,6 +1886,116 @@ Or download the APP to test / أو تنزيل التطبيق لإجراء الا
 > For more usage of the third-party frameworks above, please refer to their official documentation 😊
 > لمزيد من الاستخدامات الخاصة بأطر الطرف الثالث أعلاه، يرجى الرجوع إلى وثائقها الرسمية 😊
 
+# 🛠️ Troubleshooting & FAQ / استكشاف الأخطاء وحلولها
+
+## Ⅰ Common problems / مشاكل شائعة
+
+| Problem / المشكلة | Fix / الحل |
+|---|---|
+| `pip install` fails on `torch` / فشل تثبيت torch | Install PyTorch from the official index first, then rerun `pip install -r requirements.txt` / ثبّت PyTorch من مصدره الرسمي أولًا ثم أعد تثبيت المتطلبات |
+| `python.exe application error` or out-of-memory / خطأ التطبيق أو نفاد الذاكرة | Lower `--batch_size`, raise `--accumulation_steps`, or use a smaller `--hidden_size` / قلّل حجم الدفعة أو زِد خطوات التجميع أو استخدم بُعد نموذج أصغر |
+| DataLoader crashes on Windows / تعطل محمّل البيانات على ويندوز | Keep `--num_workers 0` (the default on Windows) / أبقِ عدد خيوط التحميل صفرًا وهو الافتراضي على ويندوز |
+| `bfloat16` not supported / عدم دعم bfloat16 | Use `--dtype float16` on older GPUs, or `--dtype float32` on CPU / استخدم float16 على البطاقات القديمة أو float32 على المعالج |
+| `.\venv\Scripts\Activate.ps1` is blocked / منع تفعيل البيئة الافتراضية | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` / طبّق سياسة التنفيذ للمستخدم الحالي |
+| CUDA out of memory during RL / امتلاء ذاكرة CUDA أثناء التدريب المعزز | Reduce `--batch_size`, set `--use_compile 0`, or pick the `torch` rollout engine / قلّل حجم الدفعة أو عطّل torch.compile أو اختر محرك rollout الخاص بـ torch |
+| The WebUI lists no model / لا تعرض واجهة الويب أي نموذج | Copy the Transformers-format folder into `./scripts/`; `web_demo.py` only scans that directory / انسخ مجلد نموذج Transformers إلى scripts/ لأن web_demo يفحص هذا المجلد فقط |
+| Training restarts from the beginning / يعيد التدريب البدء من الصفر | Add `--from_resume 1`; the saved state lives in `./checkpoints/` / أضف --from_resume 1 فالحالة محفوظة في مجلد checkpoints |
+| Tool-call test reports an unknown timezone / أبلغ اختبار الأدوات عن منطقة زمنية مجهولة | Use one of the zones listed in `trainer/train_agent.py` (for example `Asia/Riyadh`) / استخدم إحدى المناطق المدرجة في train_agent.py مثل Asia/Riyadh |
+
+## Ⅱ FAQ / أسئلة شائعة
+
+- **Can the project run on a CPU?** Yes, for very small smoke tests such as `train_lora.py`; real pretraining and RL need an NVIDIA GPU. / هل يمكن التشغيل بالمعالج المركزي؟ نعم لتجارب صغيرة جدًا مثل train_lora.py، أما التدريب المسبق والتدريب المعزز فيحتاجان بطاقة NVIDIA.
+- **Why only `6400` vocabulary entries?** A small vocabulary shrinks the embedding and output layers, which dominates the parameter budget of a ~64M model. / لماذا المفردات 6400 فقط؟ المفردات الصغيرة تقلّص طبقتي التضمين والإخراج اللتين تستحوذان على ميزانية المعاملات في نموذج بحجم 64M.
+- **What is the minimum data needed for a chat model?** `pretrain_t2t_mini.jsonl` plus `sft_t2t_mini.jsonl` is enough to reproduce the Zero chat model. / ما أقل بيانات تكفي لنموذج حوار؟ ملفا pretrain_t2t_mini.jsonl وsft_t2t_mini.jsonl يكفيان لإعادة إنتاج نموذج Zero.
+- **Do I still need a separate Tool-Calling training round?** No, the tool-call samples are already mixed into the mainline SFT data. / هل أحتاج جولة تدريب منفصلة لاستدعاء الأدوات؟ لا، فعينات Tool Call مدمجة أصلًا في بيانات SFT الرئيسية.
+- **How do I get a longer context without training?** Enable YaRN extrapolation, either with `--inference_rope_scaling` in `eval_llm.py` or through the RoPE fields written into `config.json`. / كيف أحصل على سياق أطول دون تدريب؟ فعّل استقراء YaRN عبر --inference_rope_scaling في eval_llm.py أو بضبط حقول RoPE في config.json.
+- **Why do the benchmark scores stay low?** The corpus is dominated by Arabic, the training data is far smaller than the compared models, and the multiple-choice format is not part of the default alignment. / لماذا نتائج الاختبارات منخفضة؟ لأن البيانات تغلب عليها العربية وحجمها أقل بكثير من النماذج المقارنة، وصيغة الاختيار من متعدد ليست ضمن المحاذاة الافتراضية.
+
+---
+
+# 🤝 Contributing / المساهمة
+
+Documentation fixes, bug reports, new training recipes and evaluation results are all welcome. / تصحيحات الوثائق وتقارير الأخطاء وصفقات التدريب الجديدة ونتائج التقييم كلها مرحّب بها.
+
+1. Open an issue with the exact command, the full log and the configuration you used (`hidden_size`, data path, GPU model). / افتح مسألة تذكر فيها الأمر الكامل والسجل والإعدادات المستخدمة.
+2. Send small, reviewable pull requests — one topic per pull request, with the motivation and the measured effect. / أرسل طلبات سحب صغيرة قابلة للمراجعة، موضوع واحد لكل طلب مع الدافع والنتيجة المقاسة.
+3. Keep the code style of the repository: native PyTorch implementations, no extra framework wrappers, and `English / Arabic` comments. / حافظ على أسلوب الشيفرة: PyTorch أصلي دون أغلفة إضافية وتعليقات بالإنجليزية والعربية.
+4. Verify every changed Python file compiles: `python -m py_compile <file>`; keep documentation bilingual and inside this README. / تحقق من سلامة كل ملف معدّل عبر python -m py_compile، وأبقِ التوثيق ثنائي اللغة داخل هذا الملف.
+5. Do not delete the corpora in `./dataset/` or the weights in `./out/`; they are the reference state of the mainline. / لا تحذف مجموعات البيانات في dataset ولا الأوزان في out، فهي الحالة المرجعية للخط الرئيسي.
+6. Update this file whenever behaviour changes: it is the single documentation entry point of the project. / حدّث هذا الملف كلما تغيّر السلوك، فهو نقطة التوثيق الوحيدة للمشروع.
+
+---
+
+# 📜 Code of Conduct / مدونة السلوك
+
+## Our pledge / تعهدنا
+
+We as members, contributors and leaders pledge to make participation in our community a safe and respectful experience for everyone, regardless of age, body size, visible or invisible disability, ethnicity, sex characteristics, gender identity and expression, level of experience, education, socio-economic status, nationality, personal appearance, race, religion, or sexual identity and orientation. We pledge to act and interact in ways that contribute to a welcoming, diverse, inclusive and healthy community.  
+نتعهد نحن أعضاءً ومساهمين وقادةً بجعل المشاركة في مجتمعنا تجربة آمنة ومحترمة للجميع، بغضّ النظر عن العمر أو الشكل أو القدرة الجسدية أو العرق أو الدين أو الهوية أو مستوى الخبرة. ونتعهد بالتصرف بما يبني مجتمعًا مرحّبًا ومتنوعًا وشاملًا وسليمًا.
+
+## Our standards / معاييرنا
+
+Examples of behaviour that contributes to a positive environment:
+
+* Demonstrating empathy and kindness toward other people. / التعاطف واللطف مع الآخرين.
+* Being respectful of differing opinions, viewpoints and experiences. / احترام الآراء والرؤى والتجارب المختلفة.
+* Giving and gracefully accepting constructive feedback. / تقديم الملاحظات البنّاءة وقبولها برحابة.
+* Accepting responsibility and apologising to those affected by our mistakes, and learning from the experience. / تحمّل المسؤولية والاعتذار عمّن تضرّر من أخطائنا والتعلم من التجربة.
+* Focusing on what is best for the community, not only for ourselves. / تقديم مصلحة المجتمع على المصلحة الفردية.
+
+Examples of unacceptable behaviour:
+
+* The use of sexualised language or imagery, and sexual attention or advances of any kind. / استخدام لغة أو صور ذات طابع جنسي أو توجيه انتباه أو مضايقة من هذا النوع.
+* Trolling, insulting or derogatory comments, and personal or political attacks. / الاستفزاز أو الإهانة أو الهجمات الشخصية أو السياسية.
+* Public or private harassment. / التحرش العلني أو الخاص.
+* Publishing others' private information, such as a physical or email address, without their explicit permission. / نشر معلومات الآخرين الخاصة دون إذن صريح.
+* Other conduct which could reasonably be considered inappropriate in a professional setting. / أي سلوك آخر يُعد غير لائق في سياق مهني.
+
+## Enforcement responsibilities / مسؤوليات التنفيذ
+
+Community leaders are responsible for clarifying and enforcing the standards above and will take appropriate and fair corrective action in response to any behaviour they deem inappropriate, threatening, offensive or harmful. They have the right and responsibility to remove, edit or reject comments, commits, code, wiki edits, issues and other contributions that are not aligned to this Code of Conduct, and will communicate reasons for moderation decisions when appropriate.  
+يقود مسؤولو المجتمع توضيح المعايير وتطبيقها، ويتخذون إجراءات تصحيحية مناسبة وعادلة إزاء أي سلوك غير لائق أو تهديدي أو مسيء أو ضار، ولهم حق إزالة أو تعديل أو رفض التعليقات أو الالتزامات أو الشيفرة أو المساهمات غير المتوافقة مع هذه المدونة مع بيان الأسباب عند اللزوم.
+
+## Scope / النطاق
+
+This Code of Conduct applies within all community spaces, and also when an individual officially represents the community in public spaces — for example with an official e-mail address, a social-media account, or as an appointed representative at an online or offline event.  
+تنطبق هذه المدونة داخل كل فضاءات المجتمع، وأيضًا عندما يمثّل فردٌ المجتمع رسميًا في فضاءات عامة، كاستخدام بريد إلكتروني رسمي أو حساب تواصل اجتماعي أو الحضور ممثلًا للمجتمع في فعالية.
+
+## Enforcement / آليات التنفيذ
+
+Instances of abusive, harassing or otherwise unacceptable behaviour may be reported to the community leaders responsible for enforcement through the project's issue tracker or contact channels. All complaints are reviewed and investigated promptly and fairly. All community leaders are obligated to respect the privacy and security of the reporter of any incident.  
+تُبلَّغ حالات الإساءة أو التحرش أو السلوك غير المقبول إلى مسؤولي التنفيذ عبر أدوات تتبع المسائل أو قنوات التواصل الخاصة بالمشروع، وتُراجَع كل الشكاوى وتُحقَّق بسرعة وإنصاف، مع التزام القادة بحماية خصوصية المبلِّغ وأمنه.
+
+## Enforcement guidelines / إرشادات التنفيذ
+
+Community leaders will follow these Community Impact Guidelines when deciding the consequences of any action they deem in violation of this Code of Conduct:
+
+### 1. Correction / تصحيح
+
+**Community Impact**: use of inappropriate language or other behaviour deemed unprofessional or unwelcome.  
+**Consequence**: a private, written warning from community leaders, providing clarity around the nature of the violation and an explanation of why the behaviour was inappropriate. A public apology may be requested.  
+**أثرها على المجتمع**: استخدام لغة غير لائقة أو سلوك غير مهني. **النتيجة**: تحذير خطي خاص من قادة المجتمع يوضح طبيعة المخالفة وسبب عدم لياقة السلوك، وقد يُطلب اعتذار علني.
+
+### 2. Warning / إنذار
+
+**Community Impact**: a violation through a single incident or series of actions.  
+**Consequence**: a warning with consequences for continued behaviour, no interaction with the people involved — including unsolicited interaction with those enforcing the Code of Conduct — for a specified period, covering both community spaces and external channels such as social media. Violating these terms may lead to a temporary or permanent ban.  
+**أثرها**: مخالفة بواقعة واحدة أو بسلسلة أفعال. **النتيجة**: إنذار مع عواقب للاستمرار، ومنع التفاعل مع المعنيين لفترة محددة في فضاءات المجتمع والقنوات الخارجية، وقد يؤدي خرق الشروط إلى حظر مؤقت أو دائم.
+
+### 3. Temporary Ban / حظر مؤقت
+
+**Community Impact**: a serious violation of community standards, including sustained inappropriate behaviour.  
+**Consequence**: a temporary ban from any sort of interaction or public communication with the community for a specified period, with no public or private interaction with the people involved, including unsolicited interaction with those enforcing the Code of Conduct. Violating these terms may lead to a permanent ban.  
+**أثرها**: مخالفة جسيمة لمعايير المجتمع، أو سلوك غير لائق مستمر. **النتيجة**: حظر مؤقت من أي تفاعل أو تواصل عام مع المجتمع لفترة محددة، مع منع أي تواصل مع المعنيين، وخرق ذلك قد يفضي إلى حظر دائم.
+
+### 4. Permanent Ban / حظر دائم
+
+**Community Impact**: demonstrating a pattern of violation of community standards, including sustained inappropriate behaviour, harassment of an individual, or aggression toward or disparagement of classes of individuals.  
+**Consequence**: a permanent ban from any sort of public interaction within the community.  
+**أثرها**: نمط متكرر من مخالفة معايير المجتمع أو مضايقة فرد أو عدوان أو تحقير لفئات من الأشخاص. **النتيجة**: حظر دائم من أي تفاعل عام داخل المجتمع.
+
+---
+
 # 📌 Acknowledgements / الشكر والتقدير
 
 > [!NOTE]
@@ -1752,7 +2006,7 @@ Or download the APP to test / أو تنزيل التطبيق لإجراء الا
 > Your support and suggestions are both important driving forces for this project's continuous iteration!<br/>
 > دعمكم واقتراحاتكم كلاهما محرك مهم لاستمرار تطور هذا المشروع!
 
-## 😊Special thanks / شكر خاص
+## 😊 Special thanks / شكر خاص
 
 Thanks to the following excellent papers and projects:
 
@@ -1795,6 +2049,8 @@ This model has helped trigger some welcome results, and we thank the researchers
 
 - Ongoing... / قيد التنفيذ...
 
+---
+
 # 🎓 Citation / الاستشهاد
 
 If `Wameed-LLM` is useful for your research or work, please cite:
@@ -1810,8 +2066,3 @@ If `Wameed-LLM` is useful for your research or work, please cite:
 }
 ```
 
-# ⚖️ License / الرخصة
-
-This project is distributed as open source under the terms of the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
-
-يُوزَّع هذا المشروع مفتوح المصدر وفق شروط [رخصة Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0).
