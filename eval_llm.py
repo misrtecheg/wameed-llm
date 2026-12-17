@@ -17,11 +17,16 @@ def init_model(args):
             hidden_size=args.hidden_size,
             num_hidden_layers=args.num_hidden_layers,
             use_moe=bool(args.use_moe),
+            # Sized by the tokenizer that trained the weights, so the embedding table
+            # and the checkpoint always agree. / الحجم من المجزّئ الذي درّب الأوزان
+            vocab_size=len(tokenizer),
             inference_rope_scaling=args.inference_rope_scaling
         ))
         moe_suffix = '_moe' if args.use_moe else ''
         ckp = os.path.join(args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
-        model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
+        # weights_only=True: our checkpoints are pure tensor dicts, so no object can be
+        # deserialized from a weight file. / أوزاننا قواميس tensors فقط، لذا يُمنع فكّ الكائنات
+        model.load_state_dict(torch.load(ckp, map_location=args.device, weights_only=True), strict=True)
         if args.lora_weight != 'None':
             apply_lora(model, rank=args.lora_rank)
             load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth'))
@@ -48,6 +53,7 @@ def main():
     parser.add_argument('--open_thinking', default=0, type=int, help="Enable adaptive thinking (0=no, 1=yes) / تفعيل التفكير التكيفي (0=لا، 1=نعم)")
     parser.add_argument('--historys', default=0, type=int, help="History rounds to carry (must be even; 0=no history) / جولات السجل المرفقة (يجب أن تكون زوجية؛ 0=بدون سجل)")
     parser.add_argument('--show_speed', default=1, type=int, help="Show decode speed (tokens/s) / عرض سرعة فك الترميز (رمز/ثانية)")
+    parser.add_argument('--prompts', default=None, type=str, nargs='+', help="Prompts to run without asking for input / مطالب تُنفَّذ بدون إدخال يدوي")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="Run device / جهاز التشغيل")
     args = parser.parse_args()
     
@@ -64,7 +70,11 @@ def main():
     
     conversation = []
     model, tokenizer = init_model(args)
-    input_mode = int(input('[0] Auto test / اختبار تلقائي\n[1] Manual input / إدخال يدوي\n'))
+    if args.prompts:
+        prompts = args.prompts
+        input_mode = 0
+    else:
+        input_mode = int(input('[0] Auto test / اختبار تلقائي\n[1] Manual input / إدخال يدوي\n'))
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
     
     prompt_iter = prompts if input_mode == 0 else iter(lambda: input('💬: '), '')

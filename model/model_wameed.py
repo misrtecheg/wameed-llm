@@ -9,13 +9,18 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 class WameedConfig(PretrainedConfig):
     model_type = "wameed"
-    def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
+    def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, vocab_size=None, **kwargs):
         super().__init__(**kwargs)
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
         self.use_moe = use_moe
         self.dropout = kwargs.get("dropout", 0.0)
-        self.vocab_size = kwargs.get("vocab_size", 6400)
+        # Vocabulary size comes from the tokenizer, never from a fixed guess: the size
+        # follows (a) the explicit argument, (b) vocab_size in kwargs, and only falls
+        # back to the legacy default when no tokenizer was supplied.
+        # حجم المفردات يُؤخذ من المجزّئ لا من تقدير ثابت: من الوسيطة المصرَّح بها
+        # أو من kwargs، ولا يُستخدم الافتراضي القديم إلا عند غياب المجزّئ.
+        self.vocab_size = vocab_size if vocab_size is not None else kwargs.get("vocab_size", 6400)
         self.bos_token_id = kwargs.get("bos_token_id", 1)
         self.eos_token_id = kwargs.get("eos_token_id", 2)
         self.flash_attn = kwargs.get("flash_attn", True)

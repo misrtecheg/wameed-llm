@@ -2,12 +2,19 @@
 # ملاحظة: لا يُنصح بإعادة تدريب المجزّئ ("القاموس")، فـWameed يتضمن واحدًا بالفعل؛ هذا السكربت للتعلم والمرجع فقط. تدريب نماذج بمعاجم مختلفة يؤدي إلى مخرجات غير موحدة ويقلل إمكانية إعادة استخدام النماذج في المجتمع.
 import os
 import json
+import argparse
 from tokenizers import decoders, models, pre_tokenizers, trainers, Tokenizer
 
-DATA_PATH = '../dataset/sft_t2t_mini.jsonl'
-TOKENIZER_DIR = '../model_learn_tokenizer/'
-VOCAB_SIZE = 6400
+# The Arabic sentence file alone cannot fill an 8192 vocabulary, so the BPE runs on it
+# together with the pretraining corpus. / ملف الجمل وحده لا يملأ قاموس 8192 فيُدرَّب مع متن التدريب
+DATA_PATH = ['../dataset/wameed_tokenizer.txt', '../dataset/pretrain_t2t_mini.jsonl']
+TOKENIZER_DIR = '../out/tokenizer_final'
+VOCAB_SIZE = 8192
 SPECIAL_TOKENS_NUM = 36
+MIN_FREQUENCY = 1  # a pair must occur this often to become a merge / يجب تكرر الزوج هذا العدد ليصبح دمجًا
+# 1 is required for the Arabic corpus: at min_frequency=2 BPE ran out of frequent
+# pairs at ~7.6k tokens and never reached the 8192 target. / القيمة 1 لازمة للمتن العربي
+# لأن 2 أوقفت التدريب عند نحو 7600 رمز دون بلوغ 8192.
 MAX_LINES = 0  # 0 means read all; a positive value takes only the first N lines (quick trial run) / القيمة 0 تعني قراءة كل الأسطر؛ القيمة الموجبة تقرأ أول N سطر فقط (تجربة سريعة)
 
 def get_texts(data_path, max_lines=MAX_LINES):
@@ -15,39 +22,53 @@ def get_texts(data_path, max_lines=MAX_LINES):
 
     يُنتج النصوص سطرًا بسطر لتدريب BPE مع دعم صيغتَي البيانات الرئيسيتين.
 
+    data_path may be a single file or a list of files: a small Arabic sentence
+    file alone does not contain enough word pairs to fill a large vocabulary, so
+    the pretraining corpus is usually trained on together with it.
+    قد يكون المسار ملفًا واحدًا أو قائمة ملفات؛ فملف الجمل وحده لا يكفي لملء
+    قاموس كبير، لذا يُدرَّب مع متن التدريب المسبق.
+
     pretrain_t2t(_mini).jsonl uses {"text": ...},
     sft_t2t(_mini).jsonl uses {"conversations": [{"role":..., "content":...}, ...]}.
+    A plain text file (one sentence per line, e.g. the Arabic seed corpus) is accepted too:
+    lines that are not JSON are yielded as-is.
     Previously only conversations was parsed, so pointing DATA_PATH at pretraining corpus
     yielded no text at all: BPE trained solely on initial_alphabet, producing a vocabulary
     without any merges and never raising an error.
     """
+    paths = data_path if isinstance(data_path, (list, tuple)) else [data_path]
     used = 0
-    with open(data_path, 'r', encoding='utf-8', errors='ignore') as f:
-        for line in f:
-            if max_lines and used >= max_lines:
-                break
-            try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if 'text' in data:
-                text = str(data['text'])
-            else:
-                contents = [item.get('content') for item in data.get('conversations', []) if item.get('content')]
-                text = "\n".join(contents) if contents else ''
-            if text.strip():
-                used += 1
-                yield text
+    for path in paths:
+        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                if max_lines and used >= max_lines:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    text = line  # plain text corpus: one sentence per line / ملف نصي: جملة في كل سطر
+                else:
+                    if 'text' in data:
+                        text = str(data['text'])
+                    else:
+                        contents = [item.get('content') for item in data.get('conversations', []) if item.get('content')]
+                        text = "\n".join(contents) if contents else ''
+                if text.strip():
+                    used += 1
+                    yield text
     if used == 0:
         raise ValueError(
-            f'No usable text in {data_path}: each line should be {{"text": ...}} or '
+            f'No usable text in {paths}: each line should be {{"text": ...}} or '
             f'{{"conversations": [{{"role":..., "content":...}}, ...]}}. '
             f'Continuing training would only produce an empty vocabulary. '
-            f'لا يوجد نص قابل للاستخدام في {data_path}: يجب أن يكون كل سطر بصيغة {{"text": ...}} أو '
+            f'لا يوجد نص قابل للاستخدام في {paths}: يجب أن يكون كل سطر بصيغة {{"text": ...}} أو '
             f'{{"conversations": [...]}}، والمتابعة ستنتج قاموسًا فارغًا.'
         )
 
-def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPECIAL_TOKENS_NUM):
+def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPECIAL_TOKENS_NUM, min_frequency=MIN_FREQUENCY):
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     
@@ -68,6 +89,7 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
     all_special_tokens = special_tokens_list + additional_tokens_list + buffer_tokens
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
+        min_frequency=min_frequency,
         show_progress=True,
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
         special_tokens=all_special_tokens
@@ -190,5 +212,11 @@ def eval_tokenizer(tokenizer_dir):
             token_cache = []
 
 if __name__ == '__main__':
-    train_tokenizer(DATA_PATH, TOKENIZER_DIR, VOCAB_SIZE)
-    eval_tokenizer(TOKENIZER_DIR)
+    parser = argparse.ArgumentParser(description="Arabic tokenizer trainer / تدريب المجزّئ العربي")
+    parser.add_argument('--data_path', default=DATA_PATH, nargs='+', type=str, help="Corpus files: .jsonl with {\"text\": ...} or one sentence per line / ملفات الجمل")
+    parser.add_argument('--tokenizer_dir', default=TOKENIZER_DIR, type=str, help="Output directory for tokenizer.json and tokenizer_config.json / مجلد المخرجات")
+    parser.add_argument('--vocab_size', default=VOCAB_SIZE, type=int, help="Target vocabulary size / حجم المفردات المطلوب")
+    parser.add_argument('--min_frequency', default=MIN_FREQUENCY, type=int, help="Minimum pair frequency for a merge / أقل تكرار للدمج")
+    cli = parser.parse_args()
+    train_tokenizer(cli.data_path, cli.tokenizer_dir, cli.vocab_size, min_frequency=cli.min_frequency)
+    eval_tokenizer(cli.tokenizer_dir)

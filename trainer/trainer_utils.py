@@ -6,6 +6,7 @@ import sys
 __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import ast
+import json
 import operator
 import random
 import re
@@ -17,6 +18,25 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_wameed import WameedForCausalLM
+
+# ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
+def load_tokenizer_vocab_size(tokenizer_json):
+    """Read the vocabulary size from a ``tokenizers`` JSON file.
+
+    The embedding table used to be built at a fixed size whatever the tokenizer
+    contained, so weights and tokenizer disagreed and loading a checkpoint
+    failed. The size is now read from the vocabulary file itself.
+    كان حجم مصفوفة التضمين ثابتا مهما كان المجزّئ، فتختلف الأوزان عنه ويفشل
+    التحميل؛ الآن يُقرأ الحجم من ملف القاموس نفسه.
+    """
+    with open(tokenizer_json, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    ids = list(data.get('model', {}).get('vocab', {}).values())
+    ids += [t['id'] for t in data.get('added_tokens', []) if t.get('id') is not None]
+    if not ids:
+        raise ValueError(f'No vocabulary found in {tokenizer_json} / لا يوجد قاموس في {tokenizer_json}')
+    return max(ids) + 1
+
 
 # ======== Model parameter count / عدد معاملات النموذج ========
 def get_model_params(model, config):
@@ -140,12 +160,19 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 # ======== Model initialization / تهيئة النموذج ========
 def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    # Keep the embedding table and the tokenizer in step even if the caller built the
+    # config without a vocabulary size. / تُوائم مصفوفة التضمين مع المجزّئ حتى لو بُني الإعداد بلا حجم.
+    if len(tokenizer) != lm_config.vocab_size:
+        Logger(f'Adjusting vocab_size {lm_config.vocab_size} -> {len(tokenizer)} from {tokenizer_path}')
+        lm_config.vocab_size = len(tokenizer)
     model = WameedForCausalLM(lm_config)
 
     if from_weight!= 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-        weights = torch.load(weight_path, map_location='cpu')
+        # Weight files hold tensors only, so weights_only=True is enough and cannot run
+        # code from a checkpoint. / ملفات الأوزان tensors فقط، لذا weights_only=True كافية
+        weights = torch.load(weight_path, map_location='cpu', weights_only=True)
         model.load_state_dict(weights, strict=False)
         del weights
 

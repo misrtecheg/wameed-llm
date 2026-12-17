@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_wameed import WameedConfig
 from dataset.lm_dataset import PretrainDataset
-from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
+from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype, load_tokenizer_vocab_size
 
 warnings.filterwarnings('ignore')
 
@@ -84,7 +84,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=0 if os.name == 'nt' else 8, help="Data loading threads / خيوط تحميل البيانات")
     parser.add_argument("--accumulation_steps", type=int, default=8, help="Gradient accumulation steps / خطوات تجميع التدرجات")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="Gradient clipping threshold / عتبة قص التدرجات")
-    parser.add_argument("--log_interval", type=int, default=100, help="Log print interval / فاصل طباعة السجلات")
+    parser.add_argument("--log_interval", type=int, default=50, help="Log print interval / فاصل طباعة السجلات")
     parser.add_argument("--save_interval", type=int, default=1000, help="Model save interval / فاصل حفظ النموذج")
     parser.add_argument('--hidden_size', default=768, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
     parser.add_argument('--num_hidden_layers', default=8, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
@@ -92,6 +92,7 @@ if __name__ == "__main__":
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
     parser.add_argument('--seed', default=42, type=int, help="Random seed (under DDP each rank uses seed+rank, each epoch uses seed+epoch) / البذرة العشوائية (تحت DDP كل rank يستخدم seed+rank، وكل جولة seed+epoch)")
     parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl", help="Pretraining data path / مسار بيانات التدريب المسبق")
+    parser.add_argument("--tokenizer_json", type=str, default="../dataset/wameed_tokenizer.json", help="Tokenizer file that sets the vocabulary size / ملف المجزّئ الذي يحدد حجم المفردات")
     parser.add_argument('--from_weight', default='none', type=str, help="Weight to train from; none starts from scratch / الوزن الذي يُبدأ منه التدريب، none يبدأ من الصفر")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="Auto detect & resume (0=no, 1=yes) / الكشف والاستئناف التلقائي (0=لا، 1=نعم)")
     parser.add_argument("--use_wandb", action="store_true", help="Use wandb / استخدام wandb")
@@ -106,7 +107,13 @@ if __name__ == "__main__":
     
     # ========== 2. Configure directories, model parameters, check ckp / إعداد المجلدات ومعاملات النموذج وفحص نقاط التوقف ==========
     os.makedirs(args.save_dir, exist_ok=True)
-    lm_config = WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
+    # The vocabulary size is read from the tokenizer file, never assumed: an embedding
+    # table sized by guess would not match the tokens the data produces.
+    # حجم المفردات يُقرأ من ملف المجزّئ ولا يُفترض: مصفوفة تضمين بالحَدس لا تطابق الرموز.
+    vocab_size = load_tokenizer_vocab_size(args.tokenizer_json)
+    Logger(f'Vocabulary size from {args.tokenizer_json}: {vocab_size}')
+    lm_config = WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers,
+                             use_moe=bool(args.use_moe), vocab_size=vocab_size)
     ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
     
     # ========== 3. Set up mixed precision / إعداد الاختلاط الدقيق ==========
