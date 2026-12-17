@@ -13,17 +13,17 @@ Generated on 2026-12-17 after the translation, rebranding, cleanup and documenta
 
 1. **Renamed the project.** Every upstream identifier was replaced: the architecture module is now `model/model_wameed.py` and the classes are `WameedConfig`, `WameedModel`, `WameedBlock`, `WameedForCausalLM`, `WameedLM`, with `model_type = "wameed"`. All 22 Python files were touched in this pass.
 2. **Translated all Chinese to English + Arabic.** Comments, docstrings, help text, printed messages and documentation are now bilingual `English / Arabic`. No Chinese text remains anywhere in the tracked files.
-3. **Cleaned the project structure.** Badges, the animated banner, the live-demo section, the video introduction, the changelog, the hosted-training paragraph, the released-weights table and every image that still showed the old branding were removed (14 images deleted). The Arabic tokenizer and the Arabic data files were kept in place.
+3. **Cleaned the project structure.** Badges, the animated banner, the live-demo section, the video introduction, the changelog, the hosted-training paragraph, the weight-download table and every image that still showed the old branding were removed (14 images deleted). The Arabic tokenizer and the Arabic data files were kept in place.
 4. **Consolidated the documentation.** `SETUP.md`, `README_en.md`, `CODE_OF_CONDUCT.md` and `dataset/dataset.md` were merged into `README.md` and then deleted, so the repository has exactly one documentation file with the sections: Project Introduction, Requirements, Installation, Project Structure, Quick Start, Data Introduction, Model, Experiments, Evaluation, Deployment, Troubleshooting & FAQ, Contributing, Code of Conduct, Acknowledgements, Citation.
 
 ## 3. Files changed / الملفات المتغيرة
 
 | Commit | Scope | Files |
 |---|---|---|
-| `0eaab64` | Rebrand + bilingual EN/AR code and docs | 34 tracked files (full repository snapshot) |
+| `0eaab64` | Rebrand + bilingual EN/AR code and docs | 52 files in the initial snapshot (+43,878 lines), later reduced to the 34 tracked files |
 | `cefb6d0` | Purge upstream branding and Chinese content | 24 files: +212 / −1250, 14 images deleted |
 | `201a4b6` | Documentation consolidation | 5 files: `README.md` rewritten, 4 documents removed |
-| working tree | Setup + this report | `.gitignore` (`venv/`, `.venv/`), `FINAL_REPORT.md` (new) |
+| setup commit | Environment + this report | `.gitignore` (`venv/`, `.venv/`), `FINAL_REPORT.md` (new), `README.md` tokenizer note |
 
 Representative individual files:
 
@@ -50,6 +50,8 @@ python -c "import torch; print(torch.cuda.is_available())"
 ```
 
 `venv/` is now ignored by git, so it never enters a commit.
+
+**Done on this machine:** `venv/` was created and `pip install -r requirements.txt` completed inside it; `venv\Scripts\python.exe` starts and reports its interpreter, and `venv\Scripts\python.exe -m pip` answers. The import check reports `torch.cuda.is_available() == False`, so this Windows host has no usable NVIDIA GPU and only CPU-sized runs work here; install the CUDA build of PyTorch from the official selector on a machine that has one.
 
 ### 4.2 Tokenizer / المجزّئ
 
@@ -93,15 +95,16 @@ python .\scripts\serve_openai_api.py
 
 ## 5. Current status / الحالة الحالية
 
-- **Tokenizer:** trained and verified — `531` symbols covering Arabic, English and the template markers (`dataset/wameed_tokenizer.json`, `27.7 KB`).
-- **First model:** pretrained small build completed — training loss moved from **8.68 down to 3.99** (`hidden_size 128`). Weights: `out/pretrain_128.pth`; resume state: `checkpoints/pretrain_128_resume.pth` (`15 MB`). Both directories are gitignored, so they stay local.
+- **Tokenizer:** trained and verified — `531` symbols (`272` merges, `3` added tokens) covering Arabic, English and the template markers (`dataset/wameed_tokenizer.json`, `27.7 KB`). A 40-character Arabic sentence encodes to `11` symbols and decodes back byte-identically, so the round trip is exact.
+- **First model:** pretrained small build completed — training loss moved from **8.68 down to 3.99** (`hidden_size 128`). Weights: `out/pretrain_128.pth` (`25` tensors, embedding `6400 x 128`, `2` decoder layers); resume state: `checkpoints/pretrain_128_resume.pth` (`15 MB`). Both directories are gitignored, so they stay local. The checkpoint loads with `strict=True`, the forward pass returns finite logits and generation runs on CPU.
+- **Tokenizer/model gap:** the checkpoint was trained against the `6400`-entry vocabulary in `model/tokenizer.json`, so the `531`-symbol Arabic tokenizer in `dataset/` cannot be dropped in without retraining the embedding and output layers.
 - **Code health:** 22/22 Python files pass `python -m py_compile`; the README has balanced code fences and no broken relative links; the forbidden-brand scan is clean across the repository.
-- **Git:** branch `master` locally, remote `origin` configured at push time; three thematic commits plus the setup commit.
+- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git; five thematic commits pushed (35 tracked files, no weights or datasets).
 
 ## 6. Next steps / الخطوات التالية
 
 1. **Expand the Arabic dataset** — grow `dataset/pretrain_t2t_mini.jsonl` (`12 KB`) from the current 1,000-sentence Arabic seed corpus toward several hundred MB of cleaned Arabic text, and add an `sft_t2t_mini.jsonl` with Arabic conversations.
-2. **Retrain with the Arabic tokenizer** — copy `dataset/wameed_tokenizer.json` into `model/`, set the vocabulary to match, then re-run pretraining and SFT so Arabic is no longer split byte-by-byte.
+2. **Retrain with the Arabic tokenizer** — copy `dataset/wameed_tokenizer.json` into `model/`, match `vocab_size` to its `531` symbols, then re-run pretraining and SFT from scratch; the existing `6400`-wide checkpoint cannot be reused because its embedding and output layers have the wrong width.
 3. **Scale the model** — move from the `128` smoke-test width to `hidden_size 768` once the Arabic corpus is large enough to support it.
 4. **Evaluate** — run `eval_llm.py` plus the objective benchmarks after each stage and record the numbers in the Experiments section of `README.md`.
 5. **Keep documentation in one place** — every behavioural change must land in `README.md`, which is the single documentation entry point.
