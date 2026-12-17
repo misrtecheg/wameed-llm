@@ -108,7 +108,7 @@ python .\scripts\serve_openai_api.py
   - `ما هو الذكاء الاصطناعي؟` → «الذكاء الاصطناعي يحاكي قدرات الإنسان في التعلم. لا يمكن فهم الفيزياء دون معرفة الحرارة. الدم من الموضوعات التي يكثر السؤال عنها في علم الأحياء.»
   - Decode speed `115–127` tokens/s on CPU. The first sample drifts into one English sentence, which is expected while `dataset/wameed_tokenizer.txt` still carries the nine English seed originals.
 - **Code health:** 24/24 tracked Python files pass `python -m py_compile`; checkpoint loads with `strict=True` at `vocab=8192` with no non-finite tensor; weight files are read with `weights_only=True` so a checkpoint cannot execute code on load.
-- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git. The GitHub repository was deleted and recreated on **2026-12-17T13:52:03Z** so that no pre-purge commit remains reachable: public, `HEAD = e604511`, `11` commits with root `82e1cfe`, one ref (`refs/heads/main`), 39 tracked files, no weights or datasets. Anonymous REST confirms `private: false`.
+- **Git:** branch `main`, remote `origin` = https://github.com/misrtecheg/wameed-llm.git. The GitHub repository was deleted and recreated on **2026-12-17T13:52:03Z** so that no pre-purge commit remains reachable: public, `HEAD = e604511`, `11` commits with root `82e1cfe`, one ref (`refs/heads/main`). Tracked content is 39 files including the Arabic corpus and the tokenizer JSON; model weights are not published, since `out/` and `checkpoints/` stay gitignored. Anonymous REST confirms `private: false`.
 
 ## 6. Next steps / الخطوات التالية
 
