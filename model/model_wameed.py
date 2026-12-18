@@ -263,7 +263,7 @@ class WameedForCausalLM(PreTrainedModel, GenerationMixin):
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
     
     @torch.inference_mode()
-    def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50, eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, **kwargs):
+    def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50, eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, stopping_criteria=None, **kwargs):
         if do_sample and not 0 < temperature < math.inf: raise ValueError("Sampling temperature must be finite and positive")
         input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
         attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
@@ -292,6 +292,14 @@ class WameedForCausalLM(PreTrainedModel, GenerationMixin):
             if eos_token_id is not None:
                 finished |= next_token.squeeze(-1).eq(eos_token_id)
                 if finished.all(): break
+            # The caller's own criteria (eg stop at the first full stop of a short answer).
+            # This loop used to swallow stopping_criteria into forward, so a caller asking for
+            # a sentence stop never got one: the token is appended first, so the '.' stays.
+            # معيار الإيقاف من المستدعي: كان يُمرَّر إلى forward ضالًا فلا يعمل، والنقطة تبقى في الناتج
+            if stopping_criteria is not None:
+                stopped = stopping_criteria(input_ids, None)
+                if isinstance(stopped, torch.Tensor): stopped = bool(stopped.all())
+                if stopped: break
         if streamer: streamer.end()
         if kwargs.get("return_kv"): return {'generated_ids': input_ids, 'past_kv': past_key_values}
         return input_ids

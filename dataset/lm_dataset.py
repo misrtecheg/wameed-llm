@@ -50,12 +50,22 @@ class PretrainDataset(Dataset):
     def __getitem__(self, index):
         sample = self.samples[index]
         tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids
-        tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
+        # The Arabic corpus already carries its end-of-text token in the text, so a second
+        # one is not appended: a double stop would teach the model to wait for another token
+        # after the document is finished. Sequences without it still get exactly one.
+        # المتن العربي ينتهي برمز نهايته ضمن النص، فلا يُضاف رمز ثانٍ كي لا يتعلّم وقفًا مزدوجًا
+        if not tokens or tokens[-1] != self.tokenizer.eos_token_id:
+            tokens = tokens + [self.tokenizer.eos_token_id]
+        tokens = [self.tokenizer.bos_token_id] + tokens
+        # Padding shares the id of the stop token in this tokenizer (pad = eos = unk), so the
+        # mask cannot be derived from the id: doing so would also erase the stop token from
+        # the labels and the model would never learn to end. Only the real length is kept.
+        # الحشو يشارك رمز النهاية رمزَها في هذا المجزّئ، فلا تُستنتج الأقنعة من المعرف
+        # وإلا اختفى رمز الوقف من التسميات ولا يتعلم النموذج كيف ينهي كلامه
+        labels = [-100] * self.max_length
+        labels[:len(tokens)] = tokens
         input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
-        input_ids = torch.tensor(input_ids, dtype=torch.long)
-        labels = input_ids.clone()
-        labels[input_ids == self.tokenizer.pad_token_id] = -100
-        return input_ids, labels
+        return torch.tensor(input_ids, dtype=torch.long), torch.tensor(labels, dtype=torch.long)
 
 
 class SFTDataset(Dataset):

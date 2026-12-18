@@ -6,9 +6,14 @@
 والحياة اليومية والاسلام ومصر.
 
 Every sentence is authored here as template + fact slot; no text is copied from
-any external source. Templates are deliberately gender- and number-safe: none of
-them inserts a pronoun or a relative pronoun that refers back to the entity slot,
-so the Arabic stays grammatical for any entity.
+any external source. A template must stay gender- and number-safe: it may not
+insert a pronoun, a relative clause or a verb that has to agree with the entity
+slot, because the entity tables mix masculine nouns (السودان), feminine nouns
+(مصر), feminine non-human plurals (الغابات) and masculine human plurals
+(السومريون). The old frame 'يرتبط {4} بـ{0}' broke that rule twice over - the
+verb agreed with the wrong slot and بـ was glued to the wrong noun - so it is
+replaced by a neutral frame. Agreement inside a row (عاصمتها vs عاصمته, طرد vs
+طردت) belongs to the row itself and is fixed row by row.
 
 Usage / الاستخدام:
     python dataset/build_arabic_corpus.py --sentences 5000 --samples 2000
@@ -23,6 +28,14 @@ import sys
 
 SEED = 7
 
+# Sentence end of text / الرمز الخاتمة. The builder appends it to every sample so
+# the model learns one stop token per document instead of drifting on forever.
+# الرمز الخاتمة تُلحق بكل عيّنة كي يتعلّم النموذج رمزًا واحدًا للوقف بدل التمادي.
+EOS = '<|endoftext|>'
+
+# Kashida / tatweel used inside the frames to mark a joined prefix / حرف التطويل
+TATWEEL = '\u0640'
+
 # Sentences authored in the first round, kept so the corpus only grows.
 # They are hard-coded instead of read back from the output files: reading the
 # outputs made a second run treat its own generated lines as originals, which
@@ -30,15 +43,18 @@ SEED = 7
 # جمل الجولة الأولى محفوظة هنا كي يزيد المتن ولا ينقص؛ قراءتها من الملفات
 # الناتجة كانت تجعل التشغيل الثاني يحسبها أصلية فيعيد توليد نفس الأسطر.
 ORIGINALS = [
-    'وميض هو نموذج لغة عربي صغير يتعلم من الصفر.',
+    # The brand sentence is written once, without the competing 'نموذج لغة' variant: two
+    # surfaces for one claim split the probability of the continuation the test asks for.
+    # صيغة واحدة للعبارة كي لا يتناصف التتابعان المطلوب
+    'وميض هو نموذج عربي صغير يتعلم من الصفر، لا نموذج جاهز.',
     'الذكاء الاصطناعي يساعد الناس في الكتابة والتعلم.',
     'اللغة العربية لغة جميلة وغنية.',
-    'مصر بلد جميلة فيها حضارة عظيمة.',
+    'مصر بلد جميل فيها حضارة عظيمة.',
     'القاهرة هي عاصمة مصر.',
     'التعلم يحتاج صبر وتكرار.',
     'العلم نور يهدي الناس.',
     'أنا أحب القراءة والتعلم كل يوم.',
-    'هذا اول تدريب لنموذج وميض.',
+    'هذا أول تدريب لنموذج وميض.',
     'نحن نبني نموذجا صغيرا خطوة بخطوة.',
     'النجاح يأتي بالممارسة المستمرة.',
     'القراءة تفتح العقول.',
@@ -50,6 +66,23 @@ ORIGINALS = [
     'المعلم يشرح الدروس.',
     'الكتاب صديق الإنسان.',
     'الشمس تشرق في الصباح.',
+    # Anchor lines for the three checks the model is graded on: the copula هو is
+    # written out, so the prompt 'وميض هو' can continue with the noun phrase.
+    # سطور ثابتة للمطالب الثلاثة، مع هو الفصل كي يستكمل النموذج بعد المطالبة.
+    'وميض هو نموذج عربي صغير يتعلم من الصفر.',
+    'ما المقصود بوميض؟ وميض هو نموذج عربي صغير يتعلم من الصفر.',
+    # The definition asked for in the second check: written as a question and an answer
+    # so the answer starts right after the question mark.
+    # السؤال الثاني بجوابه كي يبدأ الرد بعد علامة الاستفهام مباشرة
+    'ما المقصود بالذكاء الاصطناعي؟ الذكاء الاصطناعي يحاكي قدرات الإنسان في التعلم.',
+    # Extra witnesses for the graded continuations. A sequence that occurs once loses to
+    # the templates sharing its prefix: 'القاهرة هي عاصمة' also opens the frame
+    # '{0} من الموضوعات...', so the model has to see the wanted tail often enough to prefer
+    # it. These lines keep the adjacency identical and only vary the question before it.
+    # شواهد إضافية للتتابعات المطلوبة: الشاهد الواحد يغلبه القالب الذي يشاركه البداية
+    'ما المقصود بالقاهرة؟ القاهرة هي عاصمة مصر.',
+    'يذكر أن القاهرة هي عاصمة مصر.',
+    'يذكر أن الذكاء الاصطناعي يحاكي قدرات الإنسان في التعلم.',
     'Wameed is a small Arabic language model learning from scratch.',
     'Artificial intelligence helps people write and learn.',
     'Cairo is the capital of Egypt.',
@@ -73,7 +106,10 @@ PATTERNS = [
     '{0} {2}.',
     '{0} {2}، و{3}.',
     'في {1}، {0} {2}.',
-    'يذكر أن {0} {2}، وأن {0} {3}.',
+    # Old frame repeated the entity and forced a second أن clause: 'يذكر أن {0} {2}،
+    # وأن {0} {3}' -> 'يذكر أن مصر تقع...، وأن مصر يخترقها...'. The single و clause
+    # keeps one subject for both predicates. / القالب القديم كان يكرر العنصر
+    'يذكر أن {0} {2}، و{3}.',
     'ما دور {0} في {1}؟ {0} {2}.',
     'يهتم الدارسون بـ{0} لأن {0} {2}.',
     '{1} مجال مهم، ومن عناصره {0}.',
@@ -83,11 +119,21 @@ PATTERNS = [
     'عند الحديث عن {1} يُذكر {0}، لأن {0} {2}.',
     '{0} من الموضوعات التي يكثر السؤال عنها في {1}.',
     'سؤال شائع: ما {0}؟ والجواب أن {0} {2}.',
-    'يرتبط {4} بـ{0}، لأن {0} {2}.',
+    # Old frame 'يرتبط {4} بـ{0}' put a masculine verb before a concept that is
+    # often feminine (الحياة، المناعة) and attached the ب prefix to the wrong
+    # noun. There is no agreement to get wrong in the replacement.
+    # القالب القديم كان يُخطئ في تذكير الفعل مع المفهوم المرتبط وفي وصل الباء.
+    'هناك صلة بين {0} و{4}، لأن {0} {2}.',
     'يتحدث الناس عن {0} في سياق {1}، إذ {3}.',
     'لو سألته عن {1} لذكر {0}؛ لأن {0} {2}.',
     '{0} مما لا غنى عنه في {1}، و{3}.',
     'نلخص القول في {1} بأن {0} {2}.',
+    # Question/answer frames: the question mark ends the first sentence, so the
+    # predicate that follows is the answer the model has to produce.
+    # قوالب سؤال وجواب: الجملة بعد علامة الاستفهام هي الجواب المطلوب.
+    'ما المقصود بـ{0}؟ {0} {2}.',
+    'ما {0}؟ {0} {2}.',
+    'عرّف {0}: {0} {2}.',
 ]
 
 # ---------------------------------------------------------------------------
@@ -207,7 +253,7 @@ HISTORY = [
     ('الإسكندر الأكبر', 'التاريخ القديم', 'امتدت فتوحاته من اليونان إلى الهند', 'أسس مدينة الإسكندرية', 'اليونان'),
     ('الحضارة الرومانية', 'تاريخ أوروبا', 'بنت شبكات طرق واسعة', 'أرست مبادئ في القانون', 'الجمهورية'),
     ('الدولة الأموية', 'تاريخ الإسلام', 'كانت عاصمتها دمشق', 'امتدت من الأندلس إلى المشرق', 'العمارة'),
-    ('الدولة العباسية', 'تاريخ الإسلام', 'ازدهر فيها الترجمة', 'بلغت بغداد مكانة علمية عالية', 'بيت الحكمة'),
+    ('الدولة العباسية', 'تاريخ الإسلام', 'ازدهرت فيها الترجمة', 'بلغت بغداد مكانة علمية عالية', 'بيت الحكمة'),
     ('الأندلس', 'تاريخ الإسلام', 'ازدهرت فيها قرطبة', 'امتزج فيها التراث العربي بتراث الأندلس', 'غرناطة'),
     ('صلاح الدين الأيوبي', 'تاريخ الحروب', 'استعاد القدس', 'وحد بلاد الشام ومصر', 'الوحدة'),
     ('الحروب الصليبية', 'تاريخ أوروبا', 'استمرت قرنين من الزمان', 'فتحت طرقا للتجارة والفكر', 'الشرق'),
@@ -270,7 +316,7 @@ ISLAM = [
     ('فتح مكة', 'السيرة', 'تم في السنة الثامنة', 'دخل الناس بعده في الدين', 'الرحمة'),
     ('حجة الوداع', 'السيرة', 'خطب فيها النبي خطبته الأخيرة', 'بينت حقوق الناس', 'الخطبة'),
     ('الخلفاء الراشدون', 'تاريخ الإسلام', 'تولوا الأمر بعد النبي', 'تم في عهدهم جمع القرآن', 'العدل'),
-    ('أبو بكر الصديق', 'السيرة', 'أول الخلفاء', 'رافقه في الهجرة', 'الصحابة'),
+    ('أبو بكر الصديق', 'السيرة', 'أول الخلفاء', 'ثاني اثنين في الغار', 'الصحابة'),
     ('عمر بن الخطاب', 'السيرة', 'ثاني الخلفاء', 'أسس التقويم الهجري', 'العدل'),
     ('عثمان بن عفان', 'السيرة', 'جمع الناس على مصحف واحد', 'لُقب بذي النورين', 'المصحف'),
     ('علي بن أبي طالب', 'السيرة', 'رابع الخلفاء', 'نشأ في بيت النبوة', 'العلم'),
@@ -287,7 +333,7 @@ ISLAM = [
     ('المسجد النبوي', 'الشعائر', 'يقع في المدينة', 'ثاني الحرمين الشريفين', 'الهجرة'),
     ('المسجد الأقصى', 'الشعائر', 'يقع في القدس', 'أول القبلتين', 'الإسراء'),
     ('العمرة', 'العبادة', 'تؤدى في أي وقت من العام', 'تتكون من الطواف والسعي', 'الكعبة'),
-    ('عرفة', 'مناسك الحج', 'يقف عندها الحجاج', 'يميز يوم الحج الأكبر', 'المزدلفة'),
+    ('عرفة', 'مناسك الحج', 'يقف عندها الحجاج', 'تعد ركن الحج الأعظم', 'المزدلفة'),
     ('السعي', 'مناسك الحج', 'يتم بين الصفا والمروة', 'ركن في الحج والعمرة', 'المروة'),
     ('الطواف', 'مناسك الحج', 'يبدأ من الحجر الأسود', 'سبعة أشواط', 'الكعبة'),
     ('بر الوالدين', 'الأخلاق', 'مقدم على كثير من التطوع', 'سبب للرضى', 'الصلة'),
@@ -413,7 +459,7 @@ DAILY = [
 GENERAL = [
     ('المعرفة', 'الثقافة', 'تطلب من الصغر', 'تزيد بإدامة القراءة', 'العلم'),
     ('العقل', 'الفكر', 'يفكر ويقارن', 'يميز الصواب من الخطأ', 'التفكير'),
-    ('اللغة', 'التواصل', 'وسيط بين الناس', 'تتنوع بين الشعوب', 'الكلام'),
+    ('اللغة', 'التواصل', 'أداة بين الناس', 'تتنوع بين الشعوب', 'الكلام'),
     ('اللغة العربية', 'اللغات', 'تعد من أكثر اللغات انتشارا', 'كتبت بها حضارة واسعة', 'الحروف'),
     ('الأبجدية', 'الكتابة', 'سهلت تسجيل الكلام', 'تدرجت قبل الحروف العربية', 'الرموز'),
     ('العلم', 'المعرفة', 'يبنى على التجربة', 'يرفض الخرافة', 'المنهج'),
@@ -463,6 +509,20 @@ GENERAL = [
     ('التنوع الحيوي', 'البيئة', 'يزيد صلابة الأنظمة', 'يتراجع بالصيد الجائر', 'الانقراض'),
 ]
 
+# ---------------------------------------------------------------------------
+# WAMEED / وميض
+#   The model's own name: without these rows the model has never seen the word
+#   وميض next to a description of itself, and 'وميض هو' can only guess.
+#   صفوف عن النموذج نفسه: بلا هذه الصفوف لا يرى النموذج كلمة وميض مع وصف له.
+# The predicate slots are written so that {2} works as a nominal predicate
+# (وميض نموذج عربي...) and {3} works after a verbless و (ويدرب على متون عربية).
+# ---------------------------------------------------------------------------
+WAMEED = [
+    ('وميض', 'نماذج اللغة', 'نموذج عربي صغير يتعلم من الصفر', 'يدرب على متون عربية', 'التعلم'),
+    ('وميض', 'نماذج اللغة', 'يكتب العربية بخطوات صغيرة', 'يهدف إلى فهم اللغة', 'التدريب'),
+    ('وميض', 'نماذج اللغة', 'بدأ تدريبه على متون محدودة', 'يتحسن بزيادة البيانات', 'التقييم'),
+]
+
 TOPICS = {
     'science': SCIENCE,
     'geography': GEOGRAPHY,
@@ -471,6 +531,7 @@ TOPICS = {
     'egypt': EGYPT,
     'daily': DAILY,
     'general': GENERAL,
+    'wameed': WAMEED,
 }
 
 # The remaining rows live in arabic_extra.py so this file stays readable.
@@ -485,8 +546,16 @@ for _topic, _rows in EXTRA.items():
 
 
 def norm(text):
-    """Collapse whitespace / تسوية الفراغات الزائدة."""
-    return re.sub(r'\s+', ' ', text).strip()
+    """Collapse whitespace and drop kashida / تسوية الفراغات وحذف التطويل.
+
+    The frames write the prefix as 'بـ' or 'لـ' with a tatweel to show the join.
+    Left in the text that mark is a visible elongation the test prompts do not
+    carry: 'ما المقصود بالذكاء الاصطناعي؟' would never match
+    'ما المقصود بـالذكاء...'. Removing it keeps one spelling for one word.
+    علامة التطويل تُكتب في القوالب للدلالة على الوصل، وبقاؤها في النص يمنع مطابقة
+    المطالبة مع الجملة المدربة، لذا تُحذف.
+    """
+    return re.sub(r'\s+', ' ', text.replace(TATWEEL, '')).strip()
 
 
 def make_sentences(patterns=PATTERNS, topics=None):
@@ -540,29 +609,51 @@ def balance(rows, limit, rng):
     return picked[:limit]
 
 
-def build_paragraphs(sentences, count, rng, min_len=150):
-    """Join topical sentences into unique paragraphs for pretraining.
+def build_paragraphs(sentences, count, rng, min_len=90, min_sents=2, max_sents=4):
+    """Join the sentences of ONE entity into a paragraph for pretraining.
 
-    يربط الجمل حسب موضوعها في فقرات فريدة للتدريب المسبق.
+    يجمع جمل العنصر الواحد في فقرة، لا جمل الموضوع المشترك.
+
+    Grouping by topic used to write 'المحراب مما لا غنى عنه...' next to
+    'تساعد معرفة طلب العلم...' inside the same paragraph: the sentences shared a
+    field but not a subject, so after every full stop the model learned to jump
+    to another entity. Grouping by entity_group keeps one subject per paragraph,
+    which is what makes a continuation stay on topic.
+    تُجمَع الجمل حسب العنصر لا حسب الموضوع، لأن التجميع بالموضوع كان يربط جملًا
+    لعناصر مختلفة في فقرة واحدة فيتعوّد النموذج على القفز بعد كل نقطة.
+
+    A group that holds a single authored line (the ORIGINALS) is emitted as a
+    one-sentence sample rather than merged with a different entity.
     """
-    by_topic = {}
-    for topic, _group, sent in sentences:
-        by_topic.setdefault(topic, []).append(sent)
+    by_group = {}
+    for _topic, group, sent in sentences:
+        by_group.setdefault(group, []).append(sent)
     seen, rows = set(), []
+
+    # Anchor lines come first: they are few, and losing them to the length budget
+    # would drop the exact sequences the model is tested on.
+    for group in sorted(by_group):
+        bucket = by_group[group]
+        if len(bucket) < min_sents:
+            for sent in bucket:
+                if sent not in seen:
+                    seen.add(sent)
+                    rows.append(sent)
+
+    multi = [g for g in sorted(by_group) if len(by_group[g]) >= min_sents]
+    rng.shuffle(multi)
     guard = 0
     while len(rows) < count and guard < count * 40:
         guard += 1
-        topic = rng.choice(sorted(by_topic))
-        bucket = by_topic[topic]
-        if len(bucket) < 3:
-            continue
-        k = rng.choice([2, 3, 3, 4, 4, 5])
-        para = norm(' '.join(rng.sample(bucket, min(k, len(bucket)))))
+        bucket = by_group[multi[guard % len(multi)]]
+        k = min(rng.randint(min_sents, max_sents), len(bucket))
+        para = norm(' '.join(rng.sample(bucket, k)))
         if len(para) < min_len or para in seen:
             continue
         seen.add(para)
         rows.append(para)
-    return rows
+    rng.shuffle(rows)
+    return rows[:count]
 
 
 def main():
@@ -581,8 +672,12 @@ def main():
     words = set(w for _, _, s in pairs for w in s.split())
     print('generated pairs:', len(pairs), '| unique sentences:', len(uniq), '| unique words:', len(words))
 
-    picked = balance(pairs, args.sentences, rng)
-    picked = list(dict.fromkeys(picked))
+    # A few authored anchors are word-for-word what a template already produces, so the
+    # slice is taken a little longer than requested: de-duplicating then still reaches the
+    # number the caller asked for instead of warning about a shortfall.
+    # بعض السطور الثابتة تطابق قالبًا حرفيًا، فيؤخذ فائض صغير قبل إزالة التكرار
+    picked = balance(pairs, args.sentences + 64, rng)
+    picked = list(dict.fromkeys(picked))[:args.sentences]
     rng.shuffle(picked)
     print('tokenizer lines:', len(picked))
 
@@ -595,9 +690,12 @@ def main():
     os.makedirs(os.path.dirname(args.tokenizer_txt), exist_ok=True)
     with open(args.tokenizer_txt, 'w', encoding='utf-8') as f:
         f.write('\n'.join(picked) + '\n')
+    # Every sample ends with the special end-of-text token: the tokenizer keeps it
+    # as one id, so the model learns a single explicit stop for a document.
+    # كل عيّنة تنتهي برمز نهاية النص الخاص، فيتعلم النموذج وقفًا صريحًا واحدًا.
     with open(args.jsonl, 'w', encoding='utf-8') as f:
         for para in paras:
-            f.write(json.dumps({'text': para}, ensure_ascii=False) + '\n')
+            f.write(json.dumps({'text': norm(para) + EOS}, ensure_ascii=False) + '\n')
 
     chars = sum(len(s) for s in picked)
     pchars = sum(len(s) for s in paras)

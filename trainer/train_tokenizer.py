@@ -15,6 +15,9 @@ MIN_FREQUENCY = 1  # a pair must occur this often to become a merge / يجب ت�
 # 1 is required for the Arabic corpus: at min_frequency=2 BPE ran out of frequent
 # pairs at ~7.6k tokens and never reached the 8192 target. / القيمة 1 لازمة للمتن العربي
 # لأن 2 أوقفت التدريب عند نحو 7600 رمز دون بلوغ 8192.
+# The end-of-document token: the corpus builder appends it to every sample, so it
+# has to be the id the model is told to stop on. / رمز نهاية العيّنة، وهو ما يُطلب من النموذج التوقف عنده
+EOS_TOKEN = "<|endoftext|>"
 MAX_LINES = 0  # 0 means read all; a positive value takes only the first N lines (quick trial run) / القيمة 0 تعني قراءة كل الأسطر؛ القيمة الموجبة تقرأ أول N سطر فقط (تجربة سريعة)
 
 def get_texts(data_path, max_lines=MAX_LINES):
@@ -71,14 +74,14 @@ def get_texts(data_path, max_lines=MAX_LINES):
 def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPECIAL_TOKENS_NUM, min_frequency=MIN_FREQUENCY):
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    
+
     special_tokens_list = [
-        "<|endoftext|>", "<|im_start|>", "<|im_end|>", 
-        "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", 
-        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", 
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+        "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>",
+        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>",
         "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>", "<tts_pad>", "<tts_text_bos>", "<tts_text_eod>", "<tts_text_bos_single>"
     ]
-    
+
     additional_tokens_list = [
         "<tool_call>", "</tool_call>",
         "<tool_response>", "</tool_response>",
@@ -110,7 +113,7 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
             token_info['special'] = False
     with open(tokenizer_json_path, 'w', encoding='utf-8') as f:
         json.dump(tokenizer_data, f, ensure_ascii=False, indent=2)
-    
+
     added_tokens_decoder = {}
     for i, token in enumerate(all_special_tokens):
         idx = tokenizer.token_to_id(token)
@@ -131,7 +134,10 @@ def train_tokenizer(data_path, tokenizer_dir, vocab_size, special_tokens_num=SPE
         "additional_special_tokens": [t for t in special_tokens_list if t not in ["<|endoftext|>"]],
         "bos_token": "<|im_start|>",
         "clean_up_tokenization_spaces": False,
-        "eos_token": "<|im_end|>",
+        # im_end closes a chat turn, while endoftext is the document stop: every
+        # pretraining sample ends with it, so generation is asked to stop on it too.
+        # وسام im_end ينهي دور المحادثة، أما وسام endoftext فينهي الوثيقة كلها
+        "eos_token": EOS_TOKEN,
         "legacy": True,
         "model_max_length": 131072,
         "pad_token": "<|endoftext|>",
@@ -187,7 +193,7 @@ def eval_tokenizer(tokenizer_dir):
         # Mixed samples / عينات مختلطة
         "Python is a high-level programming language famous for its concise syntax and powerful ecosystem. It is widely used in data science, machine learning, and web development. Python لغة برمجة عالية المستوى تشتهر بصياغتها المختصرة وبيئتها القوية، وتُستخدم على نطاق واسع في علم البيانات وتعلم الآلة وتطوير الويب، ويمكن للمطورين الاستعانة بمكتبات مثل NumPy وPandas وPyTorch لبناء تطبيقات معقدة بسرعة. Learning Python is enjoyable because its code reads almost like English. Whether you are a beginner or an expert, Python offers something for everyone.",
     ]
-    
+
     total_compression = 0
     for i, text in enumerate(test_texts):
         encoded = tokenizer.encode(text)
@@ -196,7 +202,7 @@ def eval_tokenizer(tokenizer_dir):
         compression_ratio = char_count / token_count
         total_compression += compression_ratio
         print(f"Sample / عينة {i+1} | Chars: {char_count:4} | Tokens: {token_count:3} | Compression: {compression_ratio:.2f} | نسبة الضغط: {compression_ratio:.2f}")
-    
+
     print(f"Average compression ratio: {total_compression / len(test_texts):.2f} / متوسط نسبة الضغط: {total_compression / len(test_texts):.2f}")
     print('-'*100)
     print('Streaming decode (byte buffer) test: / اختبار فك الترميز المتدفق (مخزن بايت مؤقت):')

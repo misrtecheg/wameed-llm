@@ -86,8 +86,12 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="Gradient clipping threshold / عتبة قص التدرجات")
     parser.add_argument("--log_interval", type=int, default=50, help="Log print interval / فاصل طباعة السجلات")
     parser.add_argument("--save_interval", type=int, default=1000, help="Model save interval / فاصل حفظ النموذج")
-    parser.add_argument('--hidden_size', default=768, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
-    parser.add_argument('--num_hidden_layers', default=8, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
+    # Default size for the Arabic from-scratch run: 384 x 6 (~20M parameters with the
+    # 8192 vocabulary). A 256 x 4 model cannot hold the fact sentences of this corpus
+    # and repeats them instead of completing them.
+    # الحجم الافتراضي للتدريب من الصفر: 384×6 أي نحو عشرين مليون معامل
+    parser.add_argument('--hidden_size', default=384, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
+    parser.add_argument('--num_hidden_layers', default=6, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
     parser.add_argument('--max_seq_len', default=340, type=int, help="Maximum truncation length during training (Arabic 1 token ≈ 2~4 chars) / أقصى طول اقتطاع أثناء التدريب (العربية: رمز ≈ 2~4 أحرف)")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
     parser.add_argument('--seed', default=42, type=int, help="Random seed (under DDP each rank uses seed+rank, each epoch uses seed+epoch) / البذرة العشوائية (تحت DDP كل rank يستخدم seed+rank، وكل جولة seed+epoch)")

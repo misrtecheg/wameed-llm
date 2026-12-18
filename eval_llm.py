@@ -4,11 +4,43 @@ import argparse
 import random
 import warnings
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
+from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer, StoppingCriteria, StoppingCriteriaList
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from model.model_lora import *
 from trainer.trainer_utils import setup_seed, get_model_params
 warnings.filterwarnings('ignore')
+
+# Characters that end an Arabic sentence / الحروف التي تنهي الجملة العربية
+SENTENCE_ENDS = ('.', '؟', '!')
+
+class StopAtSentenceEnd(StoppingCriteria):
+    """Finish generation at the first sentence end of a short answer.
+
+    ايقاف التوليد عند أول نهاية جملة في الجواب القصير.
+
+    A small model has no learned notion of an answer's length: left to run it keeps
+    writing past the sentence that replies and drifts into other corpus sentences.
+    The corpus ends every document with the end-of-text token, which generate()
+    already honours through eos_token_id; this criteria covers the case where the
+    model writes the full stop but not the special token.
+    النموذج الصغير لا يقدّر طول الجواب فيتمادي بعد الجملة المطلوبة؛ رمز نهاية الوثيقة
+    مضمون عبر eos_token_id، وهذا المعيار يغطي الحالة التي تُكتب فيها النقطة دون الرمز.
+    """
+
+    def __init__(self, tokenizer, prompt_len, ends=SENTENCE_ENDS):
+        self.tokenizer = tokenizer
+        self.prompt_len = prompt_len
+        self.ends = ends
+
+    def __call__(self, input_ids, scores, **kwargs):
+        new = input_ids[0][self.prompt_len:]
+        if new.numel() == 0:
+            return False
+        # Only the last few tokens are decoded: a stop earlier would already have ended
+        # the run, so the sentence end can only appear at the tail. / تُفحص آخر الرموز فقط
+        tail = self.tokenizer.decode(new[-6:], skip_special_tokens=False)
+        return any(end in tail for end in self.ends)
+
 
 def init_model(args):
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
@@ -43,12 +75,13 @@ def main():
     parser.add_argument('--weight', default='full_sft', type=str, help="Weight name prefix (pretrain, full_sft, rlhf, reason, ppo_actor, grpo, spo) / بادئة اسم الوزن (pretrain، full_sft، rlhf، reason، ppo_actor، grpo، spo)")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA weight name (None to disable; options: lora_identity, lora_medical) / اسم وزن LoRA (None للتعطيل؛ الخيارات: lora_identity، lora_medical)")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank, must match training (default 16) / رتبة LoRA، يجب أن تطابق التدريب (الافتراضي 16)")
-    parser.add_argument('--hidden_size', default=768, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
-    parser.add_argument('--num_hidden_layers', default=8, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
+    parser.add_argument('--hidden_size', default=384, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
+    parser.add_argument('--num_hidden_layers', default=6, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="Enable RoPE position extrapolation (4x, only fixes positional encoding) / تفعيل استقراء مواضع RoPE (4 أضعاف، يعالج ترميز المواضع فقط)")
     parser.add_argument('--max_new_tokens', default=8192, type=int, help="Maximum generation length (note: not the model's true long-context ability) / أقصى طول للتوليد (ملاحظة: ليست قدرة النموذج الحقيقية على النصوص الطويلة)")
-    parser.add_argument('--temperature', default=0.85, type=float, help="Generation temperature, controls randomness (0-1, higher=more random) / حرارة التوليد، تتحكم في العشوائية (0-1، الأعلى أكثر عشوائية)")
+    parser.add_argument('--temperature', default=0.85, type=float, help="Generation temperature, controls randomness; 0 means greedy / حرارة التوليد تتحكم في العشوائية، والصفر يعني الجشع")
+    parser.add_argument('--stop_at_sentence', default=1, type=int, choices=[0, 1], help="End a short answer at the first '.', '؟' or '!' / إنهاء الجواب القصير عند أول نقطة أو علامة استفهام أو تعجب")
     parser.add_argument('--top_p', default=0.95, type=float, help="nucleus sampling threshold (0-1) / عتبة أخذ العينات nucleus (0-1)")
     parser.add_argument('--open_thinking', default=0, type=int, help="Enable adaptive thinking (0=no, 1=yes) / تفعيل التفكير التكيفي (0=لا، 1=نعم)")
     parser.add_argument('--historys', default=0, type=int, help="History rounds to carry (must be even; 0=no history) / جولات السجل المرفقة (يجب أن تكون زوجية؛ 0=بدون سجل)")
@@ -92,13 +125,20 @@ def main():
 
         print('🧠: ', end='')
         st = time.time()
+        prompt_len = len(inputs["input_ids"][0])
+        # The end-of-text token is only half the answer: the corpus teaches it as the end
+        # of a document, while the visible full stop ends the sentence the question asked.
+        # رمز نهاية الوثيقة نصف الرد، والنقطة هي نهاية الجملة المطلوبة
+        stopping = StoppingCriteriaList([StopAtSentenceEnd(tokenizer, prompt_len)]) if args.stop_at_sentence else None
+        greedy = args.temperature <= 0
         generated_ids = model.generate(
             inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
-            max_new_tokens=args.max_new_tokens, do_sample=True, streamer=streamer,
+            max_new_tokens=args.max_new_tokens, do_sample=not greedy, streamer=streamer,
             pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
-            top_p=args.top_p, temperature=args.temperature, repetition_penalty=1
+            stopping_criteria=stopping,
+            top_p=args.top_p, temperature=args.temperature if not greedy else 1.0, repetition_penalty=1
         )
-        response = tokenizer.decode(generated_ids[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
+        response = tokenizer.decode(generated_ids[0][prompt_len:], skip_special_tokens=True)
         conversation.append({"role": "assistant", "content": response})
         gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])
         print(f'\n[Speed]: {gen_tokens / (time.time() - st):.2f} tokens/s\n\n') if args.show_speed else print('\n\n')
