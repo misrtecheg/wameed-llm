@@ -9,6 +9,7 @@ Checks:
   * every line is exactly {"text": ...}
   * overlap with the synthetic file pretrain_t2t_mini.jsonl (sentences and paragraphs)
   * template leftovers: the synthetic builder's own templates must not appear
+  * the test-prompt phrases, counted in both corpora
   * token lengths against the training window
   * character mix (Arabic share) and repeat rate
   * source round-trip: the paragraph must appear inside the article it is credited to
@@ -95,6 +96,19 @@ log.write(f'sentences also present in the seed sentence file: {seed_hits}\n')
 # synthetic templates is only harmless when the paragraph really sits in its article.
 # تُحسب هنا ويحكم عليها بعد التحقق من المقالات الأصلية.
 tpl_hits = {t: [i for i, r in enumerate(rows) if t in r['text']] for t in TEMPLATES}
+
+# --- probes: is there a sentence the model could simply memorise? --------------
+# Phrases taken from the three test prompts. One that appears 0 times in the real
+# corpus but literally in the synthetic file shows that the old correct answer was
+# memorisation, while a new correct answer has to come from generalisation.
+# عبارة غائبة عن المتن الحقيقي وحاضرة حرفيًا في المتن الصناعي: دليل على الحفظ.
+PROBES = ['القاهرة هي عاصمة', 'عاصمة مصر', 'الذكاء الاصطناعي', 'وميض']
+log.write('\nhow often the test-prompt phrases occur (real corpus vs synthetic file):\n')
+for t in PROBES:
+    real_n = sum(1 for r in rows if t in r['text'])
+    synth_n = sum(1 for r in synth if t in r['text'])
+    log.write(f'  {t!r}: {real_n} of {len(rows)} real paragraphs, '
+              f'{synth_n} of {len(synth)} synthetic lines\n')
 
 # --- character mix and repetition --------------------------------------------
 ratios, dup_lines = [], 0

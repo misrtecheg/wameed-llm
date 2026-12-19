@@ -262,21 +262,37 @@ Retrained from scratch (`--from_weight none`): 14.21 M parameters, hidden 384 x 
 |---|---|---|---|---|---|---|
 | 1 | 7.87 | 7.02 | 6.50 | 6.39 | 6.06 | **5.82** |
 | 2 | 5.71 | 5.61 | 5.50 | 5.28 | 5.49 | **5.20** |
-| 3 | 4.84 | in progress | | | | |
+| 3 | 4.84 | 5.01 | 4.98 | 4.95 | 4.89 | **4.78** |
+| 4 | 4.60 | running | | | | |
 
-The first epoch drops from 9.01 (the uniform loss over 8 192 symbols) to 5.82; perplexity at epoch 3 step 25 is e^4.84 ≈ 126. One epoch costs about two hours of CPU here, because every sample is padded to the 340-token window while a paragraph averages 154 tokens.
+The numbers are per-batch loss, so they fluctuate inside an epoch; the "end of epoch" column is the one to read. The first epoch drops from 9.01 (the uniform loss over 8 192 symbols) to 5.82, and the last batch of epoch 3 sits at 4.78, a perplexity near 119. One epoch costs about two and a half hours of CPU here, because every sample is padded to the 340-token window while a paragraph averages 154 tokens; the 20 000 paragraphs are 3.1 M tokens.
 
-Greedy sampling (`--temperature 0 --stop_at_sentence 1`) against the epoch-3 checkpoint:
+Greedy sampling (`--temperature 0 --stop_at_sentence 1`) of the three test prompts at two checkpoints, the end of epoch 2 and the end of epoch 3:
 
-| prompt | continuation |
-|---|---|
-| `القاهرة هي عاصمة` | `مصر التي كانت تُعدّت في المنطقة، وهي جزء من الأراضي التي…` |
-| `ما المقصود بالذكاء الاصطناعي؟` | `لا يمكن أن يكون هذا النوع من هذا النوع من… الوقت، إلا أن هذا الأمر لا يُمكن أن يكون من الصعب…` |
-| `وميض هو` | `عبارة عن مجموعة من أنواع مختلفة من أنواع مختلفة من البكتيريا، مثل البويضة، والحيوانات…` |
+| prompt | end of epoch 2 (loss 5.20) | end of epoch 3 (loss 4.78) |
+|---|---|---|
+| `القاهرة هي عاصمة` | `مصر التي كانت تُعدّت في المنطقة، وهي جزء من الأراضي…` | `في سوريا، التي كانت تُعرف باسمها… أو من أوكرانيا…` |
+| `ما المقصود بالذكاء الاصطناعي؟` | `لا يمكن أن يكون هذا النوع من هذا النوع من… الوقت…` | `من الأمثلة على ذلك أن هذه التخصصات هي: - ما هي أسبابها؟` |
+| `وميض هو` | `عبارة عن مجموعة من أنواع مختلفة من… البكتيريا، مثل البويضة، والحيوانات…` | `مصطلح «السلسلة» في علم الأحياء، والذي يُعرف باسم «الآلهة» في القرن…` |
 
-Two things in that table are the point of the switch to real text. The phrase `عاصمة مصر` appears in **zero** of the 20 000 paragraphs — the model completed `القاهرة هي عاصمة` with `مصر` by generalising over the real articles that talk about capitals and cities, not by replaying a template the old synthetic corpus contained. And `وميض` now has no support at all, so the answer is fluent nonsense: the brand facts were only ever in the synthetic file, and removing it removed them. Repetition loops like `والحيوانات، والحيوانات` are what a 14 M model with 3.1 M training tokens still does; they shrink as the epochs continue.
+`dataset/verify_real_corpus.py` counts the phrases behind those prompts in both corpora, which is what makes the first row meaningful:
 
-أُعيد التدريب من الصفر على المتن الحقيقي: 14.21 مليون مُعامل، 384×6 طبقات، معجم 8192، نافذة 340، حزمة 16، وAdamW بمعدل 5e-4 مع تضاؤل جيب التمام على ست جولات. تنخفض الخسارة من 9.01 (التوزيع المنتظم على 8192 رمزًا) إلى 5.82 في الجولة الأولى ثم إلى 5.20 في الثانية و4.84 مطلع الثالثة، وتستغرق الجولة نحو ساعتين على المعالج لأن كل عيّنة تُحشو إلى 340 رمزًا بينما متوسط الفقرة 154 رمزًا. في التوليد الجشع يُكمل النموذج «القاهرة هي عاصمة» بـ«مصر»، مع أن عبارة «عاصمة مصر» لا ترد ولا مرة واحدة في العشرين ألف فقرة، أي أن الإجابة استنتاج من المقالات الحقيقية لا ترديدٌ لقالب صناعي. أما «وميض» فلا سند له في المتن الحقيقي بعد الآن، لذلك يأتي الجواب سليما نحويا وبلا معنى. وتتكرر الجمل مثل «والحيوانات، والحيوانات» لأن حجم النموذج والمتن ما زال صغيرين، وهذا يتقلص مع استمرار الجولات.
+| phrase | real corpus, 20 000 paragraphs | old synthetic file, 2 000 lines |
+|---|---|---|
+| `القاهرة هي عاصمة` | 0 | 3 |
+| `عاصمة مصر` | 0 | 6 |
+| `الذكاء الاصطناعي` | 27 | 6 |
+| `وميض` | 7 | 13 |
+
+Three conclusions, in order of confidence.
+
+* **The old answer was memorisation, the new one is not.** `dataset/pretrain_t2t_mini.jsonl` contains the literal lines `القاهرة هي عاصمة مصر.` and `يذكر أن القاهرة هي عاصمة مصر.`, so the earlier model's instant answer was recall, not knowledge. The real corpus never contains that phrase, yet the epoch-2 model still completed the prompt with `مصر` — that has to come from generalising over real articles about capitals and cities.
+* **The generalisation is genuine but not yet stable.** By the end of epoch 3 the same prompt answers `في سوريا…` instead. Lower training loss did not automatically consolidate the correct completion: with 3.1 M tokens a single fact is a thin signal, and greedy decoding makes it brittle. The useful next step is more real text, not more epochs over the same 20 000 paragraphs.
+* **`وميض` lost its footing, which is the intended consequence of the switch.** The brand facts existed only in the synthetic file. In the real corpus the word survives in seven paragraphs, all of them phone-repair guides where `وميض` means *flashing* a ROM (`طريق وميض ROM جديد`), so the answer is now fluent boilerplate about biology rather than a recited product line.
+
+Repetition loops such as `والحيوانات، والحيوانات` and the `لا يمكن أن يكون هذا النوع…` cycle are what a 14 M model on this much data still does; they shrink as the epochs continue. Weights go to `out/pretrain_real_384.pth` at every `--save_interval 250` steps.
+
+أُعيد التدريب من الصفر على المتن الحقيقي: 14.21 مليون مُعامل، 384×6 طبقات، معجم 8192، نافذة 340، حزمة 16، وAdamW بمعدل 5e-4 مع تضاؤل جيب التمام على ست جولات. تنخفض الخسارة من 9.01 (التوزيع المنتظم على 8192 رمزًا) إلى 5.82 في الجولة الأولى، ثم 5.20 في الثانية، ثم 4.78 في الثالثة، وتستغرق الجولة نحو ساعتين ونصف على المعالج، لأن كل عيّنة تُحشو إلى 340 رمزًا بينما متوسط الفقرة 154 رمزًا. أهم دليل في الجدولين: عبارة «القاهرة هي عاصمة» لا ترد في المتن الحقيقي إطلاقًا (صفر من 20000 فقرة)، بينما ترد حرفيًّا ثلاث مرات في المتن الصناعي القديم («القاهرة هي عاصمة مصر.»)، فكانت إجابة النموذج القديم استرجاعًا لا معرفة. لذلك فإن إجابة «مصر» عند نهاية الجولة الثانية استنتاجٌ من مقالات حقيقية عن العواصم لا ترديدٌ لقالب، لكنها لم تستقر، ففي نهاية الجولة الثالثة يجيب النموذج «في سوريا» بدلًا منها، والعلاج متن أوسع لا جولات أكثر على العشرين ألف فقرة. أما «وميض» فقد زال سندها: الكلمة موجودة في سبع فقرات فقط وكلها شروحات لهواتف تعني وميض النظام أي إعادة برمجته، لا اسم منتج، فجاء الجواب سليمًا نحوًا وبلا معنى. ويظل التكرار مثل «والحيوانات، والحيوانات» سمة نموذج حجمه أربعة عشر مليون مُعامل دُرب على هذا القدر من البيانات، وهو يتناقص مع استمرار الجولات.
 
 ---
 
