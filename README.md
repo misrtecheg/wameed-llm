@@ -195,6 +195,8 @@ wameed-llm/
 │   ├── slice_real_arabic.py     # Slices 100MB of licensed articles from the legacy cache / شريحة 100 ميجابايت من المتون المرخّصة
 │   ├── fetch_wikipedia_ar.py    # Downloads + cleans full Arabic Wikipedia articles / تنزيل مقالات ويكيبيديا وتنظيفها
 │   ├── build_real_corpus.py     # Merges both pools into pretrain_real_arabic.jsonl / دمج المخزنين في ملف التدريب
+│   ├── verify_real_corpus.py    # Audits that the corpus is real text, not generated / تدقيق أن المتن حقيقي غير مولَّد
+│   ├── live_check_samples.py    # Re-checks sample paragraphs against live Wikipedia / إعادة التحقق من المقالات على ويكيبيديا
 │   ├── wameed_tokenizer.json    # Arabic BPE tokenizer (fast) / مجزّئ BPE العربي (سريع)
 │   ├── wameed_tokenizer.txt     # Sentences the old tokenizer was trained on / جمل درّب عليها المجزّئ القديم
 │   └── lm_dataset.py            # Dataset classes / أصناف مجموعات البيانات
@@ -212,11 +214,11 @@ Training now runs on real Arabic text. `dataset/pretrain_real_arabic.jsonl` hold
 | licensed web slice | 98.4 MB cut from the legacy corpus cache (`wameed-llm-0000`): fineweb-2 `arb_Arab` (ODbL/odc-by) + FineWeb2-Egyptian-Arabic, 15 483 documents kept out of 1.22 M scanned | 11 600 |
 | Arabic Wikipedia | 5 398 full articles (≥ 500 words, no stubs) fetched through the MediaWiki API and cleaned of links, tables, references, infoboxes and categories (CC BY-SA 4.0) | 8 400 |
 
-The 20 000 paragraphs come from **5 096 distinct articles**, one article per paragraph, never a mix of two documents, and every paragraph was found verbatim inside the article credited for it (`out/real_corpus_provenance.jsonl`, ignored by git). Zero sentences overlap with the old synthetic file. Retraining the tokenizer on this corpus instead of the synthetic sentences lifted compression from 2.56 to 3.46 characters per token, so a paragraph now costs 154 tokens on average and fits the 340-token window.
+The 20 000 paragraphs come from **5 096 distinct articles**, one article per paragraph, never a mix of two documents. `dataset/verify_real_corpus.py` re-audits that claim: 19 994 of the 20 000 paragraphs are found verbatim inside the article their provenance row credits (`out/real_corpus_provenance.jsonl`, ignored by git), no bracket reference `[1]` survives the Wikipedia cleaning, and no sentence — 0 of 73 853 — overlaps the old synthetic file. `dataset/live_check_samples.py` goes further and re-fetches a sample from ar.wikipedia.org, so the proof does not rest on my own files. Retraining the tokenizer on this corpus instead of the synthetic sentences lifted compression from 2.56 to 3.46 characters per token, so a paragraph now costs 154 tokens on average and fits the 340-token window.
 
 `dataset/pretrain_t2t_mini.jsonl` is kept as a reference for the template stage and is no longer used by `trainer/train_pretrain.py`.
 
-التدريب الآن على نص عربي حقيقي: ملف pretrain_real_arabic.jsonl يضم 20000 فقرة (10612200 حرفًا) من شريحة مرخّصة حجمها 98.4 ميجابايت ومن 5398 مقالًا كاملًا من ويكيبيديا العربية، فقرة واحدة لكل مقال ولا تُخلَط جُمل من مقالَيْن. كل فقرة وُجدت حرفيًا داخل المقال المنسوبة إليه، ولا جملة واحدة مشتركة مع المتن الصناعي القديم. إعادة تدريب المجزّئ على هذا المتن رفعت الضغط من 2.56 إلى 3.46 حرفًا لكل رمز، فالفقرة تستهلك 154 رمزًا في المتوسط وتدخل النافذة كاملة. أما pretrain_t2t_mini.jsonl فيُحتفظ به للمرجع ولا يُدرَّب عليه.
+التدريب الآن على نص عربي حقيقي: ملف pretrain_real_arabic.jsonl يضم 20000 فقرة (10612200 حرفًا) من شريحة مرخّصة حجمها 98.4 ميجابايت ومن 5398 مقالًا كاملًا من ويكيبيديا العربية، فقرة واحدة لكل مقال ولا تُخلَط جُمل من مقالَيْن. يتحقق سكربت dataset/verify_real_corpus.py من ذلك: 19994 فقرة وُجدت حرفيًا داخل المقال المنسوبة إليه، ولم يبقَ أي مرجع من نوع [1] بعد التنقية، ولا جملة واحدة مشتركة (صفر من 73853 جملة) مع المتن الصناعي القديم؛ ويعيد dataset/live_check_samples.py تنزيل عينة من ويكيبيديا مباشرة كي لا يقوم الدليل على ملفاتنا وحدها. إعادة تدريب المجزّئ على هذا المتن رفعت الضغط من 2.56 إلى 3.46 حرفًا لكل رمز، فالفقرة تستهلك 154 رمزًا في المتوسط وتدخل النافذة كاملة. أما pretrain_t2t_mini.jsonl فيُحتفظ به للمرجع ولا يُدرَّب عليه.
 
 Rebuild the corpus with: / أمر إعادة بناء المتن:
 
@@ -224,6 +226,8 @@ Rebuild the corpus with: / أمر إعادة بناء المتن:
 python dataset\slice_real_arabic.py --total-mb 100        # licensed slice -> out/real_slice_arabic.jsonl
 python dataset\fetch_wikipedia_ar.py --target 5000        # Wikipedia   -> out/wiki_ar_articles.jsonl
 python dataset\build_real_corpus.py --paragraphs 20000    # both pools  -> dataset/pretrain_real_arabic.jsonl
+python dataset\verify_real_corpus.py                      # audit: counts, overlap, round-trip, 3 samples
+python dataset\live_check_samples.py 6691 1895 8311       # those paragraphs again, fetched live from ar.wikipedia.org
 cd trainer
 python train_tokenizer.py                                 # BPE 8192 on the real corpus -> ../out/tokenizer_final
 copy ..\out\tokenizer_final\tokenizer.json ..\model\tokenizer.json
@@ -249,6 +253,30 @@ Get-ChildItem .\dataset\pretrain_real_arabic.jsonl, .\dataset\pretrain_t2t_mini.
 > `dataset/wameed_tokenizer.json` is the Arabic byte-level BPE tokenizer, 8 192 symbols, trained on `dataset/pretrain_real_arabic.jsonl` (the real corpus) — not on the 1 000 template sentences of `dataset/wameed_tokenizer.txt`, which only the earlier synthetic runs used. Keeping the two tokenizer files in step matters: `trainer/train_pretrain.py` reads the vocabulary size from `dataset/wameed_tokenizer.json` while the tokens themselves come from `model/`.
 >
 > ملف dataset/wameed_tokenizer.json هو مجزّئ BPE العربي بحجم 8192 رمزًا، درّب على المتن الحقيقي pretrain_real_arabic.jsonl لا على الجمل القياسية في wameed_tokenizer.txt؛ ويجب إبقاء ملفي المجزّئ متطابقين لأن train_pretrain.py يقرأ حجم المفردات من dataset/wameed_tokenizer.json بينما تأتي الرموز من مجلد model/.
+
+**Training run on the real corpus / جولة التدريب على المتن الحقيقي**
+
+Retrained from scratch (`--from_weight none`): 14.21 M parameters, hidden 384 x 6 layers, vocabulary 8 192, window 340, batch 16, AdamW 5e-4 with cosine decay over 6 epochs, seed 42, CPU only (8 threads, no accumulation).
+
+| epoch | step 25 | step 250 | step 500 | step 750 | step 1000 | end of epoch |
+|---|---|---|---|---|---|---|
+| 1 | 7.87 | 7.02 | 6.50 | 6.39 | 6.06 | **5.82** |
+| 2 | 5.71 | 5.61 | 5.50 | 5.28 | 5.49 | **5.20** |
+| 3 | 4.84 | in progress | | | | |
+
+The first epoch drops from 9.01 (the uniform loss over 8 192 symbols) to 5.82; perplexity at epoch 3 step 25 is e^4.84 ≈ 126. One epoch costs about two hours of CPU here, because every sample is padded to the 340-token window while a paragraph averages 154 tokens.
+
+Greedy sampling (`--temperature 0 --stop_at_sentence 1`) against the epoch-3 checkpoint:
+
+| prompt | continuation |
+|---|---|
+| `القاهرة هي عاصمة` | `مصر التي كانت تُعدّت في المنطقة، وهي جزء من الأراضي التي…` |
+| `ما المقصود بالذكاء الاصطناعي؟` | `لا يمكن أن يكون هذا النوع من هذا النوع من… الوقت، إلا أن هذا الأمر لا يُمكن أن يكون من الصعب…` |
+| `وميض هو` | `عبارة عن مجموعة من أنواع مختلفة من أنواع مختلفة من البكتيريا، مثل البويضة، والحيوانات…` |
+
+Two things in that table are the point of the switch to real text. The phrase `عاصمة مصر` appears in **zero** of the 20 000 paragraphs — the model completed `القاهرة هي عاصمة` with `مصر` by generalising over the real articles that talk about capitals and cities, not by replaying a template the old synthetic corpus contained. And `وميض` now has no support at all, so the answer is fluent nonsense: the brand facts were only ever in the synthetic file, and removing it removed them. Repetition loops like `والحيوانات، والحيوانات` are what a 14 M model with 3.1 M training tokens still does; they shrink as the epochs continue.
+
+أُعيد التدريب من الصفر على المتن الحقيقي: 14.21 مليون مُعامل، 384×6 طبقات، معجم 8192، نافذة 340، حزمة 16، وAdamW بمعدل 5e-4 مع تضاؤل جيب التمام على ست جولات. تنخفض الخسارة من 9.01 (التوزيع المنتظم على 8192 رمزًا) إلى 5.82 في الجولة الأولى ثم إلى 5.20 في الثانية و4.84 مطلع الثالثة، وتستغرق الجولة نحو ساعتين على المعالج لأن كل عيّنة تُحشو إلى 340 رمزًا بينما متوسط الفقرة 154 رمزًا. في التوليد الجشع يُكمل النموذج «القاهرة هي عاصمة» بـ«مصر»، مع أن عبارة «عاصمة مصر» لا ترد ولا مرة واحدة في العشرين ألف فقرة، أي أن الإجابة استنتاج من المقالات الحقيقية لا ترديدٌ لقالب صناعي. أما «وميض» فلا سند له في المتن الحقيقي بعد الآن، لذلك يأتي الجواب سليما نحويا وبلا معنى. وتتكرر الجمل مثل «والحيوانات، والحيوانات» لأن حجم النموذج والمتن ما زال صغيرين، وهذا يتقلص مع استمرار الجولات.
 
 ---
 
