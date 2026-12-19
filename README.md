@@ -190,30 +190,65 @@ Training is finished for a first pass when the loss plateaus; then judge the cha
 ```
 wameed-llm/
 ├── dataset/                     # Tokenizer + training corpora / المجزّئ + بيانات التدريب
-│   ├── pretrain_t2t_mini.jsonl  # Pretraining samples / عيّنات التدريب المسبق
+│   ├── pretrain_real_arabic.jsonl # Real Arabic paragraphs (default training corpus) / فقرات عربية حقيقية (متن التدريب الافتراضي)
+│   ├── pretrain_t2t_mini.jsonl  # Earlier template-built samples, reference only / عيّنات القوالب السابقة للمرجع فقط
+│   ├── slice_real_arabic.py     # Slices 100MB of licensed articles from the legacy cache / شريحة 100 ميجابايت من المتون المرخّصة
+│   ├── fetch_wikipedia_ar.py    # Downloads + cleans full Arabic Wikipedia articles / تنزيل مقالات ويكيبيديا وتنظيفها
+│   ├── build_real_corpus.py     # Merges both pools into pretrain_real_arabic.jsonl / دمج المخزنين في ملف التدريب
 │   ├── wameed_tokenizer.json    # Arabic BPE tokenizer (fast) / مجزّئ BPE العربي (سريع)
-│   ├── wameed_tokenizer.txt     # Arabic sentences used to train the tokenizer / جمل عربية دُرّب عليها المجزّئ
+│   ├── wameed_tokenizer.txt     # Sentences the old tokenizer was trained on / جمل درّب عليها المجزّئ القديم
 │   └── lm_dataset.py            # Dataset classes / أصناف مجموعات البيانات
 ├── model/                       # Architecture + default tokenizer / البنية + المجزّئ الافتراضي
 ├── trainer/                     # Training scripts / سكربتات التدريب
 ├── scripts/                     # Conversion, API server, web demo / التحويل وواجهة الخدمة والعرض
-├── out/                         # Trained weights (*.pth) / أوزان النموذج المدرب
+├── out/                         # Trained weights (*.pth), ignored by git / أوزان التدريب (متجاهلة في git)
 └── checkpoints/                 # Resume states / حالات الاستئناف
+```
+
+Training now runs on real Arabic text. `dataset/pretrain_real_arabic.jsonl` holds **20 000 paragraphs / 10 612 200 characters** taken from two licensed pools and rebuilt by `dataset/build_real_corpus.py`:
+
+| pool | what it is | paragraphs in the file |
+|---|---|---|
+| licensed web slice | 98.4 MB cut from the legacy corpus cache (`wameed-llm-0000`): fineweb-2 `arb_Arab` (ODbL/odc-by) + FineWeb2-Egyptian-Arabic, 15 483 documents kept out of 1.22 M scanned | 11 600 |
+| Arabic Wikipedia | 5 398 full articles (≥ 500 words, no stubs) fetched through the MediaWiki API and cleaned of links, tables, references, infoboxes and categories (CC BY-SA 4.0) | 8 400 |
+
+The 20 000 paragraphs come from **5 096 distinct articles**, one article per paragraph, never a mix of two documents, and every paragraph was found verbatim inside the article credited for it (`out/real_corpus_provenance.jsonl`, ignored by git). Zero sentences overlap with the old synthetic file. Retraining the tokenizer on this corpus instead of the synthetic sentences lifted compression from 2.56 to 3.46 characters per token, so a paragraph now costs 154 tokens on average and fits the 340-token window.
+
+`dataset/pretrain_t2t_mini.jsonl` is kept as a reference for the template stage and is no longer used by `trainer/train_pretrain.py`.
+
+التدريب الآن على نص عربي حقيقي: ملف pretrain_real_arabic.jsonl يضم 20000 فقرة (10612200 حرفًا) من شريحة مرخّصة حجمها 98.4 ميجابايت ومن 5398 مقالًا كاملًا من ويكيبيديا العربية، فقرة واحدة لكل مقال ولا تُخلَط جُمل من مقالَيْن. كل فقرة وُجدت حرفيًا داخل المقال المنسوبة إليه، ولا جملة واحدة مشتركة مع المتن الصناعي القديم. إعادة تدريب المجزّئ على هذا المتن رفعت الضغط من 2.56 إلى 3.46 حرفًا لكل رمز، فالفقرة تستهلك 154 رمزًا في المتوسط وتدخل النافذة كاملة. أما pretrain_t2t_mini.jsonl فيُحتفظ به للمرجع ولا يُدرَّب عليه.
+
+Rebuild the corpus with: / أمر إعادة بناء المتن:
+
+```powershell
+python dataset\slice_real_arabic.py --total-mb 100        # licensed slice -> out/real_slice_arabic.jsonl
+python dataset\fetch_wikipedia_ar.py --target 5000        # Wikipedia   -> out/wiki_ar_articles.jsonl
+python dataset\build_real_corpus.py --paragraphs 20000    # both pools  -> dataset/pretrain_real_arabic.jsonl
+cd trainer
+python train_tokenizer.py                                 # BPE 8192 on the real corpus -> ../out/tokenizer_final
+copy ..\out\tokenizer_final\tokenizer.json ..\model\tokenizer.json
+python train_pretrain.py                                  # from scratch on the real corpus
+```
+
+A top-up pass is supported by the Wikipedia fetcher, because a first run rarely fills every topic:
+
+```powershell
+python dataset\fetch_wikipedia_ar.py --append --only-topics sports,geography --per-topic 850
 ```
 
 Keep the Wameed data files in place; they must never be deleted: / أبقِ ملفات بيانات Wameed كما هي ولا تحذفها أبدًا:
 
 ```powershell
-Get-ChildItem .\dataset\pretrain_t2t_mini.jsonl, .\dataset\wameed_tokenizer.json, .\dataset\wameed_tokenizer.txt
+Get-ChildItem .\dataset\pretrain_real_arabic.jsonl, .\dataset\pretrain_t2t_mini.jsonl, .\dataset\wameed_tokenizer.json, .\dataset\wameed_tokenizer.txt
 ```
 
 > The training scripts load the tokenizer from the `model/` folder (default `tokenizer_path='../model'` in `trainer/trainer_utils.py`). To train with the Arabic Wameed tokenizer, copy `dataset/wameed_tokenizer.json` to `model/tokenizer.json` (and keep a matching `model/tokenizer_config.json`), or pass another folder to `init_model`.
 >
 > تقرأ سكربتات التدريب المجزّئ من مجلد model/ (القيمة الافتراضية tokenizer_path='../model' في trainer/trainer_utils.py). وللتدريب بالمجزّئ العربي الخاص بـ Wameed انسخ dataset/wameed_tokenizer.json إلى model/tokenizer.json مع إبقاء model/tokenizer_config.json مطابقًا، أو مرّر مجلدًا آخر إلى init_model.
 >
-> `dataset/wameed_tokenizer.json` is the Arabic tokenizer trained on the 1,000 Arabic sentences of `dataset/wameed_tokenizer.txt`; it holds `531` symbols, whereas the mainline vocabulary described in the Data Introduction section below has `6,400` entries. Use the Arabic one for Arabic experiments and keep the mainline file for reproducing the mainline results.
+> `dataset/wameed_tokenizer.json` is the Arabic byte-level BPE tokenizer, 8 192 symbols, trained on `dataset/pretrain_real_arabic.jsonl` (the real corpus) — not on the 1 000 template sentences of `dataset/wameed_tokenizer.txt`, which only the earlier synthetic runs used. Keeping the two tokenizer files in step matters: `trainer/train_pretrain.py` reads the vocabulary size from `dataset/wameed_tokenizer.json` while the tokens themselves come from `model/`.
 >
-> ملف dataset/wameed_tokenizer.json هو المجزّئ العربي الذي دُرّب على 1000 جملة عربية داخل dataset/wameed_tokenizer.txt، ويحوي 531 رمزًا، بينما مفردات الخط الرئيسي الموضّحة في قسم «مقدمة البيانات» أدناه تبلغ 6400 مدخلًا؛ استخدم العربي للتجارب العربية وأبقِ الملف الرئيسي لإعادة الإنتاج.
+> ملف dataset/wameed_tokenizer.json هو مجزّئ BPE العربي بحجم 8192 رمزًا، درّب على المتن الحقيقي pretrain_real_arabic.jsonl لا على الجمل القياسية في wameed_tokenizer.txt؛ ويجب إبقاء ملفي المجزّئ متطابقين لأن train_pretrain.py يقرأ حجم المفردات من dataset/wameed_tokenizer.json بينما تأتي الرموز من مجلد model/.
 
 ---
 

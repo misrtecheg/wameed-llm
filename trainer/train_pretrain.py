@@ -95,7 +95,10 @@ if __name__ == "__main__":
     parser.add_argument('--max_seq_len', default=340, type=int, help="Maximum truncation length during training (Arabic 1 token ≈ 2~4 chars) / أقصى طول اقتطاع أثناء التدريب (العربية: رمز ≈ 2~4 أحرف)")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
     parser.add_argument('--seed', default=42, type=int, help="Random seed (under DDP each rank uses seed+rank, each epoch uses seed+epoch) / البذرة العشوائية (تحت DDP كل rank يستخدم seed+rank، وكل جولة seed+epoch)")
-    parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl", help="Pretraining data path / مسار بيانات التدريب المسبق")
+    parser.add_argument("--data_path", type=str, default="../dataset/pretrain_real_arabic.jsonl",
+                        help="Pretraining data path. The real Arabic corpus (dataset/pretrain_real_arabic.jsonl) "
+                             "is the default now; the old synthetic pretrain_t2t_mini.jsonl is kept for reference "
+                             "only and is no longer trained on. / مسار بيانات التدريب المسبق: المتن الحقيقي الآن")
     parser.add_argument("--tokenizer_json", type=str, default="../dataset/wameed_tokenizer.json", help="Tokenizer file that sets the vocabulary size / ملف المجزّئ الذي يحدد حجم المفردات")
     parser.add_argument('--from_weight', default='none', type=str, help="Weight to train from; none starts from scratch / الوزن الذي يُبدأ منه التدريب، none يبدأ من الصفر")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="Auto detect & resume (0=no, 1=yes) / الكشف والاستئناف التلقائي (0=لا، 1=نعم)")

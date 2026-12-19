@@ -5,9 +5,13 @@ import json
 import argparse
 from tokenizers import decoders, models, pre_tokenizers, trainers, Tokenizer
 
-# The Arabic sentence file alone cannot fill an 8192 vocabulary, so the BPE runs on it
-# together with the pretraining corpus. / ملف الجمل وحده لا يملأ قاموس 8192 فيُدرَّب مع متن التدريب
-DATA_PATH = ['../dataset/wameed_tokenizer.txt', '../dataset/pretrain_t2t_mini.jsonl']
+# The BPE runs on the real Arabic corpus. The synthetic sentence file
+# (dataset/wameed_tokenizer.txt) is left out on purpose: the tokenizer is meant to see the
+# same distribution the model is trained on, and that distribution is now real articles.
+# It can be added back with --data_path if the seed sentences are wanted again.
+# يُدرَّب المجزّئ على المتن العربي الحقيقي وحده ليطابق توزيع التدريب؛ يمكن إضافة ملف الجمل
+# الاصطناعية بوساطة --data_path عند الحاجة.
+DATA_PATH = ['../dataset/pretrain_real_arabic.jsonl']
 TOKENIZER_DIR = '../out/tokenizer_final'
 VOCAB_SIZE = 8192
 SPECIAL_TOKENS_NUM = 36
@@ -15,7 +19,7 @@ MIN_FREQUENCY = 1  # a pair must occur this often to become a merge / يجب ت�
 # 1 is required for the Arabic corpus: at min_frequency=2 BPE ran out of frequent
 # pairs at ~7.6k tokens and never reached the 8192 target. / القيمة 1 لازمة للمتن العربي
 # لأن 2 أوقفت التدريب عند نحو 7600 رمز دون بلوغ 8192.
-# The end-of-document token: the corpus builder appends it to every sample, so it
+# The end-of-document token: PretrainDataset puts it at the end of every sample, so it
 # has to be the id the model is told to stop on. / رمز نهاية العيّنة، وهو ما يُطلب من النموذج التوقف عنده
 EOS_TOKEN = "<|endoftext|>"
 MAX_LINES = 0  # 0 means read all; a positive value takes only the first N lines (quick trial run) / القيمة 0 تعني قراءة كل الأسطر؛ القيمة الموجبة تقرأ أول N سطر فقط (تجربة سريعة)
