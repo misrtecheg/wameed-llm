@@ -23,7 +23,7 @@ from trainer.trainer_utils import (
     save_resume, load_resume_strict, build_run_meta, atomic_torch_save, publish_final_output,
     verify_final_output, assert_within_sandbox, legacy_base_evidence, build_and_load_model,
     inspect_completion_record, new_session_id, make_pair_payloads, commit_generation,
-    resolve_committed,
+    resolve_committed, _ref_path as _genref_path,
 )
 
 warnings.filterwarnings('ignore')
@@ -232,12 +232,19 @@ if __name__ == "__main__":
         # qualify. Only a genuinely ABSENT record may enter legacy import, and only with an
         # explicit opt-in plus independent operator-supplied SHA-256 evidence; a present-but-
         # invalid record is a hard reject (exit 8) even when legacy import is enabled.
+        base_selection = None
+        base_allow_legacy = False
+        base_expected_sha = None
         if args.from_weight != 'none' and os.path.exists(base_weight_path):
             rr = inspect_completion_record(base_weight_path, expected_stage='pretrain')
             if rr.ok:
+                # One immutable selection carried from validation through actual loading.
+                base_selection = rr.selection
                 _base_tokenizer_identity = (rr.record.get('run_meta') or {}).get('tokenizer_identity_sha256')
                 Logger(f'[BASE] official pretrain base verified via completion record: {base_weight_path}')
             elif rr.state == 'absent':
+                if os.path.exists(_genref_path(base_weight_path)):
+                    raise ResumeError(8, f'[STOP] official base {base_weight_path} has a committed generation reference but no completion record (intermediate or unpublished output); legacy import cannot override / مخرج أساس غير مكتمل')
                 if args.allow_legacy_base == 1:
                     ev = legacy_base_evidence(base_weight_path)
                     supplied = (args.legacy_base_sha256 or '').strip().lower()
@@ -245,6 +252,8 @@ if __name__ == "__main__":
                         raise ResumeError(8, '[STOP] legacy import requires independent operator evidence --legacy_base_sha256 identifying the approved pretrain weight; never derived from the candidate / دليل المشغّل مفقود')
                     if supplied != ev['sha256']:
                         raise ResumeError(8, f'[STOP] legacy base digest mismatch: operator evidence {supplied} != actual {ev["sha256"]}; refusing / عدم تطابق بصمة الوزن القديم')
+                    base_allow_legacy = True
+                    base_expected_sha = supplied
                     Logger(f'[LEGACY] base {ev["path"]} has NO completion record; importing documented legacy pretrain base READ-ONLY against operator evidence, bytes={ev["bytes"]}, sha256={ev["sha256"]}. No certificate is issued for it / استيراد دون شهادة')
                 else:
                     raise ResumeError(8, f'[STOP] official base {base_weight_path} has no completion record and legacy import is not enabled. Finish/verify the pretrain base, or pass --allow_legacy_base 1 WITH --legacy_base_sha256 / الأساس غير موثّق')
@@ -258,7 +267,10 @@ if __name__ == "__main__":
 
         model, tokenizer, info = build_and_load_model(
             lm_config, args.from_weight, args.base_dir, args.tokenizer_path, args.device,
-            strict=True, tokenizer_json=args.tokenizer_json)
+            strict=True, tokenizer_json=args.tokenizer_json,
+            selection=base_selection, allow_legacy_canonical=base_allow_legacy,
+            expected_stage='pretrain' if args.from_weight != 'none' else None,
+            expected_sha256=base_expected_sha)
 
         # The runtime tokenizer that will actually train must be the SAME identity certified in
         # the pretrain base record; a swapped mapping with unchanged vocab size is rejected.

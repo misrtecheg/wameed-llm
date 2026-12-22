@@ -6,6 +6,7 @@ import sys
 __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import ast
+import io
 import json
 import operator
 import random
@@ -171,14 +172,27 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
         lm_config.vocab_size = len(tokenizer)
     model = WameedForCausalLM(lm_config)
 
-    if from_weight!= 'none':
+    if from_weight != 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-        # Weight files hold tensors only, so weights_only=True is enough and cannot run
-        # code from a checkpoint. / ملفات الأوزان tensors فقط، لذا weights_only=True كافية
-        weights = torch.load(weight_path, map_location='cpu', weights_only=True)
-        model.load_state_dict(weights, strict=False)
-        del weights
+        rr = inspect_completion_record(weight_path)
+        if rr.state == 'valid':
+            sel = rr.selection
+            _check_selection_config(sel, lm_config, tokenizer_identity(tokenizer), len(tokenizer))
+            weights = sel.load_weight()
+            model.load_state_dict(weights, strict=True)
+            del weights
+        elif rr.state == 'absent':
+            if os.path.exists(_ref_path(weight_path)):
+                raise ResumeError(8, f'[BASE] {weight_path} has a committed generation reference but no completion record; refusing alias fallback / مخرج غير مكتمل')
+            # Raw historical/intermediate weight without any record or generation reference.
+            # Weight files hold tensors only, so weights_only=True is enough and cannot run
+            # code from a checkpoint. / ملفات الأوزان tensors فقط، لذا weights_only=True كافية
+            weights = torch.load(weight_path, map_location='cpu', weights_only=True)
+            model.load_state_dict(weights, strict=False)
+            del weights
+        else:
+            raise ResumeError(8, f'[BASE] {weight_path} has a present but INVALID completion record ({rr.state}: {rr.reason}); refusing / سجل الأساس تالف')
 
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
@@ -397,15 +411,134 @@ def _assert_pair_consistent(weight_file, resume_file):
     return True
 
 
+class VerifiedSelection:
+    """Immutable, hash-pinned selection of ONE certified (weight, resume) pair.
+
+    Produced by inspect_completion_record after validating the record's bindings to
+    the real checkpoint metadata and terminal counters. Paths, sizes, SHA-256 digests,
+    generation id, record and run metadata are frozen at validation time. Loading
+    re-checks BOTH artifacts byte-for-byte against the pinned digests and deserialises
+    only from those verified bytes, so a later pointer switch, canonical alias rewrite
+    or metadata edit can never swap what is loaded.
+    اختيار غير قابل للتغيير لجيل موثّق واحد مع تثبيت البصمات والبيانات الوصفية."""
+    __slots__ = ('_weight_path', '_resume_path', '_weight_sha256', '_resume_sha256',
+                 '_weight_bytes', '_resume_bytes', '_record_json', '_run_meta_json',
+                 '_gid', '_frozen')
+
+    def __init__(self, weight_path, resume_path, weight_sha256, resume_sha256,
+                 weight_bytes, resume_bytes, record, run_meta, gid=None):
+        object.__setattr__(self, '_weight_path', os.path.abspath(weight_path))
+        object.__setattr__(self, '_resume_path', os.path.abspath(resume_path))
+        object.__setattr__(self, '_weight_sha256', str(weight_sha256))
+        object.__setattr__(self, '_resume_sha256', str(resume_sha256))
+        object.__setattr__(self, '_weight_bytes', int(weight_bytes))
+        object.__setattr__(self, '_resume_bytes', int(resume_bytes))
+        object.__setattr__(self, '_record_json', json.dumps(record, sort_keys=True, ensure_ascii=False, default=str))
+        object.__setattr__(self, '_run_meta_json', json.dumps(run_meta, sort_keys=True, ensure_ascii=False, default=str))
+        object.__setattr__(self, '_gid', gid)
+        object.__setattr__(self, '_frozen', True)
+
+    def __setattr__(self, name, value):
+        raise AttributeError('VerifiedSelection is immutable')
+
+    def __delattr__(self, name):
+        raise AttributeError('VerifiedSelection is immutable')
+
+    @property
+    def weight_path(self):
+        return self._weight_path
+
+    @property
+    def resume_path(self):
+        return self._resume_path
+
+    @property
+    def weight_sha256(self):
+        return self._weight_sha256
+
+    @property
+    def resume_sha256(self):
+        return self._resume_sha256
+
+    @property
+    def weight_bytes(self):
+        return self._weight_bytes
+
+    @property
+    def resume_bytes(self):
+        return self._resume_bytes
+
+    @property
+    def gid(self):
+        return self._gid
+
+    @property
+    def record(self):
+        return json.loads(self._record_json)
+
+    @property
+    def run_meta(self):
+        return json.loads(self._run_meta_json)
+
+    def _read_pinned(self, path, sha, size, label):
+        try:
+            with open(path, 'rb') as fh:
+                data = fh.read()
+        except OSError as exc:
+            raise ResumeError(10, f'[VERIFY] certified {label} disappeared after verification: {path} ({type(exc).__name__}) / اختفى الملف الموثّق')
+        if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+            raise ResumeError(10, f'[VERIFY] certified {label} changed after verification: {path} / تغيّر الملف الموثّق')
+        return data
+
+    def verify_unchanged(self):
+        """Re-hash BOTH bound artifacts; raise code 10 on any missing/changed byte."""
+        for path, sha, size, label in (
+                (self._weight_path, self._weight_sha256, self._weight_bytes, 'weight artifact'),
+                (self._resume_path, self._resume_sha256, self._resume_bytes, 'resume artifact')):
+            if not os.path.exists(path):
+                raise ResumeError(10, f'[VERIFY] certified {label} disappeared after verification: {path} / اختفى الملف الموثّق')
+            if os.path.getsize(path) != size or sha256_file(path) != sha:
+                raise ResumeError(10, f'[VERIFY] certified {label} changed after verification: {path} / تغيّر الملف الموثّق')
+        return True
+
+    def load_weight(self):
+        """Verify BOTH artifacts are unchanged, then deserialise the weight from the
+        exact verified bytes (never reopening a mutable alias or current pointer)."""
+        self._read_pinned(self._resume_path, self._resume_sha256, self._resume_bytes, 'resume artifact')
+        data = self._read_pinned(self._weight_path, self._weight_sha256, self._weight_bytes, 'weight artifact')
+        try:
+            return torch.load(io.BytesIO(data), map_location='cpu', weights_only=True)
+        except Exception as exc:
+            raise ResumeError(10, f'[VERIFY] certified weight payload unreadable: {type(exc).__name__}: {exc} / تعذّر قراءة الوزن الموثّق')
+
+    def load_resume(self):
+        """Verify BOTH artifacts are unchanged, then deserialise the resume payload from
+        the exact verified bytes."""
+        self._read_pinned(self._weight_path, self._weight_sha256, self._weight_bytes, 'weight artifact')
+        data = self._read_pinned(self._resume_path, self._resume_sha256, self._resume_bytes, 'resume artifact')
+        try:
+            return torch.load(io.BytesIO(data), map_location='cpu', weights_only=True)
+        except Exception as exc:
+            raise ResumeError(10, f'[VERIFY] certified resume payload unreadable: {type(exc).__name__}: {exc} / تعذّر قراءة الاستئناف الموثّق')
+
+    def __repr__(self):
+        return 'VerifiedSelection(weight_path=%r, resume_path=%r, gid=%r, weight_sha256=%r)' % (
+            self._weight_path, self._resume_path, self._gid, self._weight_sha256)
+
+
 class RecordResult:
     """Typed completion-record inspection: state is one of 'absent', 'unreadable',
     'invalid', 'valid'. Lets callers tell a genuine no-record output from a corrupt or
-    mismatched one. حالة سجل نوعية لتمييز الغياب عن التلف."""
-    def __init__(self, state, ok, reason, record=None):
+    mismatched one. A valid result carries the immutable VerifiedSelection that every
+    loader must use instead of re-resolving aliases. حالة سجل نوعية لتمييز الغياب عن التلف."""
+    def __init__(self, state, ok, reason, record=None, selection=None):
         self.state = state
         self.ok = ok
         self.reason = reason
         self.record = record
+        self.selection = selection
+        self.weight_path = selection.weight_path if selection is not None else None
+        self.resume_path = selection.resume_path if selection is not None else None
 
 
 def resolve_base_weight_sha256(weight_path):
@@ -953,23 +1086,36 @@ def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=()):
 
 
 def resolve_committed(weight_path, resume_path):
-    """Return the authoritative committed (weight, resume) paths, relocatable with the bundle
-    via stored relpaths; fall back to the canonical names when there is no reference.
-    إرجاع ملفات الجيل المنشور أو الأسماء الأصلية."""
+    """Return the authoritative committed (weight, resume) paths. With a generation
+    reference the reference is authoritative: a malformed reference or a missing member
+    is a hard refusal (never a silent fallback to canonical/alias files). Only a
+    genuinely absent reference falls back to the canonical names for uncommitted saves.
+    إرجاع ملفات الجيل المنشور؛ المرجع التالف أو العضو المفقود يُرفض ولا يُستبدل بالاسم الأصلي."""
     rp = _ref_path(weight_path)
-    if os.path.exists(rp):
-        try:
-            with open(rp, encoding='utf-8') as fh:
-                ref = json.loads(fh.read())
-        except Exception:
-            ref = None
-        if ref and ref.get('schema') == GENREF_SCHEMA:
-            base = os.path.dirname(os.path.abspath(rp))
-            w = os.path.join(base, ref['weight']['relpath'])
-            r = os.path.join(base, ref['resume']['relpath'])
-            if os.path.exists(w) and os.path.exists(r):
-                return w, r, ref
-    return weight_path, resume_path, None
+    if not os.path.exists(rp):
+        return weight_path, resume_path, None
+    try:
+        with open(rp, encoding='utf-8') as fh:
+            ref = json.loads(fh.read())
+    except Exception as exc:
+        raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {rp} ({type(exc).__name__}) / مرجع الجيل تالف')
+    if not isinstance(ref, dict) or ref.get('schema') != GENREF_SCHEMA:
+        raise ResumeError(10, f'[SAVE] committed generation reference has an unknown schema: {rp} / مخطط مرجع غير معروف')
+    gid = ref.get('gid')
+    if not isinstance(gid, str) or not gid:
+        raise ResumeError(10, f'[SAVE] committed generation reference has no generation id: {rp} / مرجع بلا معرّف جيل')
+    rels = []
+    for key in ('weight', 'resume'):
+        ent = ref.get(key)
+        if not isinstance(ent, dict) or not isinstance(ent.get('relpath'), str) or not ent.get('relpath'):
+            raise ResumeError(10, f'[SAVE] committed generation reference is missing the {key} relpath: {rp} / مرجع ناقص')
+        rels.append(ent['relpath'])
+    base = os.path.dirname(os.path.abspath(rp))
+    w = os.path.normpath(os.path.join(base, rels[0]))
+    r = os.path.normpath(os.path.join(base, rels[1]))
+    if not os.path.exists(w) or not os.path.exists(r):
+        raise ResumeError(10, f'[SAVE] committed generation reference points to missing member(s): {w} / {r} / عضو مرجع مفقود')
+    return w, r, ref
 
 
 def _record_files_entry(path, root):
@@ -978,20 +1124,25 @@ def _record_files_entry(path, root):
             'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
 
 
-def _resolve_entry(ent, root, explicit):
-    if explicit is not None and os.path.exists(explicit):
-        return explicit
-    if ent.get('relpath'):
-        cand = os.path.join(os.path.abspath(root), ent['relpath'])
-        if os.path.exists(cand):
-            return cand
-    if ent.get('path') and os.path.exists(ent['path']):
-        return ent['path']
+def _resolve_entry(ent, root):
+    """Resolve a record entry ONLY from its recorded location: the stored relpath
+    relative to the inspected artifact root (relocatable) or, for old records without a
+    relpath, the stored absolute path. A caller-supplied canonical/alias path is never
+    consulted, so a mutable alias can never stand in for the certified generation."""
+    if not isinstance(ent, dict):
+        return None
+    rel = ent.get('relpath')
+    if isinstance(rel, str) and rel:
+        cand = os.path.normpath(os.path.join(os.path.abspath(root), rel))
+        return cand if os.path.exists(cand) else None
+    absp = ent.get('path')
+    if isinstance(absp, str) and absp:
+        return absp if os.path.exists(absp) else None
     return None
 
 
-def _entry_matches(ent, explicit, root):
-    target = _resolve_entry(ent, root, explicit)
+def _entry_matches(ent, root):
+    target = _resolve_entry(ent, root)
     if target is None:
         return False, None
     if sha256_file(target) != ent.get('sha256') or os.path.getsize(target) != ent.get('bytes'):
@@ -999,11 +1150,65 @@ def _entry_matches(ent, explicit, root):
     return True, target
 
 
+def _validate_record_binding(record, ckp, w_act, r_act, inspected_weight_path=None):
+    """Bind the record to the real checkpoint payload and terminal counters. Returns
+    (ok, reason). Rejects altered metadata/session/stage/position/generation/target."""
+    if not isinstance(ckp, dict):
+        return False, 'resume payload is not a dict'
+    rmeta = ckp.get('run_meta')
+    if not isinstance(rmeta, dict):
+        return False, 'checkpoint run_meta is missing or not a dict'
+    rec_meta = record.get('run_meta')
+    if not isinstance(rec_meta, dict) or rec_meta != rmeta:
+        return False, 'record metadata differs from committed checkpoint metadata'
+    if not _is_int(ckp.get('epoch')) or not _is_int(ckp.get('step')):
+        return False, 'checkpoint epoch/step are not plain ints'
+    E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
+    if not _is_int(E) or not _is_int(B) or E <= 0 or B <= 0:
+        return False, 'checkpoint plan counters (epochs/iters) are missing or invalid'
+    e, st = int(ckp['epoch']), int(ckp['step'])
+    if not (e == E - 1 and st == B):
+        return False, f'checkpoint position (epoch={e}, step={st}) is not terminal for plan {E}x{B}'
+    pos = record.get('final_position')
+    if not isinstance(pos, dict) or pos.get('epoch') != e or pos.get('step') != st \
+            or isinstance(pos.get('epoch'), bool) or isinstance(pos.get('step'), bool):
+        return False, 'record final_position does not match checkpoint counters'
+    if 'stage' in rmeta and record.get('stage') != rmeta.get('stage'):
+        return False, f'record stage {record.get("stage")!r} != checkpoint stage {rmeta.get("stage")!r}'
+    sid = rmeta.get('session_id')
+    if isinstance(sid, str) and sid and record.get('session_id') != sid:
+        return False, 'record session_id does not match checkpoint session metadata'
+    gen = record.get('generation')
+    if not isinstance(gen, dict):
+        return False, 'completion record lacks generation binding'
+    gid = gen.get('gid')
+    if gid is not None and (not isinstance(gid, str) or not gid):
+        return False, 'completion record generation id is invalid'
+    files = record.get('files') or {}
+    w_rel = (files.get('weight') or {}).get('relpath') if isinstance(files.get('weight'), dict) else None
+    r_rel = (files.get('resume') or {}).get('relpath') if isinstance(files.get('resume'), dict) else None
+    if gen.get('weight_relpath') != w_rel or gen.get('resume_relpath') != r_rel:
+        return False, 'record generation binding does not match recorded artifact relpaths'
+    if gid is not None:
+        tag = '.gen.' + gid + '.'
+        if tag not in os.path.basename(w_act) or tag not in os.path.basename(r_act):
+            return False, 'record generation id does not match bound artifact filenames'
+    tgt = record.get('target')
+    if not isinstance(tgt, dict) or not isinstance(tgt.get('weight'), str) or not tgt.get('weight'):
+        return False, 'completion record lacks target binding'
+    if inspected_weight_path is not None and \
+            os.path.basename(os.path.abspath(inspected_weight_path)) != tgt.get('weight'):
+        return False, 'completion record target does not match inspected weight path'
+    return True, 'bound to checkpoint metadata and terminal counters'
+
+
 def inspect_completion_record(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):
     """Strict typed gate (R1-A). Validates schema/version, expected stage, a nonempty session,
-    a completed plan and BOTH file entries (path, size, sha256), then re-checks the FP16 export
-    against the checkpoint model to reject mixed generations. Distinguishes absent vs invalid.
-    بواب سجل صارم يميّز الغياب عن التلف."""
+    a completed plan, BOTH file entries (recorded path, size, sha256), re-checks the FP16
+    export against the checkpoint model, and binds the record to the real checkpoint metadata
+    and terminal counters. Returns an immutable VerifiedSelection on success so callers load
+    the exact certified pair instead of re-resolving pointers/aliases.
+    بواب سجل صارم يميّز الغياب عن التلف ويعيد اختيارًا غير قابل للتغيير."""
     rec_path = _record_path(weight_path)
     if not os.path.exists(rec_path):
         return RecordResult('absent', False, 'no completion record (intermediate or undocumented output)', None)
@@ -1034,17 +1239,30 @@ def inspect_completion_record(weight_path, expected_stage=None, expected_session
                 or (not ent.get('path') and not ent.get('relpath')):
             return RecordResult('invalid', False, f'{name} record entry is incomplete', record)
     root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
-    w_ok, w_act = _entry_matches(w, weight_path, root)
+    w_ok, w_act = _entry_matches(w, root)
     if not w_ok:
         return RecordResult('invalid', False, 'weight content/path changed versus completion record', record)
-    r_ok, r_act = _entry_matches(r, None, root)
+    r_ok, r_act = _entry_matches(r, root)
     if not r_ok or r_act is None:
         return RecordResult('invalid', False, 'resume file missing or changed versus completion record', record)
     try:
         _assert_pair_consistent(w_act, r_act)
     except ResumeError as exc:
         return RecordResult('invalid', False, f'weight/resume generation mismatch: {exc.msg}', record)
-    return RecordResult('valid', True, 'final output verified', record)
+    try:
+        ckp = torch.load(r_act, map_location='cpu', weights_only=True)
+    except Exception as exc:
+        return RecordResult('invalid', False, f'resume unreadable during record verification: {type(exc).__name__}', record)
+    b_ok, b_reason = _validate_record_binding(record, ckp, w_act, r_act, weight_path)
+    if not b_ok:
+        return RecordResult('invalid', False, b_reason, record)
+    gid = (record.get('generation') or {}).get('gid')
+    selection = VerifiedSelection(
+        weight_path=w_act, resume_path=r_act,
+        weight_sha256=w.get('sha256'), resume_sha256=r.get('sha256'),
+        weight_bytes=w.get('bytes'), resume_bytes=r.get('bytes'),
+        record=record, run_meta=ckp['run_meta'], gid=gid)
+    return RecordResult('valid', True, 'final output verified', record, selection=selection)
 
 
 def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=None, artifacts_root=None):
@@ -1079,6 +1297,8 @@ def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=N
         root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
         if _PUBLISH_HOOK['fail_before_record']:
             raise RuntimeError('[TEST] injected failure just before publication')
+        w_ent = _record_files_entry(w_act, root)
+        r_ent = _record_files_entry(r_act, root)
         record = {
             'schema': RECORD_SCHEMA, 'stage': stage, 'session_id': session_id,
             'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
@@ -1086,7 +1306,16 @@ def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=N
             'final_position': {'epoch': e, 'step': st},
             'artifacts_root': root,
             'run_meta': run_meta,
-            'files': {'weight': _record_files_entry(w_act, root), 'resume': _record_files_entry(r_act, root)},
+            'generation': {
+                'gid': _ref.get('gid') if isinstance(_ref, dict) else None,
+                'weight_relpath': w_ent['relpath'],
+                'resume_relpath': r_ent['relpath'],
+            },
+            'target': {
+                'weight': os.path.basename(os.path.abspath(weight_path)),
+                'resume': os.path.basename(os.path.abspath(resume_path)),
+            },
+            'files': {'weight': w_ent, 'resume': r_ent},
         }
         rec = write_atomic_text(_record_path(weight_path), json.dumps(record, ensure_ascii=False, indent=2))
         return rec, record
@@ -1103,31 +1332,99 @@ def verify_final_output(weight_path, expected_stage=None, expected_session_id=No
 
 
 
-def build_and_load_model(lm_config, from_weight, save_dir, tokenizer_path, device, strict=True, tokenizer_json=None):
-    """Protected path (W01/R1): one resolved base, the REAL tokenizer identity fingerprinted,
-    strict load, and the committed generation reference honoured so a certified pretrain base is
-    loaded from its durable pair. from_weight='none' is an explicit, log-distinct scratch start.
-    Returns (model, tok, info)."""
+def _load_legacy_pinned(weight_path, expected_sha256=None, label='weight'):
+    """Read a historical raw weight through the same bytes that are hashed; an
+    independently supplied expected digest, when given, must match exactly."""
+    try:
+        with open(weight_path, 'rb') as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise ResumeError(6, f'[BASE] {label} missing/unreadable: {weight_path} ({type(exc).__name__}) / وزن مفقود')
+    actual = hashlib.sha256(data).hexdigest()
+    if expected_sha256:
+        exp = str(expected_sha256).strip().lower()
+        if actual != exp:
+            raise ResumeError(8, f'[BASE] legacy {label} digest mismatch: expected {exp} != actual {actual}; refusing / عدم تطابق بصمة الوزن القديم')
+    try:
+        obj = torch.load(io.BytesIO(data), map_location='cpu', weights_only=True)
+    except Exception as exc:
+        raise ResumeError(8, f'[BASE] legacy {label} payload unreadable: {type(exc).__name__}: {exc} / تعذّر قراءة الوزن القديم')
+    return obj, actual
+
+
+def _check_selection_config(selection, lm_config, tokenizer_identity_sha=None, token_len=None,
+                            expected_stage=None, expected_sha256=None):
+    """Bind a verified base selection's record metadata to the model configuration and
+    the actually loaded tokenizer before any weight is applied."""
+    meta = selection.run_meta
+    if expected_stage is not None:
+        rec = selection.record
+        if rec.get('stage') != expected_stage:
+            raise ResumeError(8, f'[BASE] certified selection stage {rec.get("stage")!r} != required {expected_stage!r} / مرحلة غير مطابقة')
+    if expected_sha256:
+        exp = str(expected_sha256).strip().lower()
+        if selection.weight_sha256 != exp:
+            raise ResumeError(8, f'[BASE] certified weight digest {selection.weight_sha256} != independent expected {exp}; refusing / عدم تطابق بصمة الوزن')
+    if meta.get('hidden_size') is not None and int(meta['hidden_size']) != int(lm_config.hidden_size):
+        raise ResumeError(8, f'[BASE] certified hidden_size {meta.get("hidden_size")} != config {lm_config.hidden_size} / أبعاد غير مطابقة')
+    if meta.get('num_hidden_layers') is not None and int(meta['num_hidden_layers']) != int(lm_config.num_hidden_layers):
+        raise ResumeError(8, f'[BASE] certified num_hidden_layers {meta.get("num_hidden_layers")} != config {lm_config.num_hidden_layers} / طبقات غير مطابقة')
+    if bool(meta.get('use_moe', False)) != bool(lm_config.use_moe):
+        raise ResumeError(8, f'[BASE] certified use_moe {meta.get("use_moe")} != config {lm_config.use_moe} / بنية غير مطابقة')
+    if token_len is not None and meta.get('vocab_size') is not None and int(meta['vocab_size']) != int(token_len):
+        raise ResumeError(8, f'[BASE] certified vocab_size {meta.get("vocab_size")} != tokenizer length {token_len} / حجم مفردات غير مطابق')
+    if tokenizer_identity_sha is not None:
+        rec_ident = meta.get('tokenizer_identity_sha256')
+        if rec_ident and rec_ident != tokenizer_identity_sha:
+            raise ResumeError(8, f'[BASE] tokenizer identity {tokenizer_identity_sha} does not match the certified base {rec_ident}; refusing to train across tokenizer generations / هوية المجزّئ لا تطابق الأساس')
+    return True
+
+
+def build_and_load_model(lm_config, from_weight, save_dir, tokenizer_path, device, strict=True, tokenizer_json=None,
+                         selection=None, allow_legacy_canonical=False, expected_stage=None, expected_sha256=None):
+    """Protected path (W01/R1): ONE verified base selection carried from validation through
+    actual loading. A verified completion record yields an immutable VerifiedSelection whose
+    pinned bytes are loaded (never a reopened alias or reselected pointer); a present-but-
+    invalid record or a committed reference without a record is a hard refusal; a raw
+    historical weight is loaded only with explicit authorization and an optional independent
+    digest. from_weight='none' is an explicit, log-distinct scratch start. Returns (model, tok, info)."""
     ensure_utf8_console()
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     weight_path = None
     weight_sha = None
-    # Align vocab to the ACTUAL tokenizer length for every start path (scratch included),
-    # so an explicit from-scratch SFT is trainable and records the real vocab size.
+    selection_out = None
     if len(tokenizer) != lm_config.vocab_size:
         Logger(f'[INIT] tokenizer {tokenizer_path} len={len(tokenizer)} != config vocab {lm_config.vocab_size}; building table at tokenizer length')
         lm_config.vocab_size = len(tokenizer)
     identity = tokenizer_identity(tokenizer)
     if from_weight != 'none':
-        canonical = resolve_weight_path(save_dir, from_weight, lm_config.hidden_size, lm_config.use_moe)
-        canon_resume = canonical[:-4] + '_resume.pth' if canonical.endswith('.pth') else canonical + '_resume.pth'
-        w_act, _r_act, _ref = resolve_committed(canonical, canon_resume)
-        weight_path = canonical
-        model = WameedForCausalLM(lm_config)
-        weights = torch.load(w_act, map_location='cpu', weights_only=True)
-        model.load_state_dict(weights, strict=strict)
-        weight_sha = sha256_file(w_act)
-        del weights
+        if selection is None:
+            canonical = resolve_weight_path(save_dir, from_weight, lm_config.hidden_size, lm_config.use_moe)
+            rr = inspect_completion_record(canonical, expected_stage=expected_stage)
+            if rr.state == 'valid':
+                selection = rr.selection
+            elif rr.state == 'absent':
+                if os.path.exists(_ref_path(canonical)):
+                    raise ResumeError(8, f'[BASE] {canonical} has a committed generation reference but no completion record; an intermediate or unpublished output cannot seed SFT and legacy import is not allowed / مخرج غير مكتمل')
+                if not allow_legacy_canonical:
+                    raise ResumeError(8, f'[BASE] {canonical} has no completion record and legacy import was not authorized / الأساس غير موثّق')
+                weights, weight_sha = _load_legacy_pinned(canonical, expected_sha256, 'base weight')
+                model = WameedForCausalLM(lm_config)
+                model.load_state_dict(weights, strict=strict)
+                del weights
+                weight_path = canonical
+            else:
+                raise ResumeError(8, f'[BASE] {canonical} has a present but INVALID completion record ({rr.state}: {rr.reason}); refusing / سجل الأساس تالف')
+        if selection is not None:
+            _check_selection_config(selection, lm_config, identity, len(tokenizer),
+                                    expected_stage, expected_sha256)
+            weights = selection.load_weight()
+            model = WameedForCausalLM(lm_config)
+            model.load_state_dict(weights, strict=strict)
+            del weights
+            weight_path = selection.weight_path
+            weight_sha = selection.weight_sha256
+            selection_out = selection
     else:
         Logger('[INIT] explicit from-scratch start (no base weight) / بدء تجريبي صريح بلا أساس')
         model = WameedForCausalLM(lm_config)
@@ -1141,6 +1438,8 @@ def build_and_load_model(lm_config, from_weight, save_dir, tokenizer_path, devic
         'weight_path': weight_path,
         'weight_sha256': weight_sha,
     }
+    if selection_out is not None:
+        info['selection'] = selection_out
     if tokenizer_json is not None:
         info['tokenizer_json_sha256'] = sha256_file(tokenizer_json) if os.path.exists(tokenizer_json) else None
     return model.to(device), tokenizer, info

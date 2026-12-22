@@ -104,7 +104,8 @@ def _publish_with_meta(save_dir, weight, model, meta, hidden):
     rpath = wpath[:-4] + '_resume.pth'
     tu.atomic_torch_save(wobj, wpath)
     tu.atomic_torch_save(rdata, rpath)
-    tu.publish_final_output(wpath, rpath, meta, meta['stage'], session_id='sess-agree')
+    tu.publish_final_output(wpath, rpath, meta, meta['stage'],
+                            session_id=meta.get('session_id') or 'sess-agree')
     return wpath, rpath
 
 

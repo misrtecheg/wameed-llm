@@ -8,6 +8,7 @@ through to a plain file. Model dimensions are derived from validated run metadat
 single global experiment. CPU, weights_only=True, strict load before any device move.
 """
 import os
+import re
 import sys
 import glob
 import dataclasses
@@ -61,6 +62,7 @@ class Resolved:
     record: dict = None
     run_meta: dict = None
     reason: str = ''
+    selection: object = None        # immutable tu.VerifiedSelection for 'valid' only
 
     @property
     def verified(self):
@@ -80,16 +82,41 @@ def paths_for(save_dir, weight, hidden_size, use_moe=False):
     return weight_path, resume_path
 
 
+def _candidate_dims(fname, weight):
+    """Exact target-name pattern <weight>_<hidden>[_moe].pth only. Foreign, resume,
+    generation and prefix-colliding names never qualify as candidates."""
+    m = re.match(r'^' + re.escape(weight) + r'_(\d+)(_moe)?\.pth$', fname)
+    if not m:
+        return None
+    return int(m.group(1)), bool(m.group(2))
+
+
 def discover_verified(save_dir, weight, expected_stage=None):
-    """Find the single weight in save_dir that carries a valid completion record for the
-    stage. Never picks an older / plain file when several or none qualify."""
+    """Find the single certified weight in save_dir for the stage. Only exact target
+    names are considered; a candidate whose record is invalid/unreadable is a hard
+    inconsistency (never skipped), and more than one valid candidate is ambiguous.
+    Never picks an older / plain file when several or none qualify."""
     matches = []
-    for cand in sorted(glob.glob(os.path.join(save_dir, weight + '_*.pth'))):
-        if cand.endswith('_resume.pth'):
+    names = sorted(os.listdir(save_dir)) if os.path.isdir(save_dir) else []
+    for fname in names:
+        dims = _candidate_dims(fname, weight)
+        if dims is None:
             continue
+        cand = os.path.join(save_dir, fname)
         rr = tu.inspect_completion_record(cand, expected_stage=expected_stage)
         if rr.state == 'valid':
+            meta = rr.selection.run_meta
+            if meta.get('hidden_size') is not None and int(meta['hidden_size']) != dims[0]:
+                raise ResolutionError(E_DIMS,
+                    'record hidden_size %r contradicts filename %r' % (meta.get('hidden_size'), fname))
+            if bool(meta.get('use_moe', False)) != dims[1]:
+                raise ResolutionError(E_DIMS,
+                    'record use_moe %r contradicts filename %r' % (meta.get('use_moe'), fname))
             matches.append((cand, rr))
+        elif rr.state in ('invalid', 'unreadable'):
+            raise ResolutionError(E_INVALID,
+                'completion record is %s for candidate %s: %s; refusing to fall back'
+                % (rr.state, cand, rr.reason))
     if len(matches) == 1:
         return matches[0][0], matches[0][1]
     if len(matches) == 0:
@@ -101,16 +128,20 @@ def discover_verified(save_dir, weight, expected_stage=None):
 
 def resolve_native(save_dir, weight, hidden_size=None, use_moe=False,
                    expected_stage=None, allow_legacy=False):
-    """Resolve exactly one generation. A valid record wins; an invalid/unreadable record is a
-    hard error (never a plain file); absent is only usable as an explicit historical path when
+    """Resolve exactly one generation and expose its immutable VerifiedSelection. A valid
+    record wins and is bound to the generation it certifies (never re-resolved through a
+    mutable pointer/alias); an invalid/unreadable record or a committed reference without
+    a record is a hard error; absent is only usable as an explicit historical path when
     allow_legacy is set. No auto-fallback to an older file when full_sft is missing."""
     stage = expected_stage if expected_stage is not None else _norm_stage(weight)
     if hidden_size is None:
         cand, rr = discover_verified(save_dir, weight, expected_stage=stage)
         if rr is not None and rr.state == 'valid':
-            meta = rr.record.get('run_meta') or {}
-            w_path, r_path = paths_for(save_dir, weight, meta.get('hidden_size'), meta.get('use_moe', False))
-            return Resolved(True, 'valid', cand, r_path, rr.record, meta, rr.reason)
+            sel = rr.selection
+            meta = sel.run_meta
+            validate_run_meta(meta)
+            return Resolved(True, 'valid', sel.weight_path, sel.resume_path, rr.record, meta,
+                            rr.reason, selection=sel)
         # no verified record for an unknown hidden_size
         if not allow_legacy:
             raise ResolutionError(E_MISSING,
@@ -121,14 +152,30 @@ def resolve_native(save_dir, weight, hidden_size=None, use_moe=False,
     weight_path, resume_path = paths_for(save_dir, weight, hidden_size, use_moe)
     rr = tu.inspect_completion_record(weight_path, expected_stage=stage)
     if rr.state == 'valid':
-        w_act, r_act, _ref = tu.resolve_committed(weight_path, resume_path)
-        meta = rr.record.get('run_meta') or {}
-        return Resolved(True, 'valid', w_act, r_act, rr.record, meta, rr.reason)
+        # Never consult resolve_committed / the current pointer here: load exactly the
+        # certified pair bound by the record, and require explicit flags to agree with it.
+        sel = rr.selection
+        meta = sel.run_meta
+        validate_run_meta(meta)
+        if meta.get('hidden_size') is not None and int(meta['hidden_size']) != int(hidden_size):
+            raise ResolutionError(E_DIMS,
+                'explicit hidden_size %r contradicts certified record hidden_size %r'
+                % (hidden_size, meta.get('hidden_size')))
+        if bool(meta.get('use_moe', False)) != bool(use_moe):
+            raise ResolutionError(E_DIMS,
+                'explicit use_moe %r contradicts certified record use_moe %r'
+                % (bool(use_moe), meta.get('use_moe')))
+        return Resolved(True, 'valid', sel.weight_path, sel.resume_path, rr.record, meta,
+                        rr.reason, selection=sel)
     if rr.state in ('invalid', 'unreadable'):
         raise ResolutionError(E_INVALID,
             'completion record is %s for %s: %s; refusing to load an uncertified plain weight file'
             % (rr.state, weight_path, rr.reason))
     # absent
+    if os.path.exists(tu._ref_path(weight_path)):
+        raise ResolutionError(E_INVALID,
+            'target %s has a committed generation reference but no completion record '
+            '(intermediate or unpublished output); refusing legacy fallback' % weight_path)
     if not allow_legacy:
         raise ResolutionError(E_MISSING,
             'no completion record for %s (intermediate or unrecorded output); pass --allow-legacy '
@@ -281,8 +328,18 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
     resolved = resolve_native(save_dir, weight, hidden_size=hidden_size, use_moe=use_moe,
                               expected_stage=expected_stage, allow_legacy=allow_legacy)
     if resolved.verified:
-        run_meta = resolved.run_meta
+        selection = resolved.selection
+        if selection is None:
+            raise ResolutionError(E_INVALID, 'verified resolution did not expose an immutable selection')
+        run_meta = selection.run_meta
         validate_run_meta(run_meta)
+        for label, given, key in (('num_hidden_layers', num_hidden_layers, 'num_hidden_layers'),
+                                  ('num_attention_heads', num_attention_heads, 'num_attention_heads'),
+                                  ('num_key_value_heads', num_key_value_heads, 'num_key_value_heads')):
+            if given is not None and run_meta.get(key) is not None and int(given) != int(run_meta[key]):
+                raise ResolutionError(E_DIMS,
+                    'explicit %s %r contradicts certified record %s %r'
+                    % (label, given, key, run_meta.get(key)))
         lm_config = config_from_record(run_meta, inference_rope_scaling)
         rec_vocab = int(run_meta['vocab_size'])
         if rec_vocab != len(tokenizer):
@@ -320,7 +377,14 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
                 'weight %r is unrecorded (legacy); it cannot be treated as a chat-ready full_sft. '
                 'A verified generation requires a completion record.' % weight)
     model = WameedForCausalLM(lm_config)
-    state = torch.load(resolved.weight_path, map_location='cpu', weights_only=True)
+    if resolved.verified:
+        try:
+            state = selection.load_weight()
+        except tu.ResumeError as exc:
+            raise ResolutionError(E_MIXED,
+                'certified generation changed after verification: %s' % exc.msg)
+    else:
+        state = torch.load(resolved.weight_path, map_location='cpu', weights_only=True)
     _validate_state_dict(state, model)
     model.load_state_dict(state, strict=strict)
     del state
@@ -340,4 +404,7 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
         'vocab_size_used': lm_config.vocab_size, 'special': special,
         'chat_stop_ids': special['chat_stop'], 'raw_stop_ids': special['raw_stop'],
     }
+    if resolved.verified:
+        info['selection'] = selection
+        info['weight_sha256'] = selection.weight_sha256
     return model, tokenizer, info
