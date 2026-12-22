@@ -23,7 +23,7 @@ from trainer.trainer_utils import (
     save_resume, load_resume_strict, build_run_meta, atomic_torch_save, publish_final_output,
     verify_final_output, assert_within_sandbox, legacy_base_evidence, build_and_load_model,
     inspect_completion_record, new_session_id, make_pair_payloads, commit_generation,
-    resolve_committed, _ref_path as _genref_path,
+    resolve_committed, restore_rng_state, _ref_path as _genref_path,
 )
 
 warnings.filterwarnings('ignore')
@@ -298,17 +298,21 @@ if __name__ == "__main__":
 
         # Explicit full-state resume (W02/R1-C): validate BEFORE applying or writing, never fall back to scratch.
         start_epoch, start_step = 0, 0
+        resume_rng_state = None
         if args.from_resume == 1:
             _w_act, r_act, _ref = resolve_committed(out_weight_path, out_resume_path)
-            ckp = load_resume_strict(r_act, run_meta, require_scaler=(args.dtype == 'float16'))
+            ckp = load_resume_strict(r_act, run_meta, require_scaler=scaler.is_enabled(),
+                                     model=model, optimizer=optimizer, require_session=True)
             model.load_state_dict(ckp['model'], strict=True)
             optimizer.load_state_dict(ckp['optimizer'])
-            if ckp.get('scaler') and (args.dtype == 'float16'):
+            if scaler.is_enabled() and ckp.get('scaler'):
                 scaler.load_state_dict(ckp['scaler'])
             stored_sid = (ckp.get('run_meta') or {}).get('session_id')
-            if isinstance(stored_sid, str) and stored_sid:
-                session_id = stored_sid
-                run_meta['session_id'] = stored_sid
+            if not isinstance(stored_sid, str) or not stored_sid.strip():
+                raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
+            session_id = stored_sid
+            run_meta['session_id'] = stored_sid
+            resume_rng_state = ckp.get('rng_state')
             start_epoch = int(ckp['epoch']); start_step = int(ckp['step'])
             Logger(f'[RESUME] verified SFT state loaded from {r_act}: epoch={start_epoch}, batch-step={start_step}, world_size={ws}')
             if start_epoch >= args.epochs:
@@ -337,9 +341,13 @@ if __name__ == "__main__":
             skip = start_step if (epoch == start_epoch and start_step > 0) else 0
             batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
             loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+            loader_iter = iter(loader)
+            if resume_rng_state is not None and epoch == start_epoch and skip > 0:
+                restore_rng_state(resume_rng_state)
+                resume_rng_state = None
             if skip > 0:
                 Logger(f'Epoch [{epoch + 1}/{args.epochs}]: skipping the first {start_step} batches, resuming from batch {start_step + 1} (informational only) / تخطي الدفعات والاستئناف')
-            train_epoch(epoch, loader, iters, out_weight_path, out_resume_path, run_meta, skip, wandb)
+            train_epoch(epoch, loader_iter, iters, out_weight_path, out_resume_path, run_meta, skip, wandb)
 
         if is_main_process() and DID_WORK:
             publish_final_output(out_weight_path, out_resume_path, run_meta, stage='full_sft', session_id=session_id)

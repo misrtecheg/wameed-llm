@@ -584,6 +584,8 @@ def build_run_meta(lm_config, args, stage, iters, tokenizer=None, tokenizer_json
         'batch_size': args.batch_size,
         'accumulation_steps': args.accumulation_steps,
         'learning_rate': args.learning_rate,
+        'warmup_ratio': getattr(args, 'warmup_ratio', None),
+        'grad_clip': getattr(args, 'grad_clip', None),
         'seed': args.seed,
         'save_interval': args.save_interval,
         'iters_per_epoch': iters,
@@ -647,17 +649,101 @@ def expected_update_attempts(epoch, iters, accum, step):
     return int(epoch) * per_epoch + math.ceil(step / accum)
 
 
-# run-scoped / provenance fields are intentionally NOT part of the resume identity check
-_RESUME_SKIP_KEYS = {'session_id', 'base_weight_sha256', 'from_weight',
-                     'allow_legacy_base', 'plan_complete', 'final_position',
-                     'data_lines'}
+# run-scoped / record fields are intentionally NOT part of the resume identity check
+_RESUME_SKIP_KEYS = {'session_id', 'plan_complete', 'final_position'}
 
 
-def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scaler=False):
-    """Hardened explicit resume (W02/R1-C). Refuses absence, corruption, missing fields,
-    a non-dict run_meta, out-of-range or non-boundary counters and inconsistent optimizer
-    state BEFORE anything is applied. Never returns None, so a failed resume cannot start
-    a fresh run. يرفض الحالة غير الصالحة قبل أي تطبيق أو كتابة."""
+def capture_rng_state():
+    """Deterministic, weights_only-safe snapshot of the RNG streams training consumes."""
+    state = {'torch_cpu': torch.get_rng_state()}
+    try:
+        state['torch_cuda'] = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+    except Exception:
+        state['torch_cuda'] = []
+    try:
+        state['python'] = random.getstate()
+    except Exception:
+        state['python'] = None
+    try:
+        ns = np.random.get_state()
+        state['numpy'] = [str(ns[0]), [int(x) for x in ns[1]], int(ns[2]), int(ns[3]), float(ns[4])]
+    except Exception:
+        state['numpy'] = None
+    return state
+
+
+def restore_rng_state(state):
+    """Restore a snapshot produced by capture_rng_state; returns True when applied."""
+    if not isinstance(state, dict):
+        return False
+    t = state.get('torch_cpu')
+    if isinstance(t, torch.Tensor):
+        torch.set_rng_state(t.cpu())
+    cuda_states = state.get('torch_cuda')
+    if isinstance(cuda_states, (list, tuple)) and cuda_states and torch.cuda.is_available():
+        try:
+            torch.cuda.set_rng_state_all([s.cpu() for s in cuda_states if isinstance(s, torch.Tensor)])
+        except Exception:
+            pass
+    py = state.get('python')
+    if isinstance(py, (tuple, list)) and len(py) == 3:
+        try:
+            random.setstate((py[0], tuple(py[1]), py[2]))
+        except Exception:
+            pass
+    npst = state.get('numpy')
+    if isinstance(npst, (list, tuple)) and len(npst) == 5:
+        try:
+            np.random.set_state((npst[0], np.array(npst[1], dtype=np.uint32),
+                                 npst[2], npst[3], npst[4]))
+        except Exception:
+            pass
+    return True
+
+
+def _validate_scaler_state(state, require_scaler=False):
+    """Validate applicable GradScaler state before it is applied. Returns True only when
+    an enabled scaler state is present (which is the only case where skipped optimizer
+    updates are legitimate). A malformed scaler is always a hard refusal."""
+    if state is None:
+        if require_scaler:
+            raise ResumeError(5, '[RESUME] fp16 resume requires a scaler state dict / حالة القياس مطلوبة')
+        return False
+    if not isinstance(state, dict):
+        raise ResumeError(5, f'[RESUME] scaler state is {type(state).__name__}, expected dict / حالة القياس غير سليمة')
+    if not state:
+        if require_scaler:
+            raise ResumeError(5, '[RESUME] fp16 resume requires a non-empty scaler state dict / حالة القياس فارغة')
+        return False
+    for key in ('scale', 'growth_factor', 'backoff_factor', 'growth_interval', '_growth_tracker'):
+        if key not in state:
+            raise ResumeError(5, f'[RESUME] scaler state missing {key} / حقل قياس مفقود')
+
+    def _num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+    if not _num(state['scale']) or float(state['scale']) <= 0:
+        raise ResumeError(5, '[RESUME] scaler scale must be finite and positive / مقياس القياس غير صالح')
+    if not _num(state['growth_factor']) or float(state['growth_factor']) <= 1.0:
+        raise ResumeError(5, '[RESUME] scaler growth_factor must be > 1 / عامل نمو القياس غير صالح')
+    if not _num(state['backoff_factor']) or not (0.0 < float(state['backoff_factor']) < 1.0):
+        raise ResumeError(5, '[RESUME] scaler backoff_factor must be in (0, 1) / عامل تراجع القياس غير صالح')
+    if not _is_int(state['growth_interval']) or state['growth_interval'] <= 0:
+        raise ResumeError(5, '[RESUME] scaler growth_interval must be a positive int / فاصل نمو القياس غير صالح')
+    if not _is_int(state['_growth_tracker']) or state['_growth_tracker'] < 0:
+        raise ResumeError(5, '[RESUME] scaler _growth_tracker must be a nonnegative int / عدّاد القياس غير صالح')
+    return True
+
+
+def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scaler=False,
+                       model=None, optimizer=None, require_session=False):
+    """Hardened explicit resume (W02/R1-C). Refuses absence, corruption, missing fields, a
+    non-dict run_meta, missing session identity, a base/data/warmup/clipping/schedule
+    mismatch, out-of-range or non-boundary counters, model shape/mapping mismatches,
+    optimizer parameter mapping/shape errors, missing or negative/non-finite moments,
+    malformed scaler state and inconsistent update counters BEFORE anything is applied.
+    Never returns None, so a failed resume cannot start a fresh run.
+    يرفض الحالة غير الصالحة قبل أي تطبيق أو كتابة."""
     ensure_utf8_console()
     if not os.path.exists(resume_path):
         raise ResumeError(3, f'[RESUME] requested resume file not found: {resume_path} / ملف الاستئناف المطلوب غير موجود')
@@ -679,6 +765,17 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
             raise ResumeError(5, f'[RESUME] model entry {k} is not a tensor / ليست موترًا')
         if not bool(torch.isfinite(t).all()):
             raise ResumeError(5, f'[RESUME] non-finite saved weight in {k} / قيم غير منتهية')
+    if model is not None:
+        msd = model.state_dict()
+        saved_keys = set(ckp['model'].keys())
+        model_keys = set(msd.keys())
+        if saved_keys != model_keys:
+            missing = sorted(model_keys - saved_keys)[:3]
+            extra = sorted(saved_keys - model_keys)[:3]
+            raise ResumeError(5, f'[RESUME] saved model parameter mapping mismatch (missing={missing}, extra={extra}) / تعيين معاملات غير مطابق')
+        for k, t in ckp['model'].items():
+            if tuple(t.shape) != tuple(msd[k].shape):
+                raise ResumeError(5, f'[RESUME] saved model tensor shape mismatch on {k}: saved {tuple(t.shape)} != model {tuple(msd[k].shape)} / شكل موتر غير مطابق')
     ws_saved = int(ckp['world_size'])
     ws_now = dist.get_world_size() if dist.is_initialized() else 1
     if ws_saved != ws_now:
@@ -689,6 +786,13 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
         raise ResumeError(5, '[RESUME] resume has no run_meta fingerprint; refusing an unverifiable state / لا توجد بصمة تشغيل للتحقق')
     if not isinstance(meta, dict):
         raise ResumeError(5, f'[RESUME] run_meta is {type(meta).__name__}, expected dict / بصمة التشغيل ليست قاموسًا')
+    need_session = require_session or (isinstance(expect_meta.get('session_id'), str) and bool(expect_meta.get('session_id')))
+    saved_sid = meta.get('session_id')
+    if need_session:
+        if not isinstance(saved_sid, str) or not saved_sid.strip():
+            raise ResumeError(5, '[RESUME] resume has no valid saved session identity / هوية الجلسة المطلوبة مفقودة')
+    elif saved_sid is not None and (not isinstance(saved_sid, str) or not saved_sid.strip()):
+        raise ResumeError(5, '[RESUME] saved session identity is malformed / هوية الجلسة غير سليمة')
     for k, v in expect_meta.items():
         if v is None or k in _RESUME_SKIP_KEYS:
             continue
@@ -720,33 +824,103 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
     opt = ckp['optimizer']
     if 'state' not in opt or 'param_groups' not in opt:
         raise ResumeError(5, '[RESUME] optimizer state missing state/param_groups / حالة المحسّن ناقصة')
+    if not isinstance(opt['state'], dict) or not isinstance(opt['param_groups'], list) or not opt['param_groups']:
+        raise ResumeError(5, '[RESUME] optimizer state/param_groups have invalid types / بنية المحسّن غير سليمة')
+
+    param_tensors = {}
+    if optimizer is not None:
+        pidx, idx = {}, 0
+        expected_groups = []
+        for g in optimizer.param_groups:
+            gl = []
+            for p in g['params']:
+                if id(p) not in pidx:
+                    pidx[id(p)] = idx
+                    param_tensors[idx] = p
+                    idx += 1
+                gl.append(pidx[id(p)])
+            expected_groups.append(gl)
+        saved_groups = []
+        for gi, g in enumerate(opt['param_groups']):
+            if not isinstance(g, dict) or not isinstance(g.get('params'), list):
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} is malformed / مجموعة محسّن تالفة')
+            if any(not _is_int(pi) or pi < 0 for pi in g['params']):
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid parameter ids / معرّفات معاملات غير صالحة')
+            saved_groups.append(list(g['params']))
+        if saved_groups != expected_groups:
+            raise ResumeError(5, '[RESUME] optimizer parameter mapping does not match the model optimizer / تعيين معاملات غير مطابق')
+    for gi, g in enumerate(opt['param_groups']):
+        if not isinstance(g, dict):
+            raise ResumeError(5, f'[RESUME] optimizer param group {gi} is not a dict / مجموعة محسّن تالفة')
+        if 'params' in g and (not isinstance(g['params'], list) or any(not _is_int(pi) or pi < 0 for pi in g['params'])):
+            raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid parameter ids / معرّفات معاملات غير صالحة')
+        lr = g.get('lr')
+        if lr is not None and (not isinstance(lr, (int, float)) or isinstance(lr, bool)
+                               or not math.isfinite(float(lr)) or float(lr) < 0):
+            raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid lr / معدل تعلم غير صالح')
 
     def _scalar(v):
         if isinstance(v, torch.Tensor):
-            return int(v.item()) if v.numel() == 1 else None
+            if v.numel() != 1 or v.dtype == torch.bool or v.dtype.is_complex:
+                return None
+            try:
+                f = float(v.item())
+            except Exception:
+                return None
+            if not math.isfinite(f) or not f.is_integer():
+                return None
+            return int(f)
         if _is_int(v):
             return int(v)
         return None
 
+    detailed = optimizer is not None or model is not None
     steps = set()
-    for s in opt['state'].values():
-        if isinstance(s, dict) and 'step' in s:
+    for key, s in opt['state'].items():
+        if isinstance(key, bool):
+            raise ResumeError(5, '[RESUME] optimizer state has an invalid parameter key / مفتاح معامل غير صالح')
+        if _is_int(key):
+            pi = int(key)
+        elif isinstance(key, str) and key.isdigit():
+            pi = int(key)
+        else:
+            raise ResumeError(5, f'[RESUME] optimizer state has a non-integer parameter key {key!r} / مفتاح معامل غير صالح')
+        if optimizer is not None and pi not in param_tensors:
+            raise ResumeError(5, f'[RESUME] optimizer state references unknown parameter id {pi} / مرجع معامل غير معروف')
+        if not isinstance(s, dict):
+            raise ResumeError(5, f'[RESUME] optimizer state for parameter {pi} is not a dict / حالة محسّن تالفة')
+        if 'step' in s:
             val = _scalar(s['step'])
-            if val is not None:
-                steps.add(val)
+            if val is None or val < 0:
+                raise ResumeError(5, f'[RESUME] optimizer state for parameter {pi} has an invalid step counter / عدّاد محسّن غير صالح')
+            steps.add(val)
+        elif detailed or any(m in s for m in ('exp_avg', 'exp_avg_sq')):
+            raise ResumeError(5, f'[RESUME] optimizer state for parameter {pi} is missing its step counter / عدّاد محسّن مفقود')
+        if detailed:
+            for mk in ('exp_avg', 'exp_avg_sq'):
+                if mk not in s:
+                    raise ResumeError(5, f'[RESUME] optimizer state for parameter {pi} is missing {mk} / لحظة محسّن مفقودة')
+        for mk in ('exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+            if mk not in s:
+                continue
+            t = s[mk]
+            if not torch.is_tensor(t):
+                raise ResumeError(5, f'[RESUME] optimizer state {mk} for parameter {pi} is not a tensor / ليست موترًا')
+            if not bool(torch.isfinite(t).all()):
+                raise ResumeError(5, f'[RESUME] non-finite optimizer {mk} for parameter {pi} / قيم محسّن غير منتهية')
+            if mk in ('exp_avg_sq', 'max_exp_avg_sq') and bool((t < 0).any()):
+                raise ResumeError(5, f'[RESUME] negative second moment {mk} for parameter {pi} / عزم ثانٍ سالب')
+            if optimizer is not None and pi in param_tensors and tuple(t.shape) != tuple(param_tensors[pi].shape):
+                raise ResumeError(5, f'[RESUME] optimizer {mk} shape mismatch for parameter {pi}: saved {tuple(t.shape)} != model {tuple(param_tensors[pi].shape)} / شكل عزم غير مطابق')
     attempts = expected_update_attempts(epoch, iters, accum, step)
-    done = steps.pop() if steps else 0
-    if len(steps) > 0:
-        raise ResumeError(5, f'[RESUME] inconsistent optimizer step counters / عدّادات غير متناسقة')
+    if len(steps) > 1:
+        raise ResumeError(5, '[RESUME] inconsistent optimizer step counters / عدّادات غير متناسقة')
+    done = next(iter(steps)) if steps else 0
     if done > attempts:
         raise ResumeError(5, f'[RESUME] optimizer steps {done} exceed expected attempts {attempts} / تحديثات أكثر من المسموح')
-    if not ckp.get('scaler') and done != attempts:
-        raise ResumeError(5, f'[RESUME] optimizer steps {done} != {attempts} with no loss scaler / عدم تطابق عدّاد المحسّن')
-
-
-    if require_scaler:
-        if not isinstance(ckp.get('scaler'), dict):
-            raise ResumeError(5, '[RESUME] fp16 resume requires a scaler state dict / حالة القياس مطلوبة')
+    scaler_active = _validate_scaler_state(ckp.get('scaler'), require_scaler=require_scaler)
+    if not scaler_active and done != attempts:
+        raise ResumeError(5, f'[RESUME] optimizer steps {done} != {attempts} with no active loss scaler / عدم تطابق عدّاد المحسّن')
     return ckp
 
 
@@ -969,6 +1143,7 @@ def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=No
         'world_size': dist.get_world_size() if dist.is_initialized() else 1,
         'scaler': scaler.state_dict() if scaler is not None else None,
         'run_meta': run_meta,
+        'rng_state': capture_rng_state(),
     }
     wandb_id = None
     if wandb:
