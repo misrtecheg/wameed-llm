@@ -6,6 +6,28 @@ import random
 from datasets import load_dataset, Features, Sequence, Value
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+
+def assert_training_split(jsonl_path):
+    """Keep held-out understanding questions out of training, including renamed copies."""
+    held_path = os.path.join(os.path.dirname(__file__), 'eval_understanding.jsonl')
+    if os.path.basename(os.fspath(jsonl_path)).casefold().startswith('eval_understanding'):
+        raise ValueError('eval_understanding is testing only, never training data')
+    if not os.path.isfile(held_path):
+        return
+    with open(held_path, encoding='utf-8') as f:
+        held_questions = {json.loads(line)['instruction'] for line in f if line.strip()}
+    with open(jsonl_path, encoding='utf-8') as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            questions = [row.get('instruction')]
+            questions += [turn.get('content') for turn in row.get('conversations', [])
+                          if turn.get('role') == 'user']
+            if any(q in held_questions for q in questions):
+                raise ValueError('Training data contains a held-out understanding question')
+
+
 def pre_processing_chat(conversations, add_system_ratio=0.2):
     # Tool use data is kept intact without processing / بيانات استخدام الأدوات تُحفظ كاملة دون معالجة
     if any(conv.get('tools') for conv in conversations): return conversations
@@ -40,6 +62,7 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_thi
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
         super().__init__()
+        assert_training_split(data_path)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.samples = load_dataset('json', data_files=data_path, split='train')
@@ -71,12 +94,43 @@ class PretrainDataset(Dataset):
 class SFTDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024):
         super().__init__()
+        assert_training_split(jsonl_path)
         self.tokenizer = tokenizer
         self.max_length = max_length
-        features = Features({'conversations': [{'role': Value('string'), 'content': Value('string'), 'reasoning_content': Value('string'), 'tools': Value('string'), 'tool_calls': Value('string')}]})
-        self.samples = load_dataset('json', data_files=jsonl_path, split='train', features=features)
+        self.instruction_format = self.is_instruction_format(jsonl_path)
+        if self.instruction_format:
+            # dataset/sft_real_arabic.jsonl stores one question and one answer per line. The
+            # chat template needs role/content turns, so each pair becomes a two-turn dialogue
+            # here and every other trainer keeps the conversations schema untouched.
+            # ملف التدريب الموجه الحقيقي فيه سؤال وجواب في كل سطر، تُحوَّل إلى أدوار للمحادثة
+            self.samples = []
+            with open(jsonl_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    self.samples.append({'conversations': [
+                        {'role': 'user', 'content': row['instruction']},
+                        {'role': 'assistant', 'content': row['response']}]})
+        else:
+            features = Features({'conversations': [{'role': Value('string'), 'content': Value('string'), 'reasoning_content': Value('string'), 'tools': Value('string'), 'tool_calls': Value('string')}]})
+            self.samples = load_dataset('json', data_files=jsonl_path, split='train', features=features)
         self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
-        self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+        self.chat_end_token = '<|im_end|>' if self.instruction_format else tokenizer.eos_token
+        self.eos_id = tokenizer(f'{self.chat_end_token}\n', add_special_tokens=False).input_ids
+
+    @staticmethod
+    def is_instruction_format(jsonl_path):
+        """True when the first record carries instruction/response instead of conversations."""
+        try:
+            with open(jsonl_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if line.strip():
+                        row = json.loads(line)
+                        return 'instruction' in row and 'conversations' not in row
+        except (OSError, ValueError):
+            return False
+        return False
 
     def __len__(self):
         return len(self.samples)
@@ -118,9 +172,10 @@ class SFTDataset(Dataset):
 
     def __getitem__(self, index):
         sample = self.samples[index]
-        conversations = pre_processing_chat(sample['conversations'])
+        conversations = (sample['conversations'] if self.instruction_format
+                         else pre_processing_chat(sample['conversations']))
         prompt = self.create_chat_prompt(conversations)
-        prompt = post_processing_chat(prompt)
+        prompt = post_processing_chat(prompt, remove_empty_think=True if self.instruction_format else None)
         input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
         input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
         labels = self.generate_labels(input_ids)

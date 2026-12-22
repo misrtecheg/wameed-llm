@@ -1,0 +1,100 @@
+{
+  "sft_count": 2105,
+  "sft_sha256": "5b17337a9dc827d0cc104b7fcb15af87951d70e7e6e96c76aa946e404f96c939",
+  "held_out_count": 150,
+  "held_out_sha256": "00af931c6cc02ff5583c0cadf462beec77db94057df1a4e52edac1e8777ec5d1",
+  "sft_blocks": {
+    "facts": 1000,
+    "brand": 150,
+    "weather": 155,
+    "pron_en": 400,
+    "pron_ar": 400
+  },
+  "held_out_blocks": {
+    "pronouns": 50,
+    "rephrased": 50,
+    "novel_fact": 50
+  },
+  "pronoun_coverage": {
+    "he": 62,
+    "هو": 159,
+    "هن": 15,
+    "i": 152,
+    "we": 25,
+    "أنت": 15,
+    "هي": 161,
+    "she": 72,
+    "it": 44,
+    "they": 25,
+    "هما": 5,
+    "you": 20,
+    "هم": 15,
+    "أنا": 15,
+    "نحن": 15
+  },
+  "held_out_name_leaks": 0,
+  "reserved_names": [
+    "يوسف",
+    "سارة",
+    "خالد",
+    "ليلى",
+    "مريم",
+    "عمر",
+    "هدى",
+    "نبيل",
+    "سلمى",
+    "رامي",
+    "Yusuf",
+    "Sarah",
+    "Khalid",
+    "Layla",
+    "Maryam",
+    "Omar",
+    "Huda",
+    "Nabil",
+    "Salma",
+    "Rami"
+  ],
+  "held_out_question_leaks": 0,
+  "rephrasing_group_sizes": {
+    "3": 16,
+    "2": 1
+  },
+  "arabic_wikipedia_source_articles": 5398,
+  "source_round_trips": {
+    "fact_found": 1100,
+    "pronoun_entity_found": 550,
+    "pronoun_context_found": 550
+  },
+  "weather_original_round_trips": 155,
+  "weather_source_sha256": "d583555e4428a0b7e623afd5a01abafd65c639ca2817191d66d2acdd4b356b77",
+  "exact_response_overlap_with_synthetic_by_block": {
+    "brand": 6
+  },
+  "complete_qa_overlap_with_synthetic_by_block": {},
+  "overlap_note": "Requested identity wording and original B weather exercises may share synthetic strings; these exceptions are disclosed, not silently counted as zero. Generic question prefixes are not full templates. The 50 seen-fact holdouts intentionally share answers with SFT.",
+  "sft_label_errors": 0,
+  "sft_chat_tokens": {
+    "max": 335,
+    "mean": 79.62755344418052,
+    "over_340": 0
+  },
+  "held_out_chat_tokens": {
+    "max": 131,
+    "over_340": 0
+  },
+  "pronoun_sources": {
+    "wiki_en": 63,
+    "wiki_ar": 300,
+    "authored": 250,
+    "gut_en": 187
+  },
+  "weather_note": "155 original B weather exercises; numerical forecasts are fictional, not live observations.",
+  "holdout_note": "SFT-disjoint, not necessarily pretraining-disjoint; 16 rephrasing triples and one pair.",
+  "scores": {
+    "sft_fit": null,
+    "held_out": null,
+    "reason": "No SFT training or model evaluation was run."
+  },
+  "errors": []
+}
