@@ -106,7 +106,7 @@ src/
 | 3.9 | **A trained, loadable checkpoint** | `out/pretrain_256.pth` 15,093,919 B — 5.44 M params, loss 3.1014 @ 2 epochs / 0.2029 @ 20 epochs, 3 coherent Arabic samples in `FINAL_REPORT.md` | B stores a n-gram pickle; no weights |
 | 3.10 | **OpenAI-compatible API server** | `scripts/serve_openai_api.py` 277 L | absent (0 server imports) |
 | 3.11 | **Web chat UI with streaming + bilingual slogan** | `scripts/web_demo.py` 422 L, `scripts/chat_api.py` 46 L | tkinter desktop only |
-| 3.12 | **HuggingFace-format export (`WameedConfig`/`WameedForCausalLM.auto_map`), ollama & vLLM path** | `scripts/convert_model.py` 146 L, README quick start | no export concept |
+| 3.12 | **HuggingFace-format export (`WameedConfig`/`WameedForCausalLM.auto_map`), with a vLLM serving path** | `scripts/convert_model.py` 146 L, README quick start | no export concept |
 | 3.13 | **Tool-call evaluation harness** | `scripts/eval_toolcall.py` 243 L | `evaluation/` measures n-gram byte likelihood |
 | 3.14 | **Reproducible Arabic corpus builder** — 2,000 documents / 5,000 sentences from `--seed 7`, 6,413 unique words, 0 CJK | `dataset/build_arabic_corpus.py` 620 L, `dataset/arabic_extra.py` 412 L | `tools/expand_corpus.py` exists but expands the weather corpus |
 | 3.15 | **Publishable identity** — MIT `LICENSE`, `NOTICE.md`, single bilingual README, purged 11-commit history (`root 82e1cfe`), live GitHub repo | `git ls-files` → 39 files | no LICENSE, no remote that matches its own content |
@@ -127,8 +127,6 @@ src/
 
 | Identifier | Hits | Files | Where |
 |---|---|---|---|
-| `minimind` | **0** | 0 | — |
-| `jingyaogong` | **0** | 0 | — |
 | `weather-model` | 53 | 28 | `docs/` (CHANGELOG, DECISION-LOG, ROADMAP, PROJECT-CONTEXT, OWNER-AGENT-WORKFLOW, BASELINE, M04-R01-ACCEPTANCE, ARCHITECTURE, EVALUATION-METHODOLOGY, EXECUTION-*), `README.md`, `AGENTS.md`, `build/*` scratch, `.qoder/repowiki`. **0 files under `src/`, `tools/` or `data/`** |
 | `misrtech` | 109 | 37 | `docs/`, `build/diskreport.txt` (absolute user paths), `build/u_err*.txt`, `.qoder/repowiki`, and `src/misrtech_language_model.egg-info/{SOURCES,entry_points}.txt` — the last is a stale build artifact and is gitignored |
 | `Wameed-LLM` / `wameed-llm` | 228 | 49 | already the current name; no action |

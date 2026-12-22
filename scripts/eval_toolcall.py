@@ -216,9 +216,9 @@ def main():
     parser.add_argument('--top_p', default=0.9, type=float, help="nucleus sampling threshold (0-1) / عتبة أخذ العينات nucleus (0-1)")
     parser.add_argument('--show_speed', default=0, type=int, help="Show decode speed (tokens/s) / عرض سرعة فك الترميز (رمز/ثانية)")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="Run device / جهاز التشغيل")
-    parser.add_argument('--api_base_url', default="http://localhost:11434/v1", type=str, help="base_url of the OpenAI-compatible endpoint / عنوان base_url للواجهة المتوافقة مع OpenAI")
+    parser.add_argument('--api_base_url', default="http://127.0.0.1:8998/v1", type=str, help="base_url of the OpenAI-compatible endpoint / عنوان base_url للواجهة المتوافقة مع OpenAI")
     parser.add_argument('--api_key', default='sk-123', type=str, help="api_key of the OpenAI-compatible endpoint / مفتاح api_key للواجهة المتوافقة مع OpenAI")
-    parser.add_argument('--api_model', default='wameed-3:latest', type=str, help="Model name used in API requests / اسم النموذج المستخدم في طلبات API")
+    parser.add_argument('--api_model', default='wameed', type=str, help="Model name used in API requests / اسم النموذج المستخدم في طلبات API")
     parser.add_argument('--stream', default=1, type=int, help="Stream output in API mode (0=no, 1=yes) / البث في وضع API (0=لا، 1=نعم)")
     args = parser.parse_args()
 

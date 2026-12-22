@@ -2,7 +2,7 @@ from openai import OpenAI
 
 client = OpenAI(
     api_key="sk-123",
-    base_url="http://localhost:11434/v1"
+    base_url="http://127.0.0.1:8998/v1"
 )
 stream = True
 conversation_history_origin = []
@@ -12,7 +12,7 @@ while True:
     query = input('[Q]: ')
     conversation_history.append({"role": "user", "content": query})
     response = client.chat.completions.create(
-        model="wameed-local:latest",
+        model="wameed",
         messages=conversation_history[-(history_messages_num + 1):],
         stream=stream,
         temperature=0.8,
