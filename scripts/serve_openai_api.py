@@ -20,7 +20,8 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from model.model_lora import apply_lora, load_lora
 from trainer.runtime_resolution import (
-    load_verified_native, prepare_generation_inputs, stage_for_task_mode)
+    load_verified_native, prepare_generation_inputs, stage_for_task_mode,
+    format_chat_input, cut_after_first_stop)
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
@@ -126,7 +127,8 @@ def parse_response(text):
 
 def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False):
     try:
-        new_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools or None, open_thinking=open_thinking)
+        new_prompt = format_chat_input(tokenizer, messages, tools=tools or None,
+                                       open_thinking=open_thinking)
         inputs = prepare_generation_inputs(tokenizer, new_prompt, max_tokens,
                                            model=model, device=device)
 
@@ -237,15 +239,12 @@ def chat_completions(request: ChatRequest):
                 media_type="text/event-stream"
             )
         else:
-            new_prompt = tokenizer.apply_chat_template(
-                request.messages,
-                tokenize=False,
-                add_generation_prompt=True,
-                tools=request.tools or None,
-                open_thinking=request.get_open_thinking()
-            )
+            new_prompt = format_chat_input(
+                tokenizer, request.messages, tools=request.tools or None,
+                open_thinking=request.get_open_thinking())
             inputs = prepare_generation_inputs(tokenizer, new_prompt, request.max_tokens,
                                                model=model, device=device)
+            stop_ids = CHAT_STOP or tokenizer.eos_token_id
             with torch.no_grad():
                 generated_ids = model.generate(
                     inputs["input_ids"],
@@ -253,11 +252,13 @@ def chat_completions(request: ChatRequest):
                     do_sample=request.temperature > 0,
                     attention_mask=inputs["attention_mask"],
                     pad_token_id=tokenizer.pad_token_id,
-                    eos_token_id=(CHAT_STOP or tokenizer.eos_token_id),
+                    eos_token_id=stop_ids,
                     top_p=request.top_p,
                     temperature=request.temperature
                 )
-                answer = tokenizer.decode(generated_ids[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+                answer = tokenizer.decode(cut_after_first_stop(
+                    generated_ids[0][inputs["input_ids"].shape[1]:], stop_ids),
+                    skip_special_tokens=True)
             content, reasoning_content, tool_calls = parse_response(answer)
             message = {"role": "assistant", "content": content}
             if reasoning_content:

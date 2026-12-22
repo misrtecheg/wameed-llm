@@ -50,14 +50,92 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
             return [{'role': 'system', 'content': random.choice(SYSTEM_PROMPTS)}] + conversations
     return conversations
 
+EMPTY_REASONING_WRAPPER = '<think>\n\n</think>\n\n'
+_ASSISTANT_HEADER = '<|im_start|>assistant\n'
+_MASK_BASE = 'WAMEED_EMPTY_REASONING_SENTINEL_9f3a7c'
+
+
+def _choose_sentinel(*roots):
+    mask = _MASK_BASE
+
+    def _has(obj):
+        if isinstance(obj, str):
+            return mask in obj
+        if isinstance(obj, dict):
+            return any(_has(k) or _has(v) for k, v in obj.items())
+        if isinstance(obj, (list, tuple)):
+            return any(_has(v) for v in obj)
+        return False
+
+    while any(_has(root) for root in roots):
+        mask += '_x'
+    return mask
+
+
+def _mask_wrapper_strings(obj, mask):
+    if isinstance(obj, str):
+        return obj.replace(EMPTY_REASONING_WRAPPER, mask)
+    if isinstance(obj, list):
+        return [_mask_wrapper_strings(v, mask) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_mask_wrapper_strings(v, mask) for v in obj)
+    if isinstance(obj, dict):
+        return {k: _mask_wrapper_strings(v, mask) for k, v in obj.items()}
+    return obj
+
+
+def _mask_literal_wrappers(messages, tools, mask):
+    # Preserve literal wrapper text inside user/system/tool content; only template-emitted
+    # assistant wrappers may be removed. Assistant content stays intact for the template's
+    # own </think> split unless reasoning_content is explicitly a string.
+    masked_messages = []
+    for message in messages:
+        if not isinstance(message, dict):
+            masked_messages.append(message)
+            continue
+        role = message.get('role')
+        reasoning_is_str = isinstance(message.get('reasoning_content'), str)
+        new_message = {}
+        for key, value in message.items():
+            if key == 'role':
+                new_message[key] = value
+            elif key == 'content' and role == 'assistant' and not reasoning_is_str:
+                new_message[key] = value
+            else:
+                new_message[key] = _mask_wrapper_strings(value, mask)
+        masked_messages.append(new_message)
+    masked_tools = _mask_wrapper_strings(tools, mask) if tools is not None else None
+    return masked_messages, masked_tools
+
+
 def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_think=None):
-    # Remove empty think tags with 80% probability / إزالة وسوم التفكير الفارغة باحتمالية 80%
-    if '<think>\n\n</think>\n\n' in prompt_content:
+    # Remove only the empty reasoning wrapper the template emits directly after a
+    # message-boundary assistant header; literal wrapper text inside user content is never
+    # touched. إزالة وسوم التفكير الفارغة التي ينتجها القالب بعد رأس المساعد فقط دون لمس نص المستخدم
+    marker = _ASSISTANT_HEADER + EMPTY_REASONING_WRAPPER
+    if marker in prompt_content:
         if remove_empty_think is None:
             remove_empty_think = random.random() > empty_think_ratio
         if remove_empty_think:
-            prompt_content = prompt_content.replace('<think>\n\n</think>\n\n', '')
+            boundary = '<|im_end|>\n' + marker
+            while boundary in prompt_content:
+                prompt_content = prompt_content.replace(
+                    boundary, '<|im_end|>\n' + _ASSISTANT_HEADER)
+            if prompt_content.startswith(marker):
+                prompt_content = _ASSISTANT_HEADER + prompt_content[len(marker):]
     return prompt_content
+
+
+def _render_chat_prompt(tokenizer, messages, tools=None, add_generation_prompt=False,
+                        remove_empty_think=None, empty_think_ratio=0.2):
+    mask = _choose_sentinel(messages, tools)
+    masked_messages, masked_tools = _mask_literal_wrappers(messages, tools, mask)
+    rendered = tokenizer.apply_chat_template(
+        masked_messages, tokenize=False, add_generation_prompt=add_generation_prompt,
+        tools=masked_tools)
+    rendered = post_processing_chat(rendered, empty_think_ratio=empty_think_ratio,
+                                    remove_empty_think=remove_empty_think)
+    return rendered.replace(mask, EMPTY_REASONING_WRAPPER)
 
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
@@ -135,7 +213,7 @@ class SFTDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
-    def create_chat_prompt(self, conversations):
+    def create_chat_prompt(self, conversations, remove_empty_think=None):
         messages = []
         tools = None
         for message in conversations:
@@ -145,12 +223,9 @@ class SFTDataset(Dataset):
             if message.get("tool_calls") and isinstance(message["tool_calls"], str):
                 message["tool_calls"] = json.loads(message["tool_calls"])
             messages.append(message)
-        return self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-            tools=tools
-        )
+        return _render_chat_prompt(self.tokenizer, messages, tools=tools,
+                                   add_generation_prompt=False,
+                                   remove_empty_think=remove_empty_think)
 
     def generate_labels(self, input_ids):
         labels = [-100] * len(input_ids)
@@ -174,8 +249,9 @@ class SFTDataset(Dataset):
         sample = self.samples[index]
         conversations = (sample['conversations'] if self.instruction_format
                          else pre_processing_chat(sample['conversations']))
-        prompt = self.create_chat_prompt(conversations)
-        prompt = post_processing_chat(prompt, remove_empty_think=True if self.instruction_format else None)
+        prompt = self.create_chat_prompt(
+            conversations,
+            remove_empty_think=True if self.instruction_format else None)
         input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
         input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
         labels = self.generate_labels(input_ids)
@@ -204,16 +280,11 @@ class DPODataset(Dataset):
         sample = self.samples[index]
         chosen = sample['chosen']  # A list containing several {role, content} items / قائمة تحتوي على عدة عناصر {role, content}
         rejected = sample['rejected']  # Same as above / مثل ما قبله
-        chosen_prompt = self.tokenizer.apply_chat_template(
-            chosen, tokenize=False, add_generation_prompt=False
-        )
-
-        rejected_prompt = self.tokenizer.apply_chat_template(
-            rejected, tokenize=False, add_generation_prompt=False
-        )
         remove_empty_think = random.random() > 0.2
-        chosen_prompt = post_processing_chat(chosen_prompt, remove_empty_think=remove_empty_think)
-        rejected_prompt = post_processing_chat(rejected_prompt, remove_empty_think=remove_empty_think)
+        chosen_prompt = _render_chat_prompt(
+            self.tokenizer, chosen, remove_empty_think=remove_empty_think)
+        rejected_prompt = _render_chat_prompt(
+            self.tokenizer, rejected, remove_empty_think=remove_empty_think)
         chosen_encoding = self.tokenizer(
             chosen_prompt, truncation=True, max_length=self.max_length, padding='max_length'
         )

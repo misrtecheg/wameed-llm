@@ -468,13 +468,79 @@ def cut_after_first_stop(new_ids, stop_ids):
     return new_ids
 
 
+EMPTY_REASONING_WRAPPER = '<think>\n\n</think>\n\n'
+_MASK_BASE = 'WAMEED_EMPTY_REASONING_SENTINEL_9f3a7c'
+
+
+def _choose_sentinel(*roots):
+    """Deterministic mask that does not collide with any supplied content/tools."""
+    mask = _MASK_BASE
+
+    def _has(obj):
+        if isinstance(obj, str):
+            return mask in obj
+        if isinstance(obj, dict):
+            return any(_has(k) or _has(v) for k, v in obj.items())
+        if isinstance(obj, (list, tuple)):
+            return any(_has(v) for v in obj)
+        return False
+
+    while any(_has(root) for root in roots):
+        mask += '_x'
+    return mask
+
+
+def _mask_wrapper_strings(obj, mask):
+    if isinstance(obj, str):
+        return obj.replace(EMPTY_REASONING_WRAPPER, mask)
+    if isinstance(obj, list):
+        return [_mask_wrapper_strings(v, mask) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_mask_wrapper_strings(v, mask) for v in obj)
+    if isinstance(obj, dict):
+        return {k: _mask_wrapper_strings(v, mask) for k, v in obj.items()}
+    return obj
+
+
+def _mask_literal_wrappers(messages, tools, mask):
+    """Mask literal empty-wrapper text in user/system/tool content and tools so only the
+    wrappers actually emitted by the chat template are removed. Assistant content is left
+    for the template's own </think> reasoning split; when reasoning_content is a string the
+    template never inspects content, so it is safe to mask there too."""
+    masked_messages = []
+    for message in messages:
+        if not isinstance(message, dict):
+            masked_messages.append(message)
+            continue
+        role = message.get('role')
+        reasoning_is_str = isinstance(message.get('reasoning_content'), str)
+        new_message = {}
+        for key, value in message.items():
+            if key == 'role':
+                new_message[key] = value
+            elif key == 'content' and role == 'assistant' and not reasoning_is_str:
+                new_message[key] = value
+            else:
+                new_message[key] = _mask_wrapper_strings(value, mask)
+        masked_messages.append(new_message)
+    masked_tools = _mask_wrapper_strings(tools, mask) if tools is not None else None
+    return masked_messages, masked_tools
+
+
 def format_chat_input(tokenizer, messages, tools=None, open_thinking=False):
-    """Canonical ordinary-instruction SFT prompt: the exact assistant-turn prefix, matching the
-    training template. Empty reasoning wrapper follows the chat template default."""
+    """Canonical ordinary-instruction SFT prompt: the exact assistant-turn prefix matching
+    dataset/lm_dataset.py with empty reasoning wrappers removed at assistant boundaries.
+    Literal wrapper text inside user/system/tool content is masked before rendering and
+    restored afterwards, so it is never stripped. open_thinking=True keeps an intentional
+    open <think> at the final generation prompt; tools keep the full template banner."""
+    mask = _choose_sentinel(messages, tools)
+    masked_messages, masked_tools = _mask_literal_wrappers(messages, tools, mask)
     kwargs = {'tokenize': False, 'add_generation_prompt': True, 'open_thinking': bool(open_thinking)}
-    if tools:
-        kwargs['tools'] = tools
-    return tokenizer.apply_chat_template(messages, **kwargs)
+    if masked_tools:
+        kwargs['tools'] = masked_tools
+    rendered = tokenizer.apply_chat_template(masked_messages, **kwargs)
+    rendered = rendered.replace(EMPTY_REASONING_WRAPPER, '')
+    return rendered.replace(mask, EMPTY_REASONING_WRAPPER)
 
 
 def format_pretrain_input(tokenizer, text):

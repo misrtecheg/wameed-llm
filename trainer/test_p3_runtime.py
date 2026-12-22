@@ -418,13 +418,18 @@ class PromptAndConsumerTests(unittest.TestCase):
                 {'role': 'assistant', 'content': 'a1'},
                 {'role': 'user', 'content': 'q2'}]
         prompt = rr.format_chat_input(self.tok, msgs, open_thinking=False)
+        expected = ('<|im_start|>user\nq1<|im_end|>\n'
+                    '<|im_start|>assistant\na1<|im_end|>\n'
+                    '<|im_start|>user\nq2<|im_end|>\n'
+                    '<|im_start|>assistant\n')
+        self.assertEqual(prompt, expected)
+        self.assertNotIn('<think>\n\n</think>\n\n', prompt)
         ids = self.tok(prompt).input_ids
-        direct = self.tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True,
-                                              open_thinking=False)
-        self.assertEqual(ids, direct)
-        other = self.tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True,
-                                             open_thinking=True)
-        self.assertNotEqual(ids, other)
+        self.assertEqual(ids, self.tok(expected).input_ids)
+        open_think = rr.format_chat_input(self.tok, msgs, open_thinking=True)
+        expected_think = expected + '<think>\n'
+        self.assertEqual(open_think, expected_think)
+        self.assertNotEqual(ids, self.tok(open_think).input_ids)
 
     def test_stop_ids_resolved(self):
         self.assertEqual(rr.chat_stop_ids(self.tok), [DOC_END, TURN_END])

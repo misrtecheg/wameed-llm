@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStream
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from trainer.trainer_utils import safe_math_eval
-from trainer.runtime_resolution import prepare_generation_inputs
+from trainer.runtime_resolution import prepare_generation_inputs, format_chat_input
 
 st.set_page_config(page_title="Wameed-LLM", initial_sidebar_state="collapsed")
 
@@ -353,12 +353,9 @@ def main():
         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
         sys_prompt = [] if tools else [{"role": "system", "content": "You are Wameed-LLM, a helpful and knowledgeable AI assistant. Please answer user questions completely and in a friendly way. / أنت Wameed-LLM، مساعد ذكاء اصطناعي ودود ومطلع. أجب عن أسئلة المستخدم بشكل كامل وودود."}]
         st.session_state.chat_messages = sys_prompt + st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
-        template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-        if st.session_state.get('enable_thinking', False):
-            template_kwargs["open_thinking"] = True
-        if tools:
-            template_kwargs["tools"] = tools
-        new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
+        new_prompt = format_chat_input(
+            tokenizer, st.session_state.chat_messages, tools=tools,
+            open_thinking=bool(st.session_state.get('enable_thinking', False)))
 
         inputs = prepare_generation_inputs(tokenizer, new_prompt,
                                            st.session_state.max_new_tokens,
@@ -402,7 +399,9 @@ def main():
                     pass
             full_answer += "\n" + "\n".join(tool_results) + "\n"
             placeholder.markdown(process_assistant_content(full_answer, is_streaming=True), unsafe_allow_html=True)
-            new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
+            new_prompt = format_chat_input(
+                tokenizer, st.session_state.chat_messages, tools=tools,
+                open_thinking=bool(st.session_state.get('enable_thinking', False)))
             inputs = prepare_generation_inputs(tokenizer, new_prompt,
                                                st.session_state.max_new_tokens,
                                                model=model, device=device)
