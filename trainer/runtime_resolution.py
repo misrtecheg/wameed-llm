@@ -211,64 +211,133 @@ def config_from_record(run_meta, inference_rope_scaling=False):
     )
 
 
+def _resolve_special_token(tokenizer, token, label, vocab, expected_id=None):
+    """Resolve one special token strictly against the loaded tokenizer: the token must
+    exist in the actual vocabulary, convert_tokens_to_ids must agree with the vocabulary
+    mapping, the id must round-trip back to the same token and (when given) match the
+    expected id. Missing tokens, failed lookups, unknown-token substitution and
+    incompatible ids all raise E_DIMS instead of falling back to defaults."""
+    if not isinstance(token, str) or not token.strip():
+        raise ResolutionError(E_DIMS, '%s token is missing or not a string: %r' % (label, token))
+    if token not in vocab:
+        raise ResolutionError(E_DIMS, '%s token %r is not in the loaded vocabulary' % (label, token))
+    vocab_id = vocab[token]
+    if isinstance(vocab_id, bool) or not isinstance(vocab_id, int) or vocab_id < 0:
+        raise ResolutionError(E_DIMS, '%s token %r has invalid vocabulary id %r' % (label, token, vocab_id))
+    convert = getattr(tokenizer, 'convert_tokens_to_ids', None)
+    if not callable(convert):
+        raise ResolutionError(E_DIMS, 'tokenizer cannot convert tokens to ids for %s' % label)
+    try:
+        resolved = convert(token)
+    except Exception as exc:
+        raise ResolutionError(E_DIMS, '%s token %r lookup failed: %s' % (label, token, exc)) from exc
+    if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 0:
+        raise ResolutionError(E_DIMS, '%s token %r lookup returned invalid id %r' % (label, token, resolved))
+    if resolved != vocab_id:
+        raise ResolutionError(E_DIMS, '%s token %r resolves to id %r but vocabulary maps it to %r '
+                                      '(unknown-token substitution or incompatible id lookup)'
+                              % (label, token, resolved, vocab_id))
+    unk_token = getattr(tokenizer, 'unk_token', None)
+    unk_id = getattr(tokenizer, 'unk_token_id', None)
+    if (isinstance(unk_token, str) and token != unk_token and isinstance(unk_id, int)
+            and not isinstance(unk_id, bool) and resolved == unk_id):
+        raise ResolutionError(E_DIMS, '%s token %r was substituted with the unknown-token id %r'
+                              % (label, token, unk_id))
+    to_token = getattr(tokenizer, 'convert_ids_to_tokens', None)
+    if not callable(to_token):
+        raise ResolutionError(E_DIMS, 'tokenizer cannot convert ids back to tokens for %s' % label)
+    try:
+        roundtrip = to_token(resolved)
+    except Exception as exc:
+        raise ResolutionError(E_DIMS, '%s id %r round-trip lookup failed: %s' % (label, resolved, exc)) from exc
+    if isinstance(roundtrip, (list, tuple)):
+        if len(roundtrip) != 1:
+            raise ResolutionError(E_DIMS, '%s id %r round-trip returned multiple tokens' % (label, resolved))
+        roundtrip = roundtrip[0]
+    if roundtrip != token:
+        raise ResolutionError(E_DIMS, '%s id %r round-trips to %r instead of %r'
+                              % (label, resolved, roundtrip, token))
+    if expected_id is not None and resolved != expected_id:
+        raise ResolutionError(E_DIMS, '%s token %r resolves to id %r, expected %r'
+                              % (label, token, resolved, expected_id))
+    return resolved
+
+
+def _check_special_attr(tokenizer, attr, expected, label):
+    """Require the tokenizer attribute id to be present and agree with the verified token."""
+    v = getattr(tokenizer, attr, None)
+    if v is None:
+        raise ResolutionError(E_DIMS, '%s (%s) is missing' % (label, attr))
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ResolutionError(E_DIMS, '%s (%s) is not a valid id: %r' % (label, attr, v))
+    if expected is not None and v != expected:
+        raise ResolutionError(E_DIMS, '%s (%s=%r) does not match the resolved token id %r'
+                              % (label, attr, v, expected))
+    return v
+
+
 def resolve_special_ids(tokenizer, strict=True):
-    """Resolve stop/pad ids from the LOADED tokenizer; validate identity against the reviewed
-    tokenizer (doc end 0, turn end 2, shared with pad/unk)."""
-    def _id(tok, default):
-        if tok is None:
-            return None
-        try:
-            v = tokenizer.convert_tokens_to_ids(tok)
-        except Exception:
-            v = None
-        return v if isinstance(v, int) and v >= 0 else default
-    doc_end = _id(getattr(tokenizer, 'eos_token', None), _DOC_END_EXPECTED_ID)
-    turn_end = _id(TURN_END_TOKEN, _TURN_END_EXPECTED_ID)
-    pad = getattr(tokenizer, 'pad_token_id', None)
-    unk = getattr(tokenizer, 'unk_token_id', None)
-    bos = getattr(tokenizer, 'bos_token_id', None)
-    if doc_end is None:
-        doc_end = _DOC_END_EXPECTED_ID
-    if turn_end is None:
-        turn_end = _TURN_END_EXPECTED_ID
-    if strict:
-        if doc_end != _DOC_END_EXPECTED_ID:
-            raise ResolutionError(E_DIMS, 'doc-end token id is %r, expected %r' % (doc_end, _DOC_END_EXPECTED_ID))
-        if turn_end != _TURN_END_EXPECTED_ID:
-            raise ResolutionError(E_DIMS, 'assistant turn-end id is %r, expected %r' % (turn_end, _TURN_END_EXPECTED_ID))
-        if pad is None or int(pad) != _DOC_END_EXPECTED_ID:
-            raise ResolutionError(E_DIMS, 'padding must share the document-end id %r' % _DOC_END_EXPECTED_ID)
+    """Resolve stop/pad ids from the LOADED tokenizer with strict validation: actual
+    vocabulary membership, agreeing lookups, id round trips and matching id attributes.
+    Missing tokens, failed lookups, unknown-token substitution and incompatible ids raise
+    E_DIMS (no silent defaults).
+
+    For the reviewed tokenizer the document end <|endoftext|> is id 0 and legitimately
+    shares padding/unknown (pad_token_id 0), while the assistant turn end <|im_end|> is
+    the distinct id 2; shared padding is preserved and the two end ids stay distinct."""
+    get_vocab = getattr(tokenizer, 'get_vocab', None)
+    if not callable(get_vocab):
+        raise ResolutionError(E_DIMS, 'tokenizer exposes no get_vocab(); cannot verify special tokens')
+    try:
+        vocab = get_vocab()
+    except Exception as exc:
+        raise ResolutionError(E_DIMS, 'tokenizer get_vocab() failed: %s' % exc) from exc
+    if not isinstance(vocab, dict) or not vocab:
+        raise ResolutionError(E_DIMS, 'tokenizer vocabulary is empty or malformed')
+    exp_doc = _DOC_END_EXPECTED_ID if strict else None
+    exp_turn = _TURN_END_EXPECTED_ID if strict else None
+    doc_end = _resolve_special_token(tokenizer, getattr(tokenizer, 'eos_token', None),
+                                     'document-end', vocab, expected_id=exp_doc)
+    turn_end = _resolve_special_token(tokenizer, TURN_END_TOKEN, 'assistant turn-end',
+                                      vocab, expected_id=exp_turn)
+    pad = _resolve_special_token(tokenizer, getattr(tokenizer, 'pad_token', None),
+                                 'padding', vocab, expected_id=exp_doc if strict else None)
+    if strict and pad != doc_end:
+        raise ResolutionError(E_DIMS, 'padding id %r must share the document-end id %r' % (pad, doc_end))
+    _check_special_attr(tokenizer, 'eos_token_id', doc_end, 'document-end')
+    _check_special_attr(tokenizer, 'pad_token_id', pad, 'padding')
+    if doc_end == turn_end:
+        raise ResolutionError(E_DIMS, 'document-end id %r collides with assistant turn-end id %r'
+                              % (doc_end, turn_end))
+    bos = None
+    bos_token = getattr(tokenizer, 'bos_token', None)
+    if bos_token is not None:
+        bos = _resolve_special_token(tokenizer, bos_token, 'bos', vocab)
+        _check_special_attr(tokenizer, 'bos_token_id', bos, 'bos')
+    unk = None
+    unk_token = getattr(tokenizer, 'unk_token', None)
+    if unk_token is not None:
+        unk = _resolve_special_token(tokenizer, unk_token, 'unknown', vocab)
+        _check_special_attr(tokenizer, 'unk_token_id', unk, 'unknown')
     return {
-        'doc_end': doc_end, 'turn_end': turn_end,
-        'pad': _DOC_END_EXPECTED_ID if pad is None else int(pad),
-        'bos': None if bos is None else int(bos),
-        'unk': None if unk is None else int(unk),
+        'doc_end': doc_end, 'turn_end': turn_end, 'pad': pad,
+        'bos': bos, 'unk': unk,
         'chat_stop': [doc_end, turn_end],
         'raw_stop': [doc_end],
     }
 
 
 def chat_stop_ids(tokenizer):
-    """Ordinary chat must stop on EITHER real end token: document-end (0) and assistant
-    turn-end (2), resolved from the LOADED tokenizer (never a hardcoded guess). Falls back to
-    the reviewed ids only when an attribute is genuinely absent.
-    يجب التوقف على أي رمز نهاية فعلي: نهاية الوثيقة أو نهاية دور المساعد."""
-    def _attr(name, default):
-        v = getattr(tokenizer, name, None)
-        return int(v) if isinstance(v, int) and v >= 0 else default
-    doc_end = _attr('eos_token_id', _DOC_END_EXPECTED_ID)
-    try:
-        turn_end = tokenizer.convert_tokens_to_ids(TURN_END_TOKEN)
-    except Exception:
-        turn_end = None
-    if not isinstance(turn_end, int) or turn_end < 0:
-        turn_end = _TURN_END_EXPECTED_ID
-    seen, out = set(), []
-    for t in (int(doc_end), int(turn_end)):
-        if t not in seen:
-            seen.add(t)
-            out.append(t)
-    return out
+    """Ordinary chat must stop on EITHER real end token resolved and verified from the
+    LOADED tokenizer: document end <|endoftext|> (id 0) and distinct assistant turn end
+    <|im_end|> (id 2). No hardcoded/default fallback: missing, failed, unknown-substituted
+    or incompatible tokens/ids raise ResolutionError(E_DIMS).
+    يجب التوقف على أي رمز نهاية فعلي مُتحقَّق منه من المجزّئ المحمّل دون قيم افتراضية."""
+    special = resolve_special_ids(tokenizer, strict=True)
+    stops = [int(special['doc_end']), int(special['turn_end'])]
+    if len(stops) != 2 or stops[0] == stops[1]:
+        raise ResolutionError(E_DIMS, 'chat stops must be two distinct resolved end ids: %r' % (stops,))
+    return stops
 
 
 def cut_after_first_stop(new_ids, stop_ids):
@@ -325,6 +394,7 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
     if tokenizer_path is None:
         tokenizer_path = os.path.join(_ROOT, 'model')
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    now_identity = tu.tokenizer_identity(tokenizer)
     resolved = resolve_native(save_dir, weight, hidden_size=hidden_size, use_moe=use_moe,
                               expected_stage=expected_stage, allow_legacy=allow_legacy)
     if resolved.verified:
@@ -347,8 +417,12 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
                 'record vocab %d != loaded tokenizer length %d; wrong tokenizer generation'
                 % (rec_vocab, len(tokenizer)))
         rec_identity = run_meta.get('tokenizer_identity_sha256')
-        now_identity = tu.tokenizer_identity(tokenizer)
-        if rec_identity and rec_identity != now_identity:
+        if not isinstance(rec_identity, str) or not rec_identity.strip():
+            raise ResolutionError(E_MIXED,
+                'certified record has no tokenizer identity; refusing to load with runtime '
+                'tokenizer identity %s (older fingerprints are not inferred from this checkout)'
+                % now_identity)
+        if rec_identity != now_identity:
             raise ResolutionError(E_MIXED,
                 'runtime tokenizer identity %s != certified base %s; refusing to load across '
                 'tokenizer generations' % (now_identity, rec_identity))
@@ -400,7 +474,7 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
     info = {
         'resolved': resolved, 'state': resolved.state, 'verified': resolved.verified,
         'run_meta': run_meta, 'weight_path': resolved.weight_path,
-        'tokenizer_path': tokenizer_path, 'tokenizer_identity_sha256': tu.tokenizer_identity(tokenizer),
+        'tokenizer_path': tokenizer_path, 'tokenizer_identity_sha256': now_identity,
         'vocab_size_used': lm_config.vocab_size, 'special': special,
         'chat_stop_ids': special['chat_stop'], 'raw_stop_ids': special['raw_stop'],
     }

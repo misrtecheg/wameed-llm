@@ -335,17 +335,78 @@ def new_session_id():
     return uuid.uuid4().hex
 
 
-def tokenizer_identity(tokenizer):
-    """Fingerprint the tokenizer ACTUALLY loaded from tokenizer_path: the effective
-    token->id mapping, added tokens, special ids, the fast-tokenizer serialization
-    (normalization / pre-tokenizer / model+merges / post-processor) and the chat template.
-    A same-length token remap changes this digest even when the vocab size is unchanged.
-    بصمة لهوية المجزّئ الفعلي المحمّل، تتغيّر مع تبديل الرموز وثبات حجم القاموس."""
-    payload = {'class': type(tokenizer).__name__}
+TOKENIZER_IDENTITY_VERSION = 2
+
+
+def _tokenizer_backend_serialization(tokenizer):
+    """Deterministic in-memory serialization of the loaded backend tokenizer.
+
+    Uses the installed backend's to_str() (native fast-tokenizer JSON: normalizer,
+    pre-tokenizer, model vocabulary AND merges, post-processor, decoder, added tokens)
+    and canonicalizes it so key order never affects the fingerprint. Backend identity is
+    mandatory: absence, failure, empty output or unparseable/structurally-invalid JSON
+    raises RuntimeError instead of being silently dropped."""
+    backend = getattr(tokenizer, 'backend_tokenizer', None)
+    if backend is None:
+        backend = getattr(tokenizer, '_tokenizer', None)
+    if backend is None:
+        raise RuntimeError('tokenizer exposes no backend tokenizer; cannot fingerprint backend serialization')
+    to_str = getattr(backend, 'to_str', None)
+    if not callable(to_str):
+        raise RuntimeError('tokenizer backend does not support to_str(); refusing to drop backend identity')
     try:
-        payload['vocab'] = {str(k): int(v) for k, v in tokenizer.get_vocab().items()}
+        raw = to_str()
+    except Exception as exc:
+        raise RuntimeError('tokenizer backend to_str() failed: %s: %s' % (type(exc).__name__, exc)) from exc
+    if not isinstance(raw, str) or not raw.strip():
+        raise RuntimeError('tokenizer backend to_str() returned an empty or non-string serialization')
+    try:
+        parsed = json.loads(raw)
+    except Exception as exc:
+        raise RuntimeError('tokenizer backend serialization is not valid JSON: %s' % exc) from exc
+    if not isinstance(parsed, dict) or not parsed or 'model' not in parsed:
+        raise RuntimeError('tokenizer backend serialization must be a non-empty JSON object with a model section')
+    return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def tokenizer_identity(tokenizer):
+    """Fingerprint the tokenizer ACTUALLY loaded from tokenizer_path (identity v2): the
+    effective token->id mapping, added tokens, special ids, the chat template and a
+    deterministic canonical serialization of the loaded backend through to_str()
+    (normalization / pre-tokenizer / model vocabulary + merges / post-processor).
+
+    Two tokenizers with identical vocabularies and ids but different merges or
+    normalization therefore get different digests. A missing/failing/invalid backend
+    serialization raises RuntimeError; backend identity is never silently dropped.
+
+    Older v1 fingerprints (which omitted backend serialization) never match a v2 digest:
+    they are treated as an identity mismatch and refused at resume, SFT base and runtime.
+    They are never migrated, reinterpreted or inferred from today's checkout.
+
+    بصمة لهوية المجزّئ الفعلي المحمّل، تتغيّر مع تبديل الرموز وثبات حجم القاموس، وتشمل
+    تسلسل الخلفية (التطبيع والدمج). البصمات القديمة لا تُطابق وتُرفض ولا تُستنتج من المستودع."""
+    backend_blob = _tokenizer_backend_serialization(tokenizer)
+    try:
+        vocab_raw = tokenizer.get_vocab()
+    except Exception as exc:
+        raise RuntimeError('tokenizer get_vocab() failed: %s: %s' % (type(exc).__name__, exc)) from exc
+    if not isinstance(vocab_raw, dict) or not vocab_raw:
+        raise RuntimeError('tokenizer get_vocab() returned an empty or non-dict vocabulary')
+    try:
+        vocab = {str(k): int(v) for k, v in vocab_raw.items()}
+    except Exception as exc:
+        raise RuntimeError('tokenizer vocabulary mapping is malformed: %s' % exc) from exc
+    try:
+        length = int(len(tokenizer))
     except Exception:
-        payload['vocab'] = None
+        length = len(vocab)
+    payload = {
+        'identity_version': TOKENIZER_IDENTITY_VERSION,
+        'class': type(tokenizer).__name__,
+        'length': length,
+        'vocab': vocab,
+        'backend': backend_blob,
+    }
     try:
         payload['added'] = sorted(str(t) for t in tokenizer.get_added_vocab().keys())
     except Exception:
@@ -361,12 +422,7 @@ def tokenizer_identity(tokenizer):
         payload['chat_template'] = getattr(tokenizer, 'chat_template', None)
     except Exception:
         payload['chat_template'] = None
-    try:
-        fast = getattr(tokenizer, '_tokenizer', None)
-        payload['serialized'] = fast.save() if hasattr(fast, 'save') else None
-    except Exception:
-        payload['serialized'] = None
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
     return hashlib.sha256(blob.encode('utf-8')).hexdigest()
 
 
@@ -1550,7 +1606,9 @@ def _check_selection_config(selection, lm_config, tokenizer_identity_sha=None, t
         raise ResumeError(8, f'[BASE] certified vocab_size {meta.get("vocab_size")} != tokenizer length {token_len} / حجم مفردات غير مطابق')
     if tokenizer_identity_sha is not None:
         rec_ident = meta.get('tokenizer_identity_sha256')
-        if rec_ident and rec_ident != tokenizer_identity_sha:
+        if not isinstance(rec_ident, str) or not rec_ident.strip():
+            raise ResumeError(8, f'[BASE] certified base has no tokenizer identity; refusing to train against the current tokenizer identity {tokenizer_identity_sha} / هوية المجزّئ مفقودة في الأساس')
+        if rec_ident != tokenizer_identity_sha:
             raise ResumeError(8, f'[BASE] tokenizer identity {tokenizer_identity_sha} does not match the certified base {rec_ident}; refusing to train across tokenizer generations / هوية المجزّئ لا تطابق الأساس')
     return True
 
