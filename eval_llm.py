@@ -8,7 +8,12 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer, Stop
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from model.model_lora import *
 from trainer.trainer_utils import setup_seed, get_model_params
+from trainer.runtime_resolution import load_verified_native, format_chat_input, format_pretrain_input, cut_after_first_stop
 warnings.filterwarnings('ignore')
+
+# repo-root /out so the default never depends on the current working directory
+_REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_SAVE_DIR = os.path.join(_REPO_ROOT, 'out')
 
 # Characters that end an Arabic sentence / الحروف التي تنهي الجملة العربية
 SENTENCE_ENDS = ('.', '؟', '!')
@@ -43,35 +48,36 @@ class StopAtSentenceEnd(StoppingCriteria):
 
 
 def init_model(args):
-    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
-        model = WameedForCausalLM(WameedConfig(
+        # Native path: resolve exactly one (verified) generation, derive dims from its record,
+        # strict weights_only CPU load before device; unrecorded stages stay on the explicit path.
+        model, tokenizer, info = load_verified_native(
+            args.save_dir, args.weight,
+            device=args.device,
+            tokenizer_path=args.load_from,
             hidden_size=args.hidden_size,
-            num_hidden_layers=args.num_hidden_layers,
             use_moe=bool(args.use_moe),
-            # Sized by the tokenizer that trained the weights, so the embedding table
-            # and the checkpoint always agree. / الحجم من المجزّئ الذي درّب الأوزان
-            vocab_size=len(tokenizer),
-            inference_rope_scaling=args.inference_rope_scaling
-        ))
-        moe_suffix = '_moe' if args.use_moe else ''
-        ckp = os.path.join(args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
-        # weights_only=True: our checkpoints are pure tensor dicts, so no object can be
-        # deserialized from a weight file. / أوزاننا قواميس tensors فقط، لذا يُمنع فكّ الكائنات
-        model.load_state_dict(torch.load(ckp, map_location=args.device, weights_only=True), strict=True)
+            allow_legacy=True,
+            inference_rope_scaling=args.inference_rope_scaling,
+        )
         if args.lora_weight != 'None':
+            moe_suffix = '_moe' if args.use_moe else ''
             apply_lora(model, rank=args.lora_rank)
             load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth'))
-    else:
-        model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+        get_model_params(model, model.config)
+        if torch.device(args.device).type == 'cuda':
+            model = model.half()
+        return model.eval().to(args.device), tokenizer, info
+    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+    model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
     get_model_params(model, model.config)
     if torch.device(args.device).type == 'cuda': model = model.half()
-    return model.eval().to(args.device), tokenizer
+    return model.eval().to(args.device), tokenizer, None
 
 def main():
     parser = argparse.ArgumentParser(description="Wameed-LLM model inference and chat / استدلال ومحادثة نموذج Wameed-LLM")
     parser.add_argument('--load_from', default='model', type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
-    parser.add_argument('--save_dir', default='out', type=str, help="Model weights directory / مجلد أوزان النموذج")
+    parser.add_argument('--save_dir', default=_DEFAULT_SAVE_DIR, type=str, help="Model weights directory / مجلد أوزان النموذج")
     parser.add_argument('--weight', default='full_sft', type=str, help="Weight name prefix (pretrain, full_sft, rlhf, reason, ppo_actor, grpo, spo) / بادئة اسم الوزن (pretrain، full_sft، rlhf، reason، ppo_actor، grpo، spo)")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA weight name (None to disable; options: lora_identity, lora_medical) / اسم وزن LoRA (None للتعطيل؛ الخيارات: lora_identity، lora_medical)")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank, must match training (default 16) / رتبة LoRA، يجب أن تطابق التدريب (الافتراضي 16)")
@@ -102,7 +108,13 @@ def main():
     ]
     
     conversation = []
-    model, tokenizer = init_model(args)
+    model, tokenizer, info = init_model(args)
+    if info is not None:
+        _sp = info['special']
+        chat_stop, raw_stop = list(_sp['chat_stop']), list(_sp['raw_stop'])
+    else:
+        chat_stop = raw_stop = [tokenizer.eos_token_id]
+    is_pretrain = 'pretrain' in args.weight
     if args.prompts:
         prompts = args.prompts
         input_mode = 0
@@ -116,12 +128,12 @@ def main():
         if input_mode == 0: print(f'💬: {prompt}')
         conversation = conversation[-args.historys:] if args.historys else []
         conversation.append({"role": "user", "content": prompt})
-        if 'pretrain' in args.weight:
-            inputs = tokenizer.bos_token + prompt
+        if is_pretrain:
+            text = format_pretrain_input(tokenizer, prompt)
         else:
-            inputs = tokenizer.apply_chat_template(conversation, tokenize=False, add_generation_prompt=True, open_thinking=bool(args.open_thinking))
-        
-        inputs = tokenizer(inputs, return_tensors="pt", truncation=True).to(args.device)
+            text = format_chat_input(tokenizer, conversation, open_thinking=bool(args.open_thinking))
+
+        inputs = tokenizer(text, return_tensors="pt", truncation=True).to(args.device)
 
         print('🧠: ', end='')
         st = time.time()
@@ -131,14 +143,15 @@ def main():
         # رمز نهاية الوثيقة نصف الرد، والنقطة هي نهاية الجملة المطلوبة
         stopping = StoppingCriteriaList([StopAtSentenceEnd(tokenizer, prompt_len)]) if args.stop_at_sentence else None
         greedy = args.temperature <= 0
+        stop_ids = raw_stop if is_pretrain else chat_stop
         generated_ids = model.generate(
             inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
             max_new_tokens=args.max_new_tokens, do_sample=not greedy, streamer=streamer,
-            pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
+            pad_token_id=tokenizer.pad_token_id, eos_token_id=stop_ids,
             stopping_criteria=stopping,
             top_p=args.top_p, temperature=args.temperature if not greedy else 1.0, repetition_penalty=1
         )
-        response = tokenizer.decode(generated_ids[0][prompt_len:], skip_special_tokens=True)
+        response = tokenizer.decode(cut_after_first_stop(generated_ids[0][prompt_len:], stop_ids), skip_special_tokens=True)
         conversation.append({"role": "assistant", "content": response})
         gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])
         print(f'\n[Speed]: {gen_tokens / (time.time() - st):.2f} tokens/s\n\n') if args.show_speed else print('\n\n')

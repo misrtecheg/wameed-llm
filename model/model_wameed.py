@@ -268,6 +268,15 @@ class WameedForCausalLM(PreTrainedModel, GenerationMixin):
         input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
         attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
         past_key_values = kwargs.pop("past_key_values", None)
+        # eos_token_id accepts a scalar (legacy, unchanged) or a collection of stop ids so a
+        # chat turn can stop on either the document-end (0) or the assistant turn-end (2).
+        # يقبل eos رقمًا واحدًا (سلوك سابق دون تغيير) أو مجموعة لتتوقف على أي رمز نهاية فعلي.
+        eos_list = None
+        if eos_token_id is not None and not isinstance(eos_token_id, int):
+            eos_list = [int(e) for e in eos_token_id]
+            fill_eos = eos_list[0] if eos_list else None
+        else:
+            fill_eos = eos_token_id
         finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
         if streamer: streamer.put(input_ids.cpu())
         for _ in range(max_new_tokens):
@@ -285,12 +294,15 @@ class WameedForCausalLM(PreTrainedModel, GenerationMixin):
                 mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
                 logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
             next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(logits, dim=-1, keepdim=True)
-            if eos_token_id is not None: next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), eos_token_id), next_token)
+            if fill_eos is not None: next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), fill_eos), next_token)
             input_ids = torch.cat([input_ids, next_token], dim=-1)
             past_key_values = outputs.past_key_values if use_cache else None
             if streamer: streamer.put(next_token.cpu())
-            if eos_token_id is not None:
-                finished |= next_token.squeeze(-1).eq(eos_token_id)
+            if fill_eos is not None:
+                if eos_list is not None:
+                    finished |= torch.isin(next_token.squeeze(-1), torch.as_tensor(eos_list, device=next_token.device))
+                else:
+                    finished |= next_token.squeeze(-1).eq(fill_eos)
                 if finished.all(): break
             # The caller's own criteria (eg stop at the first full stop of a short answer).
             # This loop used to swallow stopping_criteria into forward, so a caller asking for

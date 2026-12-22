@@ -19,29 +19,36 @@ from pydantic import BaseModel, Field
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from model.model_lora import apply_lora, load_lora
+from trainer.runtime_resolution import load_verified_native
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 warnings.filterwarnings('ignore')
 
 app = FastAPI()
 
+# Chat stops on either real end token (resolved from the loaded tokenizer in init_model); empty
+# keeps the legacy single-eos behaviour for the transformers path.
+CHAT_STOP = []
+
 
 def init_model(args):
-    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+    global CHAT_STOP
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
-        moe_suffix = '_moe' if args.use_moe else ''
-        ckp = os.path.join('..', args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
-        model = WameedForCausalLM(WameedConfig(
-            hidden_size=args.hidden_size,
-            num_hidden_layers=args.num_hidden_layers,
-            max_seq_len=args.max_seq_len,
-            use_moe=bool(args.use_moe),
-            inference_rope_scaling=args.inference_rope_scaling
-        ))
-        model.load_state_dict(torch.load(ckp, map_location=device), strict=True)
+        # Native path: resolve exactly one verified generation, derive dims from its record,
+        # strict weights_only CPU load before the device move; unrecorded stages stay explicit.
+        model, tokenizer, info = load_verified_native(
+            args.save_dir, args.weight, device=device,
+            tokenizer_path=args.load_from, hidden_size=args.hidden_size,
+            use_moe=bool(args.use_moe), allow_legacy=True,
+            inference_rope_scaling=args.inference_rope_scaling)
+        CHAT_STOP = list(info['special']['chat_stop'])
         if args.lora_weight != 'None':
+            moe_suffix = '_moe' if args.use_moe else ''
             apply_lora(model, rank=args.lora_rank)
-            load_lora(model, os.path.join('..', args.save_dir, f'{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth'))
+            load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth'))
     else:
+        tokenizer = AutoTokenizer.from_pretrained(args.load_from)
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
     print(f'Wameed-LLM model parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M(illion) / عدد معاملات نموذج Wameed-LLM: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} مليون')
     if torch.device(device).type == 'cuda': model = model.half()
@@ -121,7 +128,7 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
                     top_p=top_p,
                     attention_mask=inputs.attention_mask,
                     pad_token_id=tokenizer.pad_token_id,
-                    eos_token_id=tokenizer.eos_token_id,
+                    eos_token_id=(CHAT_STOP or tokenizer.eos_token_id),
                     streamer=streamer
                 )
             except Exception as e:
@@ -230,7 +237,7 @@ def chat_completions(request: ChatRequest):
                     do_sample=request.temperature > 0,
                     attention_mask=inputs["attention_mask"],
                     pad_token_id=tokenizer.pad_token_id,
-                    eos_token_id=tokenizer.eos_token_id,
+                    eos_token_id=(CHAT_STOP or tokenizer.eos_token_id),
                     top_p=request.top_p,
                     temperature=request.temperature
                 )
@@ -260,8 +267,8 @@ def chat_completions(request: ChatRequest):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Server for Wameed-LLM")
-    parser.add_argument('--load_from', default='../model', type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
-    parser.add_argument('--save_dir', default='out', type=str, help="Model weights directory / مجلد أوزان النموذج")
+    parser.add_argument('--load_from', default=os.path.join(_REPO_ROOT, 'model'), type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
+    parser.add_argument('--save_dir', default=os.path.join(_REPO_ROOT, 'out'), type=str, help="Model weights directory / مجلد أوزان النموذج")
     parser.add_argument('--weight', default='full_sft', type=str, help="Weight name prefix (pretrain, full_sft, dpo, reason, ppo_actor, grpo, spo) / بادئة اسم الوزن (pretrain، full_sft، dpo، reason، ppo_actor، grpo، spo)")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA weight name (None to disable; options: lora_identity, lora_medical) / اسم وزن LoRA (None للتعطيل؛ الخيارات: lora_identity، lora_medical)")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank, must match training (default 16) / رتبة LoRA، يجب أن تطابق التدريب (الافتراضي 16)")

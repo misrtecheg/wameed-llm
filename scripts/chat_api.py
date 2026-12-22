@@ -18,7 +18,7 @@ while True:
         temperature=0.8,
         max_tokens=2048,
         top_p=0.8,
-        extra_body={"chat_template_kwargs": {"open_thinking": True}, "reasoning_effort": "medium"} # Thinking toggle / مفتاح التفكير
+        extra_body={"chat_template_kwargs": {"open_thinking": False}, "reasoning_effort": "medium"} # Default ordinary chat; set True to opt into thinking / التفكير اختياري افتراضياً مغلق
     )
     if not stream:
         if not response.choices or response.choices[0].message is None:

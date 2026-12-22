@@ -74,15 +74,26 @@ def generate(checkpoint, references, directory, max_new_tokens, hidden_size, lay
     # Lazy imports keep score-only mode lightweight and guarantee no optimizer/training path.
     import datasets  # noqa: F401 - Windows pyarrow/torch DLL ordering
     import torch
-    from transformers import AutoTokenizer
     sys.path.insert(0, str(ROOT))
-    from model.model_wameed import WameedConfig, WameedForCausalLM
-    tokenizer = AutoTokenizer.from_pretrained(str(ROOT / 'model'))
-    model = WameedForCausalLM(WameedConfig(hidden_size=hidden_size, num_hidden_layers=layers,
-                                          vocab_size=len(tokenizer)))
-    model.load_state_dict(torch.load(checkpoint, map_location='cpu', weights_only=True), strict=True)
+    from trainer.runtime_resolution import (
+        load_verified_native, format_chat_input, chat_stop_ids, cut_after_first_stop)
+
+    # Resolve the EXACT native generation named by --checkpoint through the shared runtime module:
+    # dimensions come from the verified completion record when present, and an invalid record is a
+    # hard error rather than a fall-through to a plain file. The explicit file is never auto-swapped
+    # for another, so a missing full_sft does not silently pick an older weight.
+    name = re.match(r'^(.+)_(\d+)(_moe)?\.pth$', checkpoint.name)
+    if not name:
+        raise SystemExit('--checkpoint must be a native Wameed weight, e.g. out/full_sft_384.pth')
+    weight, ck_hidden, use_moe = name.group(1), int(name.group(2)), bool(name.group(3))
+    model, tokenizer, _info = load_verified_native(
+        str(checkpoint.parent), weight, device='cpu', tokenizer_path=str(ROOT / 'model'),
+        hidden_size=ck_hidden, use_moe=use_moe, allow_legacy=True,
+        require_full_sft_for_chat=False, num_hidden_layers=layers)
     model.eval()
     directory.mkdir(parents=True, exist_ok=True)
+    # Chat stops on either real end token; the same canonical prompt the CLI/API/tool evaluator use.
+    stop = chat_stop_ids(tokenizer)
     output = []
     with torch.inference_mode():
         for label, rows in references:
@@ -90,19 +101,15 @@ def generate(checkpoint, references, directory, max_new_tokens, hidden_size, lay
             path = directory / (label + '_predictions.jsonl')
             with open(path, 'w', encoding='utf-8') as f:
                 for row in rows:
-                    prompt = tokenizer.apply_chat_template(
-                        [{'role': 'user', 'content': row['instruction']}], tokenize=False,
-                        add_generation_prompt=True, open_thinking=False)
-                    prompt = prompt.replace('<think>\n\n</think>\n\n', '')
+                    prompt = format_chat_input(
+                        tokenizer, [{'role': 'user', 'content': row['instruction']}], open_thinking=False)
                     inputs = tokenizer(prompt, return_tensors='pt')
                     length = inputs.input_ids.shape[1]
                     ids = model.generate(inputs=inputs.input_ids, attention_mask=inputs.attention_mask,
                                          do_sample=False, max_new_tokens=max_new_tokens,
-                                         eos_token_id=tokenizer.convert_tokens_to_ids('<|im_end|>'),
-                                         stopping_criteria=lambda ids, _: ids[0, -1].item() == tokenizer.eos_token_id,
-                                         pad_token_id=tokenizer.pad_token_id)
+                                         eos_token_id=stop, pad_token_id=tokenizer.pad_token_id)
                     prediction = {'instruction': row['instruction'],
-                                  'prediction': tokenizer.decode(ids[0, length:], skip_special_tokens=True)}
+                                  'prediction': tokenizer.decode(cut_after_first_stop(ids[0, length:], stop), skip_special_tokens=True)}
                     f.write(json.dumps(prediction, ensure_ascii=False) + '\n')
                     predictions.append(prediction)
             output.append(predictions)

@@ -13,6 +13,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval
+from trainer.runtime_resolution import load_verified_native, format_chat_input, chat_stop_ids, cut_after_first_stop
 warnings.filterwarnings('ignore')
 
 TOOLS = [
@@ -55,13 +56,15 @@ TEST_CASES = [
 
 
 def init_model(args):
-    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
-        model = WameedForCausalLM(WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe)))
-        moe_suffix = '_moe' if args.use_moe else ''
-        ckp = os.path.join(args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
-        model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
+        # Native path: resolve exactly one verified generation through the shared runtime module
+        # (record-derived dims, weights_only CPU strict load before the device move).
+        model, tokenizer, _info = load_verified_native(
+            args.save_dir, args.weight, device=args.device,
+            tokenizer_path=args.load_from, hidden_size=args.hidden_size,
+            use_moe=bool(args.use_moe), allow_legacy=True)
     else:
+        tokenizer = AutoTokenizer.from_pretrained(args.load_from)
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
     get_model_params(model, model.config)
     if torch.device(args.device).type == 'cuda': model = model.half()
@@ -115,17 +118,18 @@ def execute_tool(call, arguments=None):
 
 def generate(model, tokenizer, messages, tools, args):
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
-    input_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=False)
+    input_text = format_chat_input(tokenizer, messages, tools=tools, open_thinking=False)
+    stop = chat_stop_ids(tokenizer)
     inputs = tokenizer(input_text, return_tensors="pt", truncation=True).to(args.device)
     st = time.time()
     print('🧠: ', end='')
     generated_ids = model.generate(
         inputs["input_ids"], attention_mask=inputs["attention_mask"],
         max_new_tokens=args.max_new_tokens, do_sample=True, streamer=streamer,
-        pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
+        pad_token_id=tokenizer.pad_token_id, eos_token_id=stop,
         top_p=args.top_p, temperature=args.temperature
     )
-    response = tokenizer.decode(generated_ids[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
+    response = tokenizer.decode(cut_after_first_stop(generated_ids[0][len(inputs["input_ids"][0]):], stop), skip_special_tokens=True)
     gen_tokens = len(generated_ids[0]) - len(inputs["input_ids"][0])
     print(f'\n[Speed]: {gen_tokens / (time.time() - st):.2f} tokens/s') if args.show_speed else print()
     return response
