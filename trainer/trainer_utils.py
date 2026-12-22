@@ -649,34 +649,176 @@ _COMMIT_HOOK = {'fail_after': None}          # raise after N durable generation 
 _PUBLISH_HOOK = {'fail_before_record': False}
 
 
-def _acquire_lock(base_path, timeout=10.0):
+_HELD_LOCKS = {}
+
+
+def _pid_alive(pid):
+    """True when a process with this pid exists. On Windows os.kill(pid, 0) would
+    TERMINATE the process, so the Win32 API is used instead; fail closed on doubt."""
+    if not _is_int(pid) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
+            if not h:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> exists
+            try:
+                return k32.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT -> alive
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def _read_lock(lp):
+    try:
+        with open(lp, 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None, None
+    if not raw:
+        return {}, raw
+    try:
+        obj = json.loads(raw.decode('utf-8'))
+    except Exception:
+        return None, raw
+    return (obj if isinstance(obj, dict) else None), raw
+
+
+def _lock_stale(lp):
+    """A lock is stale ONLY when its recorded owner process is gone (or the file is an
+    empty creation-race leftover). File age never steals a live owner's lock."""
+    obj, raw = _read_lock(lp)
+    if obj is None:
+        return False
+    if not obj:
+        try:
+            return (time.time() - os.path.getmtime(lp)) > 2.0
+        except OSError:
+            return False
+    pid = obj.get('pid')
+    if not _is_int(pid) or _pid_alive(pid):
+        return False
+    try:
+        return open(lp, 'rb').read() == raw
+    except OSError:
+        return False
+
+
+def _acquire_lock(base_path, timeout=None):
     """Single-writer lock so a competing process cannot interleave a generation commit.
-    قفل كاتب واحد يمنع تداخل جيلين."""
+    Records pid + a per-acquisition token; a live owner never loses its lock regardless of
+    file age and only its token can release it. قفل كاتب واحد يمنع تداخل جيلين."""
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get('WAMEED_LOCK_TIMEOUT', '10'))
+        except ValueError:
+            timeout = 10.0
     lp = _lock_path(base_path)
-    deadline = time.time() + timeout
+    deadline = time.time() + max(0.0, float(timeout))
+    token = uuid.uuid4().hex
     while True:
         try:
             fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
+            try:
+                os.write(fd, json.dumps({'pid': os.getpid(), 'token': token}).encode('utf-8'))
+            finally:
+                os.close(fd)
+            _HELD_LOCKS[lp] = token
             return lp
         except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(lp) > 300:
-                    os.remove(lp)
-                    continue
-            except OSError:
-                pass
-            if time.time() > deadline:
+            if _lock_stale(lp):
+                try:
+                    _o, raw = _read_lock(lp)
+                    if raw is not None and open(lp, 'rb').read() == raw:
+                        os.remove(lp)
+                except OSError:
+                    pass
+                continue
+            if time.time() >= deadline:
                 raise ResumeError(10, '[SAVE] another writer holds the save lock; refusing a competing save / كاتب آخر يشغل القفل')
             time.sleep(0.05)
 
 
-def _release_lock(lp):
+def _release_lock(lp, token=None):
+    """Remove the lock ONLY when the caller owns it (matching acquisition token).
+    Returns True when removed; a non-owner attempt leaves the lock untouched."""
+    expected = token if token is not None else _HELD_LOCKS.get(lp)
+    if not expected:
+        return False
+    obj, _raw = _read_lock(lp)
+    if not isinstance(obj, dict) or obj.get('token') != expected:
+        return False
     try:
         os.remove(lp)
     except OSError:
-        pass
+        return False
+    _HELD_LOCKS.pop(lp, None)
+    return True
+
+
+OWNER_SCHEMA = 'wameed.owner.v1'
+
+
+def _owner_path(weight_path):
+    return os.path.splitext(weight_path)[0] + '.owner.json'
+
+
+def _read_owner(weight_path):
+    p = _owner_path(weight_path)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, encoding='utf-8') as fh:
+            obj = json.loads(fh.read())
+        return obj if isinstance(obj, dict) and obj.get('schema') == OWNER_SCHEMA else {'schema': None}
+    except Exception:
+        return {'schema': None}
+
+
+def _write_owner(weight_path, session_id):
+    write_atomic_text(_owner_path(weight_path), json.dumps(
+        {'schema': OWNER_SCHEMA, 'session_id': session_id,
+         'target': os.path.abspath(weight_path),
+         'updated_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())},
+        ensure_ascii=False, indent=2))
+
+
+def _check_session_owner(weight_path, session_id, allow_new_session=False):
+    """Refuse a writer whose session_id differs from the target's recorded owner, so two
+    sessions cannot interleave writes to the same target. A corrupt marker is refused."""
+    owner = _read_owner(weight_path)
+    if owner is None:
+        return
+    if owner.get('schema') != OWNER_SCHEMA:
+        raise ResumeError(10, f'[SAVE] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
+    current = owner.get('session_id')
+    if current == session_id:
+        return
+    if session_id is not None and allow_new_session:
+        _write_owner(weight_path, session_id)
+        return
+    raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {current!r}, not {session_id!r}; refusing an interleaved write / هدف الكتابة يملكه جلسة أخرى')
 
 
 def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None):
@@ -703,16 +845,34 @@ def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=No
     return weight_obj, resume_data
 
 
-def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifacts_root=None):
+def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifacts_root=None,
+                      allow_new_session=False):
     """Stage the (weight, resume) pair into a uniquely named generation and verify it, then
     switch ONE reference atomically. The reference switch is the commit: an interruption
     before it leaves the previous generation authoritative, so a mixed or half-written pair
-    is never accepted. نشر جيل موثّق ثم تبديل مرجع واحد ذرّي."""
+    is never accepted. The save path never deletes files of other targets or foreign files.
+    نشر جيل موثّق ثم تبديل مرجع واحد ذرّي."""
     assert_within_sandbox(weight_path)
     assert_within_sandbox(resume_path)
     root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
+    run_meta = resume_data.get('run_meta') if isinstance(resume_data, dict) else None
+    session_id = run_meta.get('session_id') if isinstance(run_meta, dict) else None
+    if not isinstance(session_id, str) or not session_id:
+        session_id = None
+    # ownership gate before waiting on the lock so another session is refused promptly
+    _check_session_owner(weight_path, session_id, allow_new_session=allow_new_session)
     lp = _acquire_lock(weight_path)
     try:
+        if session_id is not None:
+            _check_session_owner(weight_path, session_id, allow_new_session=allow_new_session)
+            _write_owner(weight_path, session_id)
+        prev_ref = None
+        try:
+            with open(_ref_path(weight_path), encoding='utf-8') as fh:
+                prev_ref = json.loads(fh.read())
+        except Exception:
+            prev_ref = None
+        prev_gid = prev_ref.get('gid') if isinstance(prev_ref, dict) and prev_ref.get('schema') == GENREF_SCHEMA else None
         gid = uuid.uuid4().hex[:12]
         gw = f'{os.path.splitext(weight_path)[0]}.gen.{gid}.pth'
         gr = f'{os.path.splitext(resume_path)[0]}.gen.{gid}.pth'
@@ -733,28 +893,62 @@ def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifac
             raise RuntimeError('[TEST] injected failure after publication of the reference')
         _atomic_copy(gw, weight_path)
         _atomic_copy(gr, resume_path)
-        _prune_generations(weight_path, resume_path, keep_gid=gid)
+        _prune_generations(weight_path, resume_path, keep_gid=gid,
+                           keep_gids=(prev_gid,) if prev_gid else ())
         return gid, ref
     finally:
         _release_lock(lp)
 
 
-def _prune_generations(weight_path, resume_path, keep_gid):
-    """Remove staged generation files older than the committed one from BOTH output dirs, so
-    the reference/record never lose the current generation while stale ones do not accumulate.
-    يحذف أجيالًا قديمة بعد نشر الجيل الحالي."""
-    for d in {os.path.dirname(os.path.abspath(weight_path)),
-              os.path.dirname(os.path.abspath(resume_path))}:
+def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=()):
+    """Remove ONLY stale staged generation files belonging to THIS target pair's exact
+    stems. Foreign files, other targets (including overlapping prefixes), the current
+    generation, the preceding recoverable pair and any generation referenced by a
+    completion record are preserved. General retention/cleanup policy is deferred to its
+    own task. يحذف أجيال الهدف نفسه فقط بعد النشر الحالي."""
+    targets = []
+    for p in (weight_path, resume_path):
+        ap = os.path.abspath(p)
+        d = os.path.dirname(ap)
+        stem = os.path.basename(os.path.splitext(ap)[0])
+        targets.append((d, stem))
+    protected_gids = {keep_gid}
+    for g in keep_gids:
+        if g:
+            protected_gids.add(g)
+    protected_names = set()
+    rec_p = _record_path(weight_path)
+    if os.path.exists(rec_p):
+        try:
+            with open(rec_p, encoding='utf-8') as fh:
+                rec = json.loads(fh.read())
+            files = rec.get('files', {}) if isinstance(rec, dict) else {}
+            for ent in files.values():
+                if isinstance(ent, dict):
+                    for key in ('path', 'relpath'):
+                        v = ent.get(key)
+                        if v:
+                            protected_names.add(os.path.basename(v))
+        except Exception:
+            pass
+    for d, stem in targets:
+        prefix = stem + '.gen.'
         try:
             names = os.listdir(d)
         except OSError:
             continue
         for n in names:
-            if '.gen.' in n and n.endswith('.pth') and keep_gid not in n:
-                try:
-                    os.remove(os.path.join(d, n))
-                except OSError:
-                    pass
+            if not (n.startswith(prefix) and n.endswith('.pth')):
+                continue
+            if n in protected_names:
+                continue
+            gid = n[len(prefix):-4]
+            if gid in protected_gids:
+                continue
+            try:
+                os.remove(os.path.join(d, n))
+            except OSError:
+                pass
 
 
 
@@ -863,31 +1057,41 @@ def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=N
         raise ResumeError(10, f'[FINAL] publish requires a known stage, got {stage!r} / مرحلة غير معروفة')
     if not session_id or not isinstance(session_id, str):
         raise ResumeError(6, '[FINAL] publish requires a nonempty session id / معرّف جلسة مفقود')
-    w_act, r_act, _ref = resolve_committed(weight_path, resume_path)
-    for p in (w_act, r_act):
-        if not os.path.exists(p):
-            raise ResumeError(6, f'[FINAL] required committed output missing: {p} / مخرج إلزامي مفقود')
-    _assert_pair_consistent(w_act, r_act)
-    ckp = torch.load(r_act, map_location='cpu', weights_only=True)
-    e, st = int(ckp['epoch']), int(ckp['step'])
-    rmeta = ckp.get('run_meta') or {}
-    E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
-    if not _is_int(E) or not _is_int(B) or not (e == E - 1 and st == B):
-        raise ResumeError(10, f'[FINAL] cannot certify an incomplete plan position (epoch={e}, step={st}, E={E}, B={B}) / الخطة غير مكتملة')
-    root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
-    if _PUBLISH_HOOK['fail_before_record']:
-        raise RuntimeError('[TEST] injected failure just before publication')
-    record = {
-        'schema': RECORD_SCHEMA, 'stage': stage, 'session_id': session_id,
-        'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        'plan_complete': True,
-        'final_position': {'epoch': e, 'step': st},
-        'artifacts_root': root,
-        'run_meta': run_meta,
-        'files': {'weight': _record_files_entry(w_act, root), 'resume': _record_files_entry(r_act, root)},
-    }
-    rec = write_atomic_text(_record_path(weight_path), json.dumps(record, ensure_ascii=False, indent=2))
-    return rec, record
+    owner = _read_owner(weight_path)
+    if owner is not None:
+        if owner.get('schema') != OWNER_SCHEMA:
+            raise ResumeError(10, f'[FINAL] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
+        if owner.get('session_id') != session_id:
+            raise ResumeError(10, f'[FINAL] target is owned by session {owner.get("session_id")!r}, not {session_id!r} / جلسة أخرى تملك الهدف')
+    lp = _acquire_lock(weight_path)
+    try:
+        w_act, r_act, _ref = resolve_committed(weight_path, resume_path)
+        for p in (w_act, r_act):
+            if not os.path.exists(p):
+                raise ResumeError(6, f'[FINAL] required committed output missing: {p} / مخرج إلزامي مفقود')
+        _assert_pair_consistent(w_act, r_act)
+        ckp = torch.load(r_act, map_location='cpu', weights_only=True)
+        e, st = int(ckp['epoch']), int(ckp['step'])
+        rmeta = ckp.get('run_meta') or {}
+        E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
+        if not _is_int(E) or not _is_int(B) or not (e == E - 1 and st == B):
+            raise ResumeError(10, f'[FINAL] cannot certify an incomplete plan position (epoch={e}, step={st}, E={E}, B={B}) / الخطة غير مكتملة')
+        root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
+        if _PUBLISH_HOOK['fail_before_record']:
+            raise RuntimeError('[TEST] injected failure just before publication')
+        record = {
+            'schema': RECORD_SCHEMA, 'stage': stage, 'session_id': session_id,
+            'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'plan_complete': True,
+            'final_position': {'epoch': e, 'step': st},
+            'artifacts_root': root,
+            'run_meta': run_meta,
+            'files': {'weight': _record_files_entry(w_act, root), 'resume': _record_files_entry(r_act, root)},
+        }
+        rec = write_atomic_text(_record_path(weight_path), json.dumps(record, ensure_ascii=False, indent=2))
+        return rec, record
+    finally:
+        _release_lock(lp)
 
 
 def verify_final_output(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):

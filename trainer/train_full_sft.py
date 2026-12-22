@@ -74,7 +74,8 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
             model.eval()
             assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
             weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb)
-            commit_generation(weight_path, resume_path, weight_obj, resume_data)
+            commit_generation(weight_path, resume_path, weight_obj, resume_data,
+                              allow_new_session=bool(getattr(args, 'overwrite', 0) == 1))
             model.train()
             while next_save <= step:
                 next_save += args.save_interval
