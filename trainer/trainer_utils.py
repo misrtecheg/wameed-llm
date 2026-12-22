@@ -11,6 +11,10 @@ import operator
 import random
 import re
 import math
+import hashlib
+import shutil
+import time
+import uuid
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -266,3 +270,698 @@ def rep_penalty(text, n=3, cap=0.5):
     toks = re.findall(rf"[{cjk}]|[^\W{cjk}]+|[^\w\s]", text.lower())
     grams = [tuple(toks[i:i + n]) for i in range(len(toks) - n + 1)]
     return min(cap, (len(grams) - len(set(grams))) * cap * 2 / len(grams)) if grams else 0.0
+
+
+# =====================================================================
+# W01/W02 explicit-resume & valid-final-output protection (P1 additions).
+# These are used ONLY by the two protected trainers (pretrain, full_sft);
+# the shared lm_checkpoint behaviour for the other trainers is unchanged.
+# إضافات حماية تُستخدم في المدرّبين المحميين فقط، ولم يتغيّر سلوك البقية.
+# =====================================================================
+
+class ResumeError(Exception):
+    """Typed, redirect-safe resume/final-output error with a distinct exit code.
+    خطأ استئناف نوعي برمز خروج مميز قابل للعرض عند إعادة التوجيه."""
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = int(code)
+        self.msg = str(msg)
+
+
+def ensure_utf8_console():
+    """Force UTF-8 on stdout/stderr so non-ASCII refusal text survives Windows
+    redirection instead of crashing print() under cp1252/cp437.
+    يُجبر الترميز UTF-8 لتظهر رسالة الرفض عند إعادة التوجيه على Windows."""
+    for _name in ('stdout', 'stderr'):
+        _s = getattr(sys, _name, None)
+        try:
+            if _s is not None and hasattr(_s, 'reconfigure'):
+                _s.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+
+
+def sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(chunk), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+# ---- P1-R1: completion-record schema, session, tokenizer identity, pair check ----
+RECORD_SCHEMA = 'wameed.final.v1'
+GENREF_SCHEMA = 'wameed.genref.v1'
+SPECIAL_TOKEN_ATTRS = ('bos_token', 'eos_token', 'unk_token', 'pad_token',
+                       'sep_token', 'cls_token', 'mask_token', 'additional_special_tokens')
+
+
+def new_session_id():
+    """Run-scoped id created at start and preserved across resume. معرّف جلسة لكل تشغيل."""
+    return uuid.uuid4().hex
+
+
+def tokenizer_identity(tokenizer):
+    """Fingerprint the tokenizer ACTUALLY loaded from tokenizer_path: the effective
+    token->id mapping, added tokens, special ids, the fast-tokenizer serialization
+    (normalization / pre-tokenizer / model+merges / post-processor) and the chat template.
+    A same-length token remap changes this digest even when the vocab size is unchanged.
+    بصمة لهوية المجزّئ الفعلي المحمّل، تتغيّر مع تبديل الرموز وثبات حجم القاموس."""
+    payload = {'class': type(tokenizer).__name__}
+    try:
+        payload['vocab'] = {str(k): int(v) for k, v in tokenizer.get_vocab().items()}
+    except Exception:
+        payload['vocab'] = None
+    try:
+        payload['added'] = sorted(str(t) for t in tokenizer.get_added_vocab().keys())
+    except Exception:
+        payload['added'] = None
+    specials = {}
+    for a in SPECIAL_TOKEN_ATTRS:
+        v = getattr(tokenizer, a, None)
+        if v is None:
+            continue
+        specials[a] = sorted(str(x) for x in v) if isinstance(v, (list, tuple, set)) else str(v)
+    payload['special'] = specials
+    try:
+        payload['chat_template'] = getattr(tokenizer, 'chat_template', None)
+    except Exception:
+        payload['chat_template'] = None
+    try:
+        fast = getattr(tokenizer, '_tokenizer', None)
+        payload['serialized'] = fast.save() if hasattr(fast, 'save') else None
+    except Exception:
+        payload['serialized'] = None
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode('utf-8')).hexdigest()
+
+
+def _fsync_write_handle(fh):
+    try:
+        fh.flush()
+        os.fsync(fh.fileno())
+    except OSError:
+        pass
+
+
+def _atomic_copy(src, dst):
+    tmp = dst + '.tmp'
+    with open(src, 'rb') as fi, open(tmp, 'wb') as fo:
+        shutil.copyfileobj(fi, fo)
+        _fsync_write_handle(fo)
+    os.replace(tmp, dst)
+    return dst
+
+
+def _assert_pair_consistent(weight_file, resume_file):
+    """Require the FP16 export to equal the checkpoint model converted to FP16 exactly,
+    with finite FP32 values and matching keys/shapes. Binds the two files to one
+    generation so a mixed pair can never be certified. رتبط تصدير FP16 بحالة نقطة الاستئناف."""
+    w = torch.load(weight_file, map_location='cpu', weights_only=True)
+    ck = torch.load(resume_file, map_location='cpu', weights_only=True)
+    if not isinstance(w, dict) or not isinstance(ck, dict):
+        raise ResumeError(10, '[SAVE] pair payload is not a dict / الحمولة ليست قاموسًا')
+    m = ck.get('model')
+    if not isinstance(m, dict):
+        raise ResumeError(10, '[SAVE] resume carries no model state / لا توجد حالة نموذج')
+    if set(w.keys()) != set(m.keys()):
+        raise ResumeError(10, '[SAVE] weight/resume key mismatch / اختلاف مفاتيح الحالة')
+    for k, v in m.items():
+        t = w[k]
+        if tuple(t.shape) != tuple(v.shape):
+            raise ResumeError(10, f'[SAVE] shape mismatch on {k} / اختلاف الأشكال')
+        if not bool(torch.isfinite(v).all()):
+            raise ResumeError(10, f'[SAVE] non-finite checkpoint value in {k} / قيم غير منتهية')
+        if not torch.equal(t, v.half()):
+            raise ResumeError(10, f'[SAVE] FP16 export != resume model on {k} / عدم تطابق التحويل')
+    return True
+
+
+class RecordResult:
+    """Typed completion-record inspection: state is one of 'absent', 'unreadable',
+    'invalid', 'valid'. Lets callers tell a genuine no-record output from a corrupt or
+    mismatched one. حالة سجل نوعية لتمييز الغياب عن التلف."""
+    def __init__(self, state, ok, reason, record=None):
+        self.state = state
+        self.ok = ok
+        self.reason = reason
+        self.record = record
+
+
+def resolve_base_weight_sha256(weight_path):
+    return sha256_file(weight_path) if os.path.exists(weight_path) else None
+
+
+def resolve_weight_path(save_dir, from_weight, hidden_size, use_moe):
+    """Single, cwd-stable weight path used by BOTH the guard and the actual loader."""
+    moe = '_moe' if use_moe else ''
+    return os.path.join(save_dir, f'{from_weight}_{hidden_size}{moe}.pth')
+
+
+def resolve_resume_path(resume_dir, weight, hidden_size, use_moe):
+    moe = '_moe' if use_moe else ''
+    return os.path.join(resume_dir, f'{weight}_{hidden_size}{moe}_resume.pth')
+
+
+def atomic_torch_save(obj, path):
+    """temp-write + fsync-free atomic replace; a crash leaves only *.tmp, never a
+    half-written target. كتابة مؤقتة ثم نشر ذرّي."""
+    d = os.path.dirname(os.path.abspath(path))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + '.tmp'
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def build_run_meta(lm_config, args, stage, iters, tokenizer=None, tokenizer_json=None, data_path=None, session_id=None):
+    meta = {
+        'stage': stage,
+        'save_weight': args.save_weight,
+        'hidden_size': lm_config.hidden_size,
+        'num_hidden_layers': lm_config.num_hidden_layers,
+        'use_moe': bool(lm_config.use_moe),
+        'vocab_size': lm_config.vocab_size,
+        'num_attention_heads': getattr(lm_config, 'num_attention_heads', None),
+        'num_key_value_heads': getattr(lm_config, 'num_key_value_heads', None),
+        'max_seq_len': getattr(args, 'max_seq_len', None),
+        'dtype': getattr(args, 'dtype', None),
+        'epochs': args.epochs,
+        'batch_size': args.batch_size,
+        'accumulation_steps': args.accumulation_steps,
+        'learning_rate': args.learning_rate,
+        'seed': args.seed,
+        'save_interval': args.save_interval,
+        'iters_per_epoch': iters,
+        'total_steps': int(args.epochs) * int(iters),
+    }
+    if session_id:
+        meta['session_id'] = session_id
+    if tokenizer_json and os.path.exists(tokenizer_json):
+        meta['tokenizer_json_sha256'] = sha256_file(tokenizer_json)
+    if data_path and os.path.exists(data_path):
+        meta['data_sha256'] = sha256_file(data_path)
+        try:
+            with open(data_path, encoding='utf-8') as f:
+                meta['data_lines'] = sum(1 for l in f if l.strip())
+        except Exception:
+            pass
+    if tokenizer is not None:
+        meta['tokenizer_actual_len'] = len(tokenizer)
+        meta['tokenizer_actual_class'] = type(tokenizer).__name__
+        meta['tokenizer_actual_size'] = getattr(tokenizer, 'vocab_size', None)
+        # identity of the tokenizer ACTUALLY loaded from tokenizer_path (R1-D): catches a
+        # same-vocab-size remap that the file digest and length alone cannot see.
+        meta['tokenizer_identity_sha256'] = tokenizer_identity(tokenizer)
+    return meta
+
+
+
+def save_resume(lm_config, weight, model, optimizer, scaler, epoch, step, run_meta, resume_dir, wandb=None):
+    """Atomic full-state resume save carrying a binding run_meta fingerprint (W02)."""
+    os.makedirs(resume_dir, exist_ok=True)
+    raw = model.module if isinstance(model, DistributedDataParallel) else model
+    raw = getattr(raw, '_orig_mod', raw)
+    data = {
+        'model': {k: v.detach().cpu() for k, v in raw.state_dict().items()},
+        'optimizer': optimizer.state_dict(),
+        'epoch': int(epoch),
+        'step': int(step),
+        'world_size': dist.get_world_size() if dist.is_initialized() else 1,
+        'scaler': scaler.state_dict() if scaler is not None else None,
+        'run_meta': run_meta,
+    }
+    wandb_id = None
+    if wandb:
+        run = getattr(wandb, 'get_run', lambda: None)()
+        wandb_id = getattr(run, 'id', None) if run else getattr(wandb, 'id', None)
+    data['wandb_id'] = wandb_id
+    path = resolve_resume_path(resume_dir, weight, lm_config.hidden_size, lm_config.use_moe)
+    atomic_torch_save(data, path)
+    return path
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def expected_update_attempts(epoch, iters, accum, step):
+    """Optimizer update ATTEMPTS implied by the saved position: each finished epoch flushes
+    ceil(iters/accum) groups and the current epoch has flushed ceil(step/accum).
+    محاولات تحديثات المحسّن المتوقّعة عند الموضع المحفوظ."""
+    per_epoch = math.ceil(iters / accum)
+    return int(epoch) * per_epoch + math.ceil(step / accum)
+
+
+# run-scoped / provenance fields are intentionally NOT part of the resume identity check
+_RESUME_SKIP_KEYS = {'session_id', 'base_weight_sha256', 'from_weight',
+                     'allow_legacy_base', 'plan_complete', 'final_position',
+                     'data_lines'}
+
+
+def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scaler=False):
+    """Hardened explicit resume (W02/R1-C). Refuses absence, corruption, missing fields,
+    a non-dict run_meta, out-of-range or non-boundary counters and inconsistent optimizer
+    state BEFORE anything is applied. Never returns None, so a failed resume cannot start
+    a fresh run. يرفض الحالة غير الصالحة قبل أي تطبيق أو كتابة."""
+    ensure_utf8_console()
+    if not os.path.exists(resume_path):
+        raise ResumeError(3, f'[RESUME] requested resume file not found: {resume_path} / ملف الاستئناف المطلوب غير موجود')
+    try:
+        ckp = torch.load(resume_path, map_location='cpu', weights_only=True)
+    except Exception as exc:
+        raise ResumeError(4, f'[RESUME] resume unreadable/corrupt with weights_only=True: {type(exc).__name__}: {exc} / تعذّر قراءة نقطة الاستئناف أو تلفها')
+    if not isinstance(ckp, dict):
+        raise ResumeError(4, f'[RESUME] resume payload is {type(ckp).__name__}, expected dict / الحمولة ليست قاموسًا')
+    for req in ('model', 'optimizer', 'epoch', 'step', 'world_size'):
+        if req not in ckp:
+            raise ResumeError(5, f'[RESUME] resume missing required field: {req} / حقل إلزامي مفقود')
+    if not isinstance(ckp['model'], dict) or not isinstance(ckp['optimizer'], dict):
+        raise ResumeError(5, '[RESUME] model/optimizer state must be dicts / بنية الحالة غير سليمة')
+    if not _is_int(ckp['epoch']) or not _is_int(ckp['step']) or not _is_int(ckp['world_size']):
+        raise ResumeError(5, '[RESUME] epoch/step/world_size must be plain ints (no bools) / الأنواع غير سليمة')
+    for k, t in ckp['model'].items():
+        if not torch.is_tensor(t):
+            raise ResumeError(5, f'[RESUME] model entry {k} is not a tensor / ليست موترًا')
+        if not bool(torch.isfinite(t).all()):
+            raise ResumeError(5, f'[RESUME] non-finite saved weight in {k} / قيم غير منتهية')
+    ws_saved = int(ckp['world_size'])
+    ws_now = dist.get_world_size() if dist.is_initialized() else 1
+    if ws_saved != ws_now:
+        raise ResumeError(5, f'[RESUME] exact resume refuses world_size change (saved={ws_saved}, current={ws_now}) / الاستئناف الدقيق يرفض تغيّر عدد العمليات')
+
+    meta = ckp.get('run_meta')
+    if require_meta and meta is None:
+        raise ResumeError(5, '[RESUME] resume has no run_meta fingerprint; refusing an unverifiable state / لا توجد بصمة تشغيل للتحقق')
+    if not isinstance(meta, dict):
+        raise ResumeError(5, f'[RESUME] run_meta is {type(meta).__name__}, expected dict / بصمة التشغيل ليست قاموسًا')
+    for k, v in expect_meta.items():
+        if v is None or k in _RESUME_SKIP_KEYS:
+            continue
+        if k not in meta:
+            raise ResumeError(5, f'[RESUME] run_meta missing key: {k} / نقص في بصمة التشغيل')
+        if meta[k] != v:
+            raise ResumeError(5, f'[RESUME] config mismatch on {k}: resume={meta[k]!r} now={v!r} / عدم توافق إعداد نقطة الاستئناف')
+
+    # --- saved-position bounds (last completed batch convention) ---
+    epochs = meta.get('epochs', expect_meta.get('epochs'))
+    iters = meta.get('iters_per_epoch', expect_meta.get('iters_per_epoch'))
+    accum = meta.get('accumulation_steps', expect_meta.get('accumulation_steps', 1))
+    epoch, step = int(ckp['epoch']), int(ckp['step'])
+    if not _is_int(epochs) or not _is_int(iters) or not _is_int(accum) or epochs <= 0 or iters <= 0 or accum <= 0:
+        raise ResumeError(5, '[RESUME] plan counters (epochs/iters/accum) must be positive ints / عدّادات غير صالحة')
+    if not (0 <= epoch < epochs):
+        raise ResumeError(5, f'[RESUME] epoch {epoch} out of range 0..{epochs - 1} / الجولة خارج النطاق')
+    if not (1 <= step <= iters):
+        raise ResumeError(5, f'[RESUME] step {step} out of range 1..{iters} / الخطوة خارج النطاق')
+    if not (step % accum == 0 or step == iters):
+        raise ResumeError(5, f'[RESUME] step {step} is mid-accumulation (A={accum}) and not an epoch end / موضع داخل تجميع التدرجات')
+    terminal = (epoch == epochs - 1 and step == iters)
+    if terminal:
+        ckp['_terminal'] = True
+    # the only terminal position is (E-1, B); an epoch end inside a nonterminal epoch is
+    # valid and continues at the next epoch's batch 1 (handled by the trainer).
+
+    # --- optimizer state validation / update-count reconciliation ---
+    opt = ckp['optimizer']
+    if 'state' not in opt or 'param_groups' not in opt:
+        raise ResumeError(5, '[RESUME] optimizer state missing state/param_groups / حالة المحسّن ناقصة')
+
+    def _scalar(v):
+        if isinstance(v, torch.Tensor):
+            return int(v.item()) if v.numel() == 1 else None
+        if _is_int(v):
+            return int(v)
+        return None
+
+    steps = set()
+    for s in opt['state'].values():
+        if isinstance(s, dict) and 'step' in s:
+            val = _scalar(s['step'])
+            if val is not None:
+                steps.add(val)
+    attempts = expected_update_attempts(epoch, iters, accum, step)
+    done = steps.pop() if steps else 0
+    if len(steps) > 0:
+        raise ResumeError(5, f'[RESUME] inconsistent optimizer step counters / عدّادات غير متناسقة')
+    if done > attempts:
+        raise ResumeError(5, f'[RESUME] optimizer steps {done} exceed expected attempts {attempts} / تحديثات أكثر من المسموح')
+    if not ckp.get('scaler') and done != attempts:
+        raise ResumeError(5, f'[RESUME] optimizer steps {done} != {attempts} with no loss scaler / عدم تطابق عدّاد المحسّن')
+
+
+    if require_scaler:
+        if not isinstance(ckp.get('scaler'), dict):
+            raise ResumeError(5, '[RESUME] fp16 resume requires a scaler state dict / حالة القياس مطلوبة')
+    return ckp
+
+
+
+def _record_path(weight_path):
+    return os.path.splitext(weight_path)[0] + '.complete.json'
+
+
+def _ref_path(weight_path):
+    return os.path.splitext(weight_path)[0] + '.genref.json'
+
+
+def _lock_path(base_path):
+    return base_path + '.wlock'
+
+
+def write_atomic_text(path, text):
+    tmp = path + '.tmp'
+    d = os.path.dirname(os.path.abspath(path))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+# ---- recoverable generation commit / resolve (R1-E) ----
+# Deterministic test hooks; the shipped trainers never set them.
+_COMMIT_HOOK = {'fail_after': None}          # raise after N durable generation writes
+_PUBLISH_HOOK = {'fail_before_record': False}
+
+
+def _acquire_lock(base_path, timeout=10.0):
+    """Single-writer lock so a competing process cannot interleave a generation commit.
+    قفل كاتب واحد يمنع تداخل جيلين."""
+    lp = _lock_path(base_path)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return lp
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lp) > 300:
+                    os.remove(lp)
+                    continue
+            except OSError:
+                pass
+            if time.time() > deadline:
+                raise ResumeError(10, '[SAVE] another writer holds the save lock; refusing a competing save / كاتب آخر يشغل القفل')
+            time.sleep(0.05)
+
+
+def _release_lock(lp):
+    try:
+        os.remove(lp)
+    except OSError:
+        pass
+
+
+def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None):
+    """Build the FP16 export and the FP32 resume payload from ONE state_dict snapshot, with
+    the optimizer update count and session id, so the two files are one immutable generation.
+    يبني التصدير FP16 وحالة FP32 من لقطة واحدة لتشكل جيلاً واحدًا."""
+    raw = model.module if isinstance(model, DistributedDataParallel) else model
+    raw = getattr(raw, '_orig_mod', raw)
+    sd = raw.state_dict()
+    weight_obj = {k: v.detach().half().cpu() for k, v in sd.items()}
+    resume_data = {
+        'model': {k: v.detach().float().cpu() for k, v in sd.items()},
+        'optimizer': optimizer.state_dict(),
+        'epoch': int(epoch), 'step': int(step),
+        'world_size': dist.get_world_size() if dist.is_initialized() else 1,
+        'scaler': scaler.state_dict() if scaler is not None else None,
+        'run_meta': run_meta,
+    }
+    wandb_id = None
+    if wandb:
+        run = getattr(wandb, 'get_run', lambda: None)()
+        wandb_id = getattr(run, 'id', None) if run else getattr(wandb, 'id', None)
+    resume_data['wandb_id'] = wandb_id
+    return weight_obj, resume_data
+
+
+def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifacts_root=None):
+    """Stage the (weight, resume) pair into a uniquely named generation and verify it, then
+    switch ONE reference atomically. The reference switch is the commit: an interruption
+    before it leaves the previous generation authoritative, so a mixed or half-written pair
+    is never accepted. نشر جيل موثّق ثم تبديل مرجع واحد ذرّي."""
+    assert_within_sandbox(weight_path)
+    assert_within_sandbox(resume_path)
+    root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
+    lp = _acquire_lock(weight_path)
+    try:
+        gid = uuid.uuid4().hex[:12]
+        gw = f'{os.path.splitext(weight_path)[0]}.gen.{gid}.pth'
+        gr = f'{os.path.splitext(resume_path)[0]}.gen.{gid}.pth'
+        atomic_torch_save(weight_obj, gw)
+        if _COMMIT_HOOK['fail_after'] == 1:
+            raise RuntimeError('[TEST] injected failure after the first file replacement')
+        atomic_torch_save(resume_data, gr)
+        if _COMMIT_HOOK['fail_after'] == 2:
+            raise RuntimeError('[TEST] injected failure before the reference switch')
+        _assert_pair_consistent(gw, gr)
+        ref = {
+            'schema': GENREF_SCHEMA, 'gid': gid, 'artifacts_root': root,
+            'weight': {'relpath': os.path.relpath(os.path.abspath(gw), root)},
+            'resume': {'relpath': os.path.relpath(os.path.abspath(gr), root)},
+        }
+        write_atomic_text(_ref_path(weight_path), json.dumps(ref, ensure_ascii=False, indent=2))
+        if _COMMIT_HOOK['fail_after'] == 3:
+            raise RuntimeError('[TEST] injected failure after publication of the reference')
+        _atomic_copy(gw, weight_path)
+        _atomic_copy(gr, resume_path)
+        _prune_generations(weight_path, resume_path, keep_gid=gid)
+        return gid, ref
+    finally:
+        _release_lock(lp)
+
+
+def _prune_generations(weight_path, resume_path, keep_gid):
+    """Remove staged generation files older than the committed one from BOTH output dirs, so
+    the reference/record never lose the current generation while stale ones do not accumulate.
+    يحذف أجيالًا قديمة بعد نشر الجيل الحالي."""
+    for d in {os.path.dirname(os.path.abspath(weight_path)),
+              os.path.dirname(os.path.abspath(resume_path))}:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            if '.gen.' in n and n.endswith('.pth') and keep_gid not in n:
+                try:
+                    os.remove(os.path.join(d, n))
+                except OSError:
+                    pass
+
+
+
+def resolve_committed(weight_path, resume_path):
+    """Return the authoritative committed (weight, resume) paths, relocatable with the bundle
+    via stored relpaths; fall back to the canonical names when there is no reference.
+    إرجاع ملفات الجيل المنشور أو الأسماء الأصلية."""
+    rp = _ref_path(weight_path)
+    if os.path.exists(rp):
+        try:
+            with open(rp, encoding='utf-8') as fh:
+                ref = json.loads(fh.read())
+        except Exception:
+            ref = None
+        if ref and ref.get('schema') == GENREF_SCHEMA:
+            base = os.path.dirname(os.path.abspath(rp))
+            w = os.path.join(base, ref['weight']['relpath'])
+            r = os.path.join(base, ref['resume']['relpath'])
+            if os.path.exists(w) and os.path.exists(r):
+                return w, r, ref
+    return weight_path, resume_path, None
+
+
+def _record_files_entry(path, root):
+    return {'path': os.path.abspath(path),
+            'relpath': os.path.relpath(os.path.abspath(path), root),
+            'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
+
+
+def _resolve_entry(ent, root, explicit):
+    if explicit is not None and os.path.exists(explicit):
+        return explicit
+    if ent.get('relpath'):
+        cand = os.path.join(os.path.abspath(root), ent['relpath'])
+        if os.path.exists(cand):
+            return cand
+    if ent.get('path') and os.path.exists(ent['path']):
+        return ent['path']
+    return None
+
+
+def _entry_matches(ent, explicit, root):
+    target = _resolve_entry(ent, root, explicit)
+    if target is None:
+        return False, None
+    if sha256_file(target) != ent.get('sha256') or os.path.getsize(target) != ent.get('bytes'):
+        return False, target
+    return True, target
+
+
+def inspect_completion_record(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):
+    """Strict typed gate (R1-A). Validates schema/version, expected stage, a nonempty session,
+    a completed plan and BOTH file entries (path, size, sha256), then re-checks the FP16 export
+    against the checkpoint model to reject mixed generations. Distinguishes absent vs invalid.
+    بواب سجل صارم يميّز الغياب عن التلف."""
+    rec_path = _record_path(weight_path)
+    if not os.path.exists(rec_path):
+        return RecordResult('absent', False, 'no completion record (intermediate or undocumented output)', None)
+    try:
+        with open(rec_path, encoding='utf-8') as fh:
+            record = json.loads(fh.read())
+    except Exception as exc:
+        return RecordResult('unreadable', False, f'unreadable completion record: {type(exc).__name__}', None)
+    if not isinstance(record, dict) or record.get('schema') != RECORD_SCHEMA:
+        return RecordResult('invalid', False, 'completion record schema/version mismatch', record)
+    if record.get('stage') not in ('pretrain', 'full_sft'):
+        return RecordResult('invalid', False, 'completion record stage missing or unknown', record)
+    if expected_stage is not None and record.get('stage') != expected_stage:
+        return RecordResult('invalid', False, f'record stage {record.get("stage")!r} != required {expected_stage!r}', record)
+    sid = record.get('session_id')
+    if not sid or not isinstance(sid, str):
+        return RecordResult('invalid', False, 'completion record has no session id', record)
+    if expected_session_id is not None and sid != expected_session_id:
+        return RecordResult('invalid', False, 'completion record session id mismatch', record)
+    if record.get('plan_complete') is not True:
+        return RecordResult('invalid', False, 'completion record plan is not marked complete', record)
+    files = record.get('files', {})
+    if not isinstance(files, dict) or 'weight' not in files or 'resume' not in files:
+        return RecordResult('invalid', False, 'record must bind BOTH weight and resume entries', record)
+    w, r = files['weight'], files['resume']
+    for name, ent in (('weight', w), ('resume', r)):
+        if not isinstance(ent, dict) or ent.get('sha256') is None or ent.get('bytes') is None \
+                or (not ent.get('path') and not ent.get('relpath')):
+            return RecordResult('invalid', False, f'{name} record entry is incomplete', record)
+    root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
+    w_ok, w_act = _entry_matches(w, weight_path, root)
+    if not w_ok:
+        return RecordResult('invalid', False, 'weight content/path changed versus completion record', record)
+    r_ok, r_act = _entry_matches(r, None, root)
+    if not r_ok or r_act is None:
+        return RecordResult('invalid', False, 'resume file missing or changed versus completion record', record)
+    try:
+        _assert_pair_consistent(w_act, r_act)
+    except ResumeError as exc:
+        return RecordResult('invalid', False, f'weight/resume generation mismatch: {exc.msg}', record)
+    return RecordResult('valid', True, 'final output verified', record)
+
+
+def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=None, artifacts_root=None):
+    """Certify the COMMITTED generation pair: resolve it, verify final counters + FP16-vs-
+    checkpoint tensor equality + finite values, then atomically publish a record binding both
+    entries and the run identity. Never certifies a scratch/mid-plan/absent-session state.
+    يوثّق الجيل المنشور بعد التحقق ثم ينشر سجلًا ذرّيًا."""
+    ensure_utf8_console()
+    if stage not in ('pretrain', 'full_sft'):
+        raise ResumeError(10, f'[FINAL] publish requires a known stage, got {stage!r} / مرحلة غير معروفة')
+    if not session_id or not isinstance(session_id, str):
+        raise ResumeError(6, '[FINAL] publish requires a nonempty session id / معرّف جلسة مفقود')
+    w_act, r_act, _ref = resolve_committed(weight_path, resume_path)
+    for p in (w_act, r_act):
+        if not os.path.exists(p):
+            raise ResumeError(6, f'[FINAL] required committed output missing: {p} / مخرج إلزامي مفقود')
+    _assert_pair_consistent(w_act, r_act)
+    ckp = torch.load(r_act, map_location='cpu', weights_only=True)
+    e, st = int(ckp['epoch']), int(ckp['step'])
+    rmeta = ckp.get('run_meta') or {}
+    E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
+    if not _is_int(E) or not _is_int(B) or not (e == E - 1 and st == B):
+        raise ResumeError(10, f'[FINAL] cannot certify an incomplete plan position (epoch={e}, step={st}, E={E}, B={B}) / الخطة غير مكتملة')
+    root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
+    if _PUBLISH_HOOK['fail_before_record']:
+        raise RuntimeError('[TEST] injected failure just before publication')
+    record = {
+        'schema': RECORD_SCHEMA, 'stage': stage, 'session_id': session_id,
+        'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'plan_complete': True,
+        'final_position': {'epoch': e, 'step': st},
+        'artifacts_root': root,
+        'run_meta': run_meta,
+        'files': {'weight': _record_files_entry(w_act, root), 'resume': _record_files_entry(r_act, root)},
+    }
+    rec = write_atomic_text(_record_path(weight_path), json.dumps(record, ensure_ascii=False, indent=2))
+    return rec, record
+
+
+def verify_final_output(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):
+    """Boolean gate over inspect_completion_record; returns (ok, reason, record). Rejects an
+    intermediate output, a wrong stage/session, a changed weight or a missing/tampered resume.
+    بوابة صح/خطأ فوق الفحص النوعي."""
+    rr = inspect_completion_record(weight_path, expected_stage, expected_session_id, artifacts_root)
+    return rr.ok, rr.reason, rr.record
+
+
+
+def build_and_load_model(lm_config, from_weight, save_dir, tokenizer_path, device, strict=True, tokenizer_json=None):
+    """Protected path (W01/R1): one resolved base, the REAL tokenizer identity fingerprinted,
+    strict load, and the committed generation reference honoured so a certified pretrain base is
+    loaded from its durable pair. from_weight='none' is an explicit, log-distinct scratch start.
+    Returns (model, tok, info)."""
+    ensure_utf8_console()
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    weight_path = None
+    weight_sha = None
+    # Align vocab to the ACTUAL tokenizer length for every start path (scratch included),
+    # so an explicit from-scratch SFT is trainable and records the real vocab size.
+    if len(tokenizer) != lm_config.vocab_size:
+        Logger(f'[INIT] tokenizer {tokenizer_path} len={len(tokenizer)} != config vocab {lm_config.vocab_size}; building table at tokenizer length')
+        lm_config.vocab_size = len(tokenizer)
+    identity = tokenizer_identity(tokenizer)
+    if from_weight != 'none':
+        canonical = resolve_weight_path(save_dir, from_weight, lm_config.hidden_size, lm_config.use_moe)
+        canon_resume = canonical[:-4] + '_resume.pth' if canonical.endswith('.pth') else canonical + '_resume.pth'
+        w_act, _r_act, _ref = resolve_committed(canonical, canon_resume)
+        weight_path = canonical
+        model = WameedForCausalLM(lm_config)
+        weights = torch.load(w_act, map_location='cpu', weights_only=True)
+        model.load_state_dict(weights, strict=strict)
+        weight_sha = sha256_file(w_act)
+        del weights
+    else:
+        Logger('[INIT] explicit from-scratch start (no base weight) / بدء تجريبي صريح بلا أساس')
+        model = WameedForCausalLM(lm_config)
+    get_model_params(model, lm_config)
+    info = {
+        'tokenizer_path': tokenizer_path,
+        'tokenizer_actual_len': len(tokenizer),
+        'tokenizer_actual_class': type(tokenizer).__name__,
+        'tokenizer_identity_sha256': identity,
+        'vocab_size_used': lm_config.vocab_size,
+        'weight_path': weight_path,
+        'weight_sha256': weight_sha,
+    }
+    if tokenizer_json is not None:
+        info['tokenizer_json_sha256'] = sha256_file(tokenizer_json) if os.path.exists(tokenizer_json) else None
+    return model.to(device), tokenizer, info
+
+
+# ======== Sandbox write guard / حارس الكتابة داخل مساحة الاختبار ========
+def assert_within_sandbox(path, root=None):
+    """When WAMEED_P1_SANDBOX is set, refuse any resolved write target outside it, so a
+    changed CWD can never make a test trainer write into the real project or backups.
+    يمنع الكتابة خارج مساحة الاختبار حتى لو تغيّر مجلد التشغيل."""
+    root = root or os.environ.get('WAMEED_P1_SANDBOX')
+    if not root:
+        return os.path.abspath(path)
+    rp = os.path.normcase(os.path.abspath(path))
+    rr = os.path.normcase(os.path.abspath(root))
+    if rp != rr and not rp.startswith(rr + os.sep):
+        raise ResumeError(9, f'[SANDBOX] write target escapes sandbox: {path} (root={root}) / هدف الكتابة خارج مساحة الاختبار')
+    return rp
+
+
+def legacy_base_evidence(weight_path):
+    """Collect non-mutating evidence for a documented pre-record base weight: existence,
+    size and full SHA-256. Never opens for write, never creates a completion record.
+    يجمع أدلة وزن قديم موثّق دون تعديل أو إصدار شهادة."""
+    if not os.path.exists(weight_path):
+        return {'path': os.path.abspath(weight_path), 'exists': False}
+    return {'path': os.path.abspath(weight_path), 'exists': True,
+            'bytes': os.path.getsize(weight_path), 'sha256': sha256_file(weight_path)}

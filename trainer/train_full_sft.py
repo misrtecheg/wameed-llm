@@ -17,13 +17,24 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_wameed import WameedConfig
 from dataset.lm_dataset import SFTDataset, assert_training_split
-from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
+from trainer.trainer_utils import (
+    get_lr, Logger, is_main_process, init_distributed_mode, setup_seed, SkipBatchSampler,
+    resolve_dtype, ensure_utf8_console, ResumeError, resolve_weight_path, resolve_resume_path,
+    save_resume, load_resume_strict, build_run_meta, atomic_torch_save, publish_final_output,
+    verify_final_output, assert_within_sandbox, legacy_base_evidence, build_and_load_model,
+    inspect_completion_record, new_session_id, make_pair_payloads, commit_generation,
+    resolve_committed,
+)
 
 warnings.filterwarnings('ignore')
 
+DID_WORK = False
 
-def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
+
+def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_step=0, wandb=None):
+    global DID_WORK
     start_time = time.time()
+    next_save = args.save_interval
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
@@ -41,11 +52,10 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
         if step % args.accumulation_steps == 0 or step == iters:
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-
             scaler.step(optimizer)
             scaler.update()
-
             optimizer.zero_grad(set_to_none=True)
+            DID_WORK = True
 
         if step % args.log_interval == 0 or step == iters:
             spend_time = time.time() - start_time
@@ -57,18 +67,17 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
 
-        if (step % args.save_interval == 0 or step == iters) and is_main_process():
+        # Save only at an accumulation-safe boundary; a save REQUESTED mid-accumulation is
+        # coalesced to the next such boundary, and the final partial group is always kept.
+        safe = (step % args.accumulation_steps == 0) or (step == iters)
+        if safe and is_main_process() and (step >= next_save or step == iters):
             model.eval()
-            moe_suffix = '_moe' if lm_config.use_moe else ''
-            ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-            raw_model = model.module if isinstance(model, DistributedDataParallel) else model
-            raw_model = getattr(raw_model, '_orig_mod', raw_model)
-            state_dict = raw_model.state_dict()
-            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
-            lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, 
-                         epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scaler=scaler)
+            assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
+            weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb)
+            commit_generation(weight_path, resume_path, weight_obj, resume_data)
             model.train()
-            del state_dict
+            while next_save <= step:
+                next_save += args.save_interval
 
         del input_ids, labels, res, loss
 
@@ -82,12 +91,14 @@ SYNTHETIC_BASE_WEIGHTS = ('pretrain_384.pth', 'pretrain_256.pth', 'pretrain_128.
 
 
 def check_base_weight(lm_config, args):
-    """Refuse the synthetic-corpus base weights and a missing base weight / رفض وزن المتن الصناعي والوزن المفقود."""
+    """Refuse the synthetic-corpus base weights and a missing base weight / رفض وزن المتن الصناعي والوزن المفقود.
+    Name-only guard kept self-contained (os/Logger/SYNTHETIC only) so it stays unit-isolatable;
+    the finality / legacy-import decision is made in __main__ from the single resolved path."""
     if args.from_weight == 'none':
         return
     moe_suffix = '_moe' if lm_config.use_moe else ''
-    # init_model() always loads from save_dir='../out', so the guard resolves the same path.
-    weight_path = os.path.join('../out', f'{args.from_weight}_{lm_config.hidden_size}{moe_suffix}.pth')
+    base_dir = getattr(args, 'base_dir', '../out')
+    weight_path = os.path.join(base_dir, f'{args.from_weight}_{lm_config.hidden_size}{moe_suffix}.pth')
     if args.from_weight == 'pretrain' or os.path.basename(weight_path) in SYNTHETIC_BASE_WEIGHTS:
         Logger(f'[STOP] {weight_path} was trained on the synthetic sentence file '
                f'(dataset/pretrain_t2t_mini.jsonl). Fine-tuning has to start from the real-corpus '
@@ -139,13 +150,15 @@ def check_training_data(args):
 
 
 if __name__ == "__main__":
+    ensure_utf8_console()
     parser = argparse.ArgumentParser(description="Wameed-LLM Full SFT / التدريب الكامل الموجه لـ Wameed-LLM")
     parser.add_argument("--save_dir", type=str, default="../out", help="Model save directory / مجلد حفظ النموذج")
+    parser.add_argument("--base_dir", type=str, default="../out", help="Base weight directory (single inspect+load path) / مجلد الوزن الأساسي")
     parser.add_argument('--save_weight', default='full_sft', type=str, help="Saved weight name prefix / بادئة اسم الوزن المحفوظ")
     parser.add_argument("--epochs", type=int, default=2, help="Number of training epochs / عدد جولات التدريب")
     parser.add_argument("--batch_size", type=int, default=16, help="batch size / حجم الدفعة")
     parser.add_argument("--learning_rate", type=float, default=1e-5, help="Initial learning rate / معدل التعلم الابتدائي")
-    parser.add_argument("--warmup_ratio", type=float, default=0.0, help="Linear warmup share of total steps, 0 disables it / نسبة الإحماء الخطي من إجمالي الخطوات، 0 للإيقاف")
+    parser.add_argument("--warmup_ratio", type=float, default=0.0, help="Linear warmup share of total steps, 0 disables it / نسبة الإحماء الخطي من إجمالي الخطوات")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu", help="Training device / جهاز التدريب")
     parser.add_argument("--dtype", type=str, default="bfloat16", help="Mixed precision type / نوع الاختلاط الدقيق")
     parser.add_argument("--num_workers", type=int, default=0 if os.name == 'nt' else 8, help="Data loading threads / خيوط تحميل البيانات")
@@ -155,87 +168,171 @@ if __name__ == "__main__":
     parser.add_argument("--save_interval", type=int, default=1000, help="Model save interval / فاصل حفظ النموذج")
     parser.add_argument('--hidden_size', default=384, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
     parser.add_argument('--num_hidden_layers', default=6, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
-    parser.add_argument('--max_seq_len', default=340, type=int, help="Maximum truncation length during training (Arabic 1 token ≈ 2~4 chars) / أقصى طول اقتطاع أثناء التدريب (العربية: رمز ≈ 2~4 أحرف)")
-    parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
-    parser.add_argument('--seed', default=42, type=int, help="Random seed (under DDP each rank uses seed+rank, each epoch uses seed+epoch) / البذرة العشوائية (تحت DDP كل rank يستخدم seed+rank، وكل جولة seed+epoch)")
-    parser.add_argument("--data_path", type=str, default="../dataset/sft_real_arabic.jsonl",
-                        help="Training data path / مسار بيانات التدريب")
+    parser.add_argument('--max_seq_len', default=340, type=int, help="Maximum truncation length during training / أقصى طول اقتطاع أثناء التدريب")
+    parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE")
+    parser.add_argument('--seed', default=42, type=int, help="Random seed / البذرة العشوائية")
+    parser.add_argument("--data_path", type=str, default="../dataset/sft_real_arabic.jsonl", help="Training data path / مسار بيانات التدريب")
+    parser.add_argument("--tokenizer_path", type=str, default="../model", help="Runtime tokenizer dir (actual identity) / مجلد المجزّئ الفعلي")
+    parser.add_argument("--tokenizer_json", type=str, default="../dataset/wameed_tokenizer.json", help="Tokenizer file whose fingerprint is recorded / ملف المجزّئ المسجّلة بصمته")
     parser.add_argument('--from_weight', default='pretrain_real', type=str,
                         help="Weight to train from; none trains without any base weight. "
                              "Use the corpus-trained base (pretrain_real), never the old synthetic one / "
-                             "الوزن الذي يُبدأ منه التدريب؛ none يعني التدريب بدون وزن أساسي، ويُستخدم وزن المتن الحقيقي")
-    parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="Auto detect & resume (0=no, 1=yes) / الكشف والاستئناف التلقائي (0=لا، 1=نعم)")
+                             "الوزن الذي يُبدأ منه التدريب؛ none يعني التدريب بدون وزن أساسي")
+    parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="Explicit full-state resume (0=no, 1=yes) / استئناف الحالة الكاملة (0=لا، 1=نعم)")
+    parser.add_argument('--resume_dir', default='../checkpoints', type=str, help="Resume checkpoint directory / مجلد نقاط الاستئناف")
+    parser.add_argument('--overwrite', default=0, type=int, choices=[0, 1], help="Allow overwriting an existing/completed SFT output (0=no, 1=yes) / السماح بالكتابة فوق مخرج موجود")
+    parser.add_argument('--allow_legacy_base', default=0, type=int, choices=[0, 1], help="Import a documented base weight that predates completion records, original unchanged / استيراد وزن قديم موثّق دون تعديل الأصل")
+    parser.add_argument('--legacy_base_sha256', default='', type=str, help="Independent operator-supplied full SHA-256 of the approved historical pretrain weight (required with --allow_legacy_base 1); never derived from the candidate / بصمة مشغّل مستقلة للوزن القديم")
     parser.add_argument("--use_wandb", action="store_true", help="Use wandb / استخدام wandb")
     parser.add_argument("--wandb_project", type=str, default="Wameed-Full-SFT", help="wandb project name / اسم مشروع wandb")
-    parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="Use torch.compile for speedup (0=no, 1=yes) / استخدام torch.compile للتسريع (0=لا، 1=نعم)")
+    parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="Use torch.compile for speedup (0=no, 1=yes) / استخدام torch.compile للتسريع")
     args = parser.parse_args()
 
-    # ========== 1. Initialize environment and random seeds / تهيئة البيئة والبذور العشوائية ==========
     local_rank = init_distributed_mode()
     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
     setup_seed(args.seed + (dist.get_rank() if dist.is_initialized() else 0))
-    
-    # ========== 2. Configure directories, model parameters, check ckp / إعداد المجلدات ومعاملات النموذج وفحص نقاط التوقف ==========
+
     os.makedirs(args.save_dir, exist_ok=True)
+    os.makedirs(args.resume_dir, exist_ok=True)
     lm_config = WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
+
     # Guards run before anything is loaded so a wrong base weight cannot be trained on.
-    # الحارس يعمل قبل التحميل حتى لا يُتدرَّب على وزن خاطئ
     check_base_weight(lm_config, args)
     check_training_data(args)
-    ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
-    
-    # ========== 3. Set up mixed precision / إعداد الاختلاط الدقيق ==========
-    device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
-    args.dtype = resolve_dtype(args.dtype, args.device)
-    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    
-    # ========== 4. Set up wandb / إعداد wandb ==========
-    wandb = None
-    if args.use_wandb and is_main_process():
-        import swanlab as wandb
-        wandb_id = ckp_data.get('wandb_id') if ckp_data else None
-        resume = 'must' if wandb_id else None
-        wandb_run_name = f"Wameed-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
-        wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
-    
-    # ========== 5. Define model, data, optimizer / تعريف النموذج والبيانات والمُحسِّن ==========
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
-    train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
-    train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
-    scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
-    
-    # ========== 6. Restore state from ckp / استعادة الحالة من نقطة التوقف ==========
-    start_epoch, start_step = 0, 0
-    if ckp_data:
-        model.load_state_dict(ckp_data['model'])
-        optimizer.load_state_dict(ckp_data['optimizer'])
-        if ckp_data.get('scaler'): scaler.load_state_dict(ckp_data['scaler'])
-        start_epoch = ckp_data['epoch']
-        start_step = ckp_data.get('step', 0)
-    
-    # ========== 7. Compile and distributed wrapping / التصريف والتغليف الموزع ==========
-    if args.use_compile == 1:
-        model = torch.compile(model)
-        Logger('torch.compile enabled')
-    if dist.is_initialized():
-        model = DistributedDataParallel(model, device_ids=[local_rank])
-    
-    # ========== 8. Start training / بدء التدريب ==========
-    for epoch in range(start_epoch, args.epochs):
-        train_sampler and train_sampler.set_epoch(epoch)
-        setup_seed(args.seed + epoch); indices = torch.randperm(len(train_ds)).tolist()
-        skip = start_step if (epoch == start_epoch and start_step > 0) else 0
-        batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
-        loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
-        if skip > 0: 
-            Logger(f'Epoch [{epoch + 1}/{args.epochs}]: skipping the first {start_step} steps, resuming from step {start_step + 1} / تخطي أول {start_step} خطوة والاستئناف من الخطوة {start_step + 1}')
-            train_epoch(epoch, loader, len(loader) + skip, start_step, wandb)
-        else:
-            train_epoch(epoch, loader, len(loader), 0, wandb)
-    
-    # ========== 9. Clean up distributed processes / تنظيف العمليات الموزعة ==========
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()
+
+    # W01 single inspect+load path: base weight resolved once and reused by the loader.
+    base_weight_path = resolve_weight_path(args.base_dir, args.from_weight, lm_config.hidden_size, lm_config.use_moe)
+    out_weight_path = resolve_weight_path(args.save_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
+    out_resume_path = resolve_resume_path(args.resume_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
+
+    try:
+        session_id = new_session_id()
+        _base_tokenizer_identity = None
+
+        # Output must never alias the input base weight: refuse even with --overwrite so a
+        # write cannot destroy the source it reads from.
+        if args.from_weight != 'none':
+            ba = os.path.normcase(os.path.abspath(base_weight_path))
+            oa = os.path.normcase(os.path.abspath(out_weight_path))
+            ra = os.path.normcase(os.path.abspath(out_resume_path))
+            base_resume = base_weight_path[:-4] + '_resume.pth' if base_weight_path.endswith('.pth') else base_weight_path + '_resume.pth'
+            bra = os.path.normcase(os.path.abspath(base_resume))
+            if oa == ba or ra == ba or oa == bra:
+                raise ResumeError(7, f'[STOP] refusing to write SFT output onto its own base weight ({base_weight_path}); choose a different --save_weight/--save_dir / لا تُكتب المخرجات فوق الوزن الأساسي')
+
+        # Fresh / base-weight start: never clobber an existing or completed SFT output.
+        if args.from_resume != 1:
+            rec_ok, rec_reason, _ = verify_final_output(out_weight_path)
+            existing = os.path.exists(out_weight_path) or os.path.exists(out_resume_path)
+            if (existing or rec_ok) and args.overwrite != 1:
+                raise ResumeError(7, f'[STOP] refusing to overwrite existing SFT output {out_weight_path} (final={rec_ok}: {rec_reason}); pass --overwrite 1 / أوقف الكتابة فوق مخرج موجود')
+
+        # Official base must be a COMPLETED PRETRAIN final output. A full_sft record cannot
+        # qualify. Only a genuinely ABSENT record may enter legacy import, and only with an
+        # explicit opt-in plus independent operator-supplied SHA-256 evidence; a present-but-
+        # invalid record is a hard reject (exit 8) even when legacy import is enabled.
+        if args.from_weight != 'none' and os.path.exists(base_weight_path):
+            rr = inspect_completion_record(base_weight_path, expected_stage='pretrain')
+            if rr.ok:
+                _base_tokenizer_identity = (rr.record.get('run_meta') or {}).get('tokenizer_identity_sha256')
+                Logger(f'[BASE] official pretrain base verified via completion record: {base_weight_path}')
+            elif rr.state == 'absent':
+                if args.allow_legacy_base == 1:
+                    ev = legacy_base_evidence(base_weight_path)
+                    supplied = (args.legacy_base_sha256 or '').strip().lower()
+                    if not supplied:
+                        raise ResumeError(8, '[STOP] legacy import requires independent operator evidence --legacy_base_sha256 identifying the approved pretrain weight; never derived from the candidate / دليل المشغّل مفقود')
+                    if supplied != ev['sha256']:
+                        raise ResumeError(8, f'[STOP] legacy base digest mismatch: operator evidence {supplied} != actual {ev["sha256"]}; refusing / عدم تطابق بصمة الوزن القديم')
+                    Logger(f'[LEGACY] base {ev["path"]} has NO completion record; importing documented legacy pretrain base READ-ONLY against operator evidence, bytes={ev["bytes"]}, sha256={ev["sha256"]}. No certificate is issued for it / استيراد دون شهادة')
+                else:
+                    raise ResumeError(8, f'[STOP] official base {base_weight_path} has no completion record and legacy import is not enabled. Finish/verify the pretrain base, or pass --allow_legacy_base 1 WITH --legacy_base_sha256 / الأساس غير موثّق')
+            else:
+                raise ResumeError(8, f'[STOP] official base {base_weight_path} has a present but INVALID completion record ({rr.reason}); legacy import cannot override a corrupt/stale/wrong-stage record. Repair or re-verify the base / سجل الأساس تالف أو غير مطابق')
+
+        device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
+        args.dtype = resolve_dtype(args.dtype, args.device)
+        dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+        autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+
+        model, tokenizer, info = build_and_load_model(
+            lm_config, args.from_weight, args.base_dir, args.tokenizer_path, args.device,
+            strict=True, tokenizer_json=args.tokenizer_json)
+
+        # The runtime tokenizer that will actually train must be the SAME identity certified in
+        # the pretrain base record; a swapped mapping with unchanged vocab size is rejected.
+        if _base_tokenizer_identity is not None and info.get('tokenizer_identity_sha256') != _base_tokenizer_identity:
+            raise ResumeError(8, f'[STOP] runtime tokenizer identity {info.get("tokenizer_identity_sha256")} does not match the certified pretrain base {_base_tokenizer_identity}; refusing to fine-tune across tokenizer generations / هوية المجزّئ لا تطابق الأساس')
+
+        train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
+        train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
+        scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
+        optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+
+        ws = dist.get_world_size() if dist.is_initialized() else 1
+        iters = (max(1, (len(train_ds) + ws - 1) // ws) + args.batch_size - 1) // args.batch_size
+        run_meta = build_run_meta(lm_config, args, 'full_sft', iters, tokenizer=tokenizer,
+                                  tokenizer_json=args.tokenizer_json, data_path=args.data_path, session_id=session_id)
+        if info.get('weight_sha256'):
+            run_meta['base_weight_sha256'] = info['weight_sha256']
+        run_meta['from_weight'] = args.from_weight
+        run_meta['allow_legacy_base'] = bool(args.allow_legacy_base == 1)
+
+        wandb = None
+        if args.use_wandb and is_main_process():
+            import swanlab as wandb
+            wandb.init(project=args.wandb_project, name=f"Wameed-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}")
+
+        # Explicit full-state resume (W02/R1-C): validate BEFORE applying or writing, never fall back to scratch.
+        start_epoch, start_step = 0, 0
+        if args.from_resume == 1:
+            _w_act, r_act, _ref = resolve_committed(out_weight_path, out_resume_path)
+            ckp = load_resume_strict(r_act, run_meta, require_scaler=(args.dtype == 'float16'))
+            model.load_state_dict(ckp['model'], strict=True)
+            optimizer.load_state_dict(ckp['optimizer'])
+            if ckp.get('scaler') and (args.dtype == 'float16'):
+                scaler.load_state_dict(ckp['scaler'])
+            stored_sid = (ckp.get('run_meta') or {}).get('session_id')
+            if isinstance(stored_sid, str) and stored_sid:
+                session_id = stored_sid
+                run_meta['session_id'] = stored_sid
+            start_epoch = int(ckp['epoch']); start_step = int(ckp['step'])
+            Logger(f'[RESUME] verified SFT state loaded from {r_act}: epoch={start_epoch}, batch-step={start_step}, world_size={ws}')
+            if start_epoch >= args.epochs:
+                Logger('[RESUME] plan already complete: no update, no rewrite / الخطة مكتملة')
+                raise SystemExit(0)
+            terminal = bool(ckp.get('_terminal')) or (start_epoch == args.epochs - 1 and start_step == iters)
+            if terminal:
+                done_ok, done_reason, _ = verify_final_output(out_weight_path, expected_stage='full_sft', expected_session_id=session_id)
+                if done_ok:
+                    Logger('[RESUME] terminal position with a valid final record: no update, no rewrite / مكتمل وموثّق')
+                    raise SystemExit(0)
+                raise ResumeError(10, f'[RESUME] terminal position but publication is incomplete/invalid ({done_reason}); refusing to certify silently / النشر غير مكتمل')
+            if start_step == iters and start_epoch < args.epochs - 1:
+                start_epoch += 1; start_step = 0
+        elif args.from_weight == 'none':
+            Logger('[START] explicit from-scratch SFT (no base); this is NOT a resume fallback / بدء صريح من الصفر')
+
+        if args.use_compile == 1:
+            model = torch.compile(model); Logger('torch.compile enabled')
+        if dist.is_initialized():
+            model = DistributedDataParallel(model, device_ids=[local_rank])
+
+        for epoch in range(start_epoch, args.epochs):
+            train_sampler and train_sampler.set_epoch(epoch)
+            setup_seed(args.seed + epoch); indices = torch.randperm(len(train_ds)).tolist()
+            skip = start_step if (epoch == start_epoch and start_step > 0) else 0
+            batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
+            loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
+            if skip > 0:
+                Logger(f'Epoch [{epoch + 1}/{args.epochs}]: skipping the first {start_step} batches, resuming from batch {start_step + 1} (informational only) / تخطي الدفعات والاستئناف')
+            train_epoch(epoch, loader, iters, out_weight_path, out_resume_path, run_meta, skip, wandb)
+
+        if is_main_process() and DID_WORK:
+            publish_final_output(out_weight_path, out_resume_path, run_meta, stage='full_sft', session_id=session_id)
+            Logger(f'[FINAL] completion record published for {out_weight_path} / نُشرت شهادة الإكمال')
+
+        if dist.is_initialized():
+            dist.barrier(); dist.destroy_process_group()
+    except ResumeError as exc:
+        Logger(str(exc)); sys.exit(exc.code)
