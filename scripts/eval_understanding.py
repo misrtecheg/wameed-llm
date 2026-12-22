@@ -70,26 +70,42 @@ def score(reference, predictions, metadata=None):
     return result
 
 
-def generate(checkpoint, references, directory, max_new_tokens, hidden_size, layers):
+def generate(checkpoint, references, directory, max_new_tokens, hidden_size, layers,
+             allow_legacy=False, expected_legacy_sha256=None, task_mode='chat'):
     # Lazy imports keep score-only mode lightweight and guarantee no optimizer/training path.
     import datasets  # noqa: F401 - Windows pyarrow/torch DLL ordering
     import torch
     sys.path.insert(0, str(ROOT))
     from trainer.runtime_resolution import (
-        load_verified_native, format_chat_input, chat_stop_ids, cut_after_first_stop)
+        load_verified_native, format_chat_input, chat_stop_ids, cut_after_first_stop,
+        prepare_generation_inputs, stage_for_task_mode, ResolutionError, E_DIMS)
 
     # Resolve the EXACT native generation named by --checkpoint through the shared runtime module:
     # dimensions come from the verified completion record when present, and an invalid record is a
     # hard error rather than a fall-through to a plain file. The explicit file is never auto-swapped
-    # for another, so a missing full_sft does not silently pick an older weight.
+    # for another, so a missing full_sft does not silently pick an older weight. Understanding
+    # prompts are chat turns, so only a certified full_sft generation may load.
     name = re.match(r'^(.+)_(\d+)(_moe)?\.pth$', checkpoint.name)
     if not name:
         raise SystemExit('--checkpoint must be a native Wameed weight, e.g. out/full_sft_384.pth')
     weight, ck_hidden, use_moe = name.group(1), int(name.group(2)), bool(name.group(3))
+    expected_stage = stage_for_task_mode(task_mode, weight)
+    if expected_stage != 'full_sft':
+        raise ResolutionError(E_DIMS,
+            'understanding evaluation is chat-only and requires a full_sft task mode, got %r'
+            % (task_mode,))
+    if hidden_size is not None and int(hidden_size) != ck_hidden:
+        raise ResolutionError(E_DIMS,
+            'explicit hidden_size %r contradicts checkpoint filename hidden %r'
+            % (hidden_size, ck_hidden))
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens <= 0:
+        raise ResolutionError(E_DIMS,
+            'max_new_tokens must be a positive integer, got %r' % (max_new_tokens,))
     model, tokenizer, _info = load_verified_native(
         str(checkpoint.parent), weight, device='cpu', tokenizer_path=str(ROOT / 'model'),
-        hidden_size=ck_hidden, use_moe=use_moe, allow_legacy=True,
-        require_full_sft_for_chat=False, num_hidden_layers=layers)
+        hidden_size=ck_hidden, use_moe=use_moe, expected_stage=expected_stage,
+        allow_legacy=bool(allow_legacy), expected_legacy_sha256=expected_legacy_sha256,
+        require_full_sft_for_chat=True, num_hidden_layers=layers)
     model.eval()
     directory.mkdir(parents=True, exist_ok=True)
     # Chat stops on either real end token; the same canonical prompt the CLI/API/tool evaluator use.
@@ -103,7 +119,8 @@ def generate(checkpoint, references, directory, max_new_tokens, hidden_size, lay
                 for row in rows:
                     prompt = format_chat_input(
                         tokenizer, [{'role': 'user', 'content': row['instruction']}], open_thinking=False)
-                    inputs = tokenizer(prompt, return_tensors='pt')
+                    inputs = prepare_generation_inputs(tokenizer, prompt, max_new_tokens,
+                                                       model=model, device='cpu')
                     length = inputs.input_ids.shape[1]
                     ids = model.generate(inputs=inputs.input_ids, attention_mask=inputs.attention_mask,
                                          do_sample=False, max_new_tokens=max_new_tokens,
@@ -116,20 +133,33 @@ def generate(checkpoint, references, directory, max_new_tokens, hidden_size, lay
     return output
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--score-only', action='store_true')
     ap.add_argument('--checkpoint', type=Path)
     ap.add_argument('--sft-predictions', type=Path)
     ap.add_argument('--held-predictions', type=Path)
     ap.add_argument('--output-dir', type=Path, default=ROOT / 'out' / 'understanding')
-    ap.add_argument('--hidden-size', type=int, default=384)
-    ap.add_argument('--layers', type=int, default=6)
+    ap.add_argument('--corpus-dir', type=Path, default=ROOT / 'dataset')
+    ap.add_argument('--hidden-size', type=int, default=None)
+    ap.add_argument('--layers', type=int, default=None)
     ap.add_argument('--max-new-tokens', type=int, default=340)
-    args = ap.parse_args()
-    sft = load(ROOT / 'dataset' / 'sft_real_arabic.jsonl')
-    held = load(ROOT / 'dataset' / 'eval_understanding.jsonl')
-    meta = load(ROOT / 'dataset' / 'eval_understanding.provenance.jsonl')
+    ap.add_argument('--task-mode', '--task_mode', dest='task_mode', default='chat',
+                    choices=['chat'], type=str)
+    ap.add_argument('--allow-legacy', '--allow_legacy', dest='allow_legacy', nargs='?', const=1,
+                    default=0, type=int, choices=[0, 1])
+    ap.add_argument('--expected-legacy-sha256', '--legacy-sha256', '--expected_legacy_sha256',
+                    '--legacy_sha256', dest='expected_legacy_sha256', default='', type=str)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    corpus_dir = Path(args.corpus_dir)
+    sft = load(corpus_dir / 'sft_real_arabic.jsonl')
+    held = load(corpus_dir / 'eval_understanding.jsonl')
+    meta = load(corpus_dir / 'eval_understanding.provenance.jsonl')
     if args.score_only:
         if not args.sft_predictions or not args.held_predictions:
             ap.error('score-only needs separate SFT and held-out prediction files')
@@ -138,7 +168,10 @@ def main():
         if not args.checkpoint or not args.checkpoint.is_file():
             ap.error('explicit existing --checkpoint required; no training will be started')
         predictions = generate(args.checkpoint, [('sft_fit', sft), ('held_out', held)],
-                               args.output_dir, args.max_new_tokens, args.hidden_size, args.layers)
+                               args.output_dir, args.max_new_tokens, args.hidden_size, args.layers,
+                               allow_legacy=bool(args.allow_legacy),
+                               expected_legacy_sha256=(args.expected_legacy_sha256 or None),
+                               task_mode=args.task_mode)
     result = {'sft_fit': score(sft, predictions[0]), 'held_out': score(held, predictions[1], meta),
               'note': 'SFT-fit is not generalization; lexical metrics do not prove understanding.'}
     args.output_dir.mkdir(parents=True, exist_ok=True)

@@ -8,12 +8,15 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer, Stop
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from model.model_lora import *
 from trainer.trainer_utils import setup_seed, get_model_params
-from trainer.runtime_resolution import load_verified_native, format_chat_input, format_pretrain_input, cut_after_first_stop
+from trainer.runtime_resolution import (
+    load_verified_native, format_chat_input, format_pretrain_input, cut_after_first_stop,
+    prepare_generation_inputs, stage_for_task_mode)
 warnings.filterwarnings('ignore')
 
 # repo-root /out so the default never depends on the current working directory
 _REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_SAVE_DIR = os.path.join(_REPO_ROOT, 'out')
+_DEFAULT_LOAD_FROM = os.path.join(_REPO_ROOT, 'model')
 
 # Characters that end an Arabic sentence / الحروف التي تنهي الجملة العربية
 SENTENCE_ENDS = ('.', '؟', '!')
@@ -47,43 +50,21 @@ class StopAtSentenceEnd(StoppingCriteria):
         return any(end in tail for end in self.ends)
 
 
-def init_model(args):
-    if os.path.basename(os.path.normpath(args.load_from)) == 'model':
-        # Native path: resolve exactly one (verified) generation, derive dims from its record,
-        # strict weights_only CPU load before device; unrecorded stages stay on the explicit path.
-        model, tokenizer, info = load_verified_native(
-            args.save_dir, args.weight,
-            device=args.device,
-            tokenizer_path=args.load_from,
-            hidden_size=args.hidden_size,
-            use_moe=bool(args.use_moe),
-            allow_legacy=True,
-            inference_rope_scaling=args.inference_rope_scaling,
-        )
-        if args.lora_weight != 'None':
-            moe_suffix = '_moe' if args.use_moe else ''
-            apply_lora(model, rank=args.lora_rank)
-            load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth'))
-        get_model_params(model, model.config)
-        if torch.device(args.device).type == 'cuda':
-            model = model.half()
-        return model.eval().to(args.device), tokenizer, info
-    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
-    model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
-    get_model_params(model, model.config)
-    if torch.device(args.device).type == 'cuda': model = model.half()
-    return model.eval().to(args.device), tokenizer, None
-
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="Wameed-LLM model inference and chat / استدلال ومحادثة نموذج Wameed-LLM")
-    parser.add_argument('--load_from', default='model', type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
+    parser.add_argument('--load_from', default=_DEFAULT_LOAD_FROM, type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
     parser.add_argument('--save_dir', default=_DEFAULT_SAVE_DIR, type=str, help="Model weights directory / مجلد أوزان النموذج")
     parser.add_argument('--weight', default='full_sft', type=str, help="Weight name prefix (pretrain, full_sft, rlhf, reason, ppo_actor, grpo, spo) / بادئة اسم الوزن (pretrain، full_sft، rlhf، reason، ppo_actor، grpo، spo)")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA weight name (None to disable; options: lora_identity, lora_medical) / اسم وزن LoRA (None للتعطيل؛ الخيارات: lora_identity، lora_medical)")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank, must match training (default 16) / رتبة LoRA، يجب أن تطابق التدريب (الافتراضي 16)")
-    parser.add_argument('--hidden_size', default=384, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
-    parser.add_argument('--num_hidden_layers', default=6, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
-    parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
+    parser.add_argument('--hidden_size', default=None, type=int, help="Hidden layer dimension (omit to discover the single certified generation) / بُعد الطبقة المخفية (اتركه لاكتشاف الجيل الموثق الوحيد)")
+    parser.add_argument('--num_hidden_layers', default=None, type=int, help="Number of hidden layers (omit to use the certified record) / عدد الطبقات المخفية (اتركه لاستخدام السجل الموثق)")
+    parser.add_argument('--num_attention_heads', default=None, type=int, help="Number of attention heads (optional check against record) / عدد رؤوس الانتباه (فحص اختياري مقابل السجل)")
+    parser.add_argument('--num_key_value_heads', default=None, type=int, help="Number of key/value heads (optional check against record) / عدد رؤوس المفتاح/القيمة (فحص اختياري)")
+    parser.add_argument('--use_moe', default=None, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes; omit to discover) / استخدام بنية MoE (0=لا، 1=نعم؛ اتركه للاكتشاف)")
+    parser.add_argument('--task_mode', '--task-mode', dest='task_mode', default='chat', choices=['chat', 'pretrain', 'raw'], type=str, help="Explicit task mode (chat requires a certified full_sft record) / وضع المهمة الصريح (المحادثة تتطلب سجل full_sft موثقًا)")
+    parser.add_argument('--allow_legacy', '--allow-legacy', dest='allow_legacy', nargs='?', const=1, default=0, type=int, choices=[0, 1], help="Explicit opt-in for an unrecorded historical RAW weight (requires --expected_legacy_sha256) / موافقة صريحة لوزن خام تاريخي غير مسجل (تتطلب بصمة متوقعة)")
+    parser.add_argument('--expected_legacy_sha256', '--legacy_sha256', '--expected-legacy-sha256', '--legacy-sha256', dest='expected_legacy_sha256', default='', type=str, help="Independently supplied sha256 digest of a historical RAW weight / بصمة sha256 مستقلة لوزن خام تاريخي")
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="Enable RoPE position extrapolation (4x, only fixes positional encoding) / تفعيل استقراء مواضع RoPE (4 أضعاف، يعالج ترميز المواضع فقط)")
     parser.add_argument('--max_new_tokens', default=8192, type=int, help="Maximum generation length (note: not the model's true long-context ability) / أقصى طول للتوليد (ملاحظة: ليست قدرة النموذج الحقيقية على النصوص الطويلة)")
     parser.add_argument('--temperature', default=0.85, type=float, help="Generation temperature, controls randomness; 0 means greedy / حرارة التوليد تتحكم في العشوائية، والصفر يعني الجشع")
@@ -94,8 +75,48 @@ def main():
     parser.add_argument('--show_speed', default=1, type=int, help="Show decode speed (tokens/s) / عرض سرعة فك الترميز (رمز/ثانية)")
     parser.add_argument('--prompts', default=None, type=str, nargs='+', help="Prompts to run without asking for input / مطالب تُنفَّذ بدون إدخال يدوي")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="Run device / جهاز التشغيل")
-    args = parser.parse_args()
-    
+    return parser
+
+
+def init_model(args):
+    if os.path.basename(os.path.normpath(args.load_from)) == 'model':
+        # Native path: resolve exactly one (verified) generation, derive dims from its record,
+        # strict weights_only CPU load before device; unrecorded raw stages need explicit
+        # opt-in AND an independent expected digest, unverified chat models are refused.
+        stage = stage_for_task_mode(getattr(args, 'task_mode', 'chat'), getattr(args, 'weight', None))
+        use_moe = getattr(args, 'use_moe', None)
+        model, tokenizer, info = load_verified_native(
+            args.save_dir, args.weight,
+            device=args.device,
+            tokenizer_path=args.load_from,
+            hidden_size=getattr(args, 'hidden_size', None),
+            use_moe=(None if use_moe is None else bool(use_moe)),
+            expected_stage=stage,
+            allow_legacy=bool(getattr(args, 'allow_legacy', 0)),
+            expected_legacy_sha256=(getattr(args, 'expected_legacy_sha256', '') or None),
+            inference_rope_scaling=getattr(args, 'inference_rope_scaling', False),
+            num_hidden_layers=getattr(args, 'num_hidden_layers', None),
+            num_attention_heads=getattr(args, 'num_attention_heads', None),
+            num_key_value_heads=getattr(args, 'num_key_value_heads', None),
+        )
+        if getattr(args, 'lora_weight', 'None') != 'None':
+            hidden = model.config.hidden_size
+            moe_suffix = '_moe' if bool(getattr(model.config, 'use_moe', False)) else ''
+            apply_lora(model, rank=getattr(args, 'lora_rank', 16))
+            load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{hidden}{moe_suffix}.pth'))
+        get_model_params(model, model.config)
+        if torch.device(args.device).type == 'cuda':
+            model = model.half()
+        return model.eval().to(args.device), tokenizer, info
+    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+    model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+    get_model_params(model, model.config)
+    if torch.device(args.device).type == 'cuda': model = model.half()
+    return model.eval().to(args.device), tokenizer, None
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+
     prompts = [
         'What are your strengths? / ما هي نقاط قوتك؟',
         'Why is the sky blue? / لماذا السماء زرقاء؟',
@@ -114,7 +135,7 @@ def main():
         chat_stop, raw_stop = list(_sp['chat_stop']), list(_sp['raw_stop'])
     else:
         chat_stop = raw_stop = [tokenizer.eos_token_id]
-    is_pretrain = 'pretrain' in args.weight
+    is_pretrain = args.task_mode in ('pretrain', 'raw')
     if args.prompts:
         prompts = args.prompts
         input_mode = 0
@@ -133,7 +154,8 @@ def main():
         else:
             text = format_chat_input(tokenizer, conversation, open_thinking=bool(args.open_thinking))
 
-        inputs = tokenizer(text, return_tensors="pt", truncation=True).to(args.device)
+        inputs = prepare_generation_inputs(tokenizer, text, args.max_new_tokens,
+                                           model=model, device=args.device)
 
         print('🧠: ', end='')
         st = time.time()

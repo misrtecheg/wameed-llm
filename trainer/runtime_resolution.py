@@ -63,10 +63,46 @@ class Resolved:
     run_meta: dict = None
     reason: str = ''
     selection: object = None        # immutable tu.VerifiedSelection for 'valid' only
+    legacy_sha256: str = None       # digest verified for an explicit legacy weight
 
     @property
     def verified(self):
         return self.state == 'valid'
+
+
+_TASK_STAGES = {'chat': 'full_sft', 'pretrain': 'pretrain', 'raw': 'pretrain'}
+
+
+def stage_for_task_mode(task_mode, weight=None):
+    """Map an explicit task mode to the completion-record stage it requires. 'auto' defers to
+    the weight name (standard names only); unknown modes are rejected."""
+    if task_mode is None or task_mode == 'auto':
+        return None
+    key = str(task_mode).strip().lower()
+    if key not in _TASK_STAGES:
+        raise ResolutionError(E_DIMS,
+            'unknown task mode %r (expected chat, pretrain, raw or auto)' % (task_mode,))
+    return _TASK_STAGES[key]
+
+
+def _norm_expected_sha(value, label):
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', value.strip()):
+        raise ResolutionError(E_INVALID, '%s must be a 64-character hex sha256 digest' % label)
+    return value.strip().lower()
+
+
+def _merge_expected_digest(expected_sha256, expected_legacy_sha256):
+    a = _norm_expected_sha(expected_sha256, 'expected_sha256')
+    b = _norm_expected_sha(expected_legacy_sha256, 'expected_legacy_sha256')
+    if a and b and a != b:
+        raise ResolutionError(E_MIXED, 'conflicting expected sha256 digests supplied')
+    return a or b
+
+
+def _is_chat_target(stage, weight):
+    return stage == 'full_sft' or (stage is None and weight in ('full_sft', 'chat', 'reason'))
 
 
 def _norm_stage(weight):
@@ -126,20 +162,38 @@ def discover_verified(save_dir, weight, expected_stage=None):
         % (len(matches), weight, save_dir))
 
 
-def resolve_native(save_dir, weight, hidden_size=None, use_moe=False,
-                   expected_stage=None, allow_legacy=False):
+def _check_verified_against_request(rr, sel_meta, expected_digest, use_moe):
+    sel = rr.selection
+    validate_run_meta(sel_meta)
+    if use_moe is not None and bool(sel_meta.get('use_moe', False)) != bool(use_moe):
+        raise ResolutionError(E_DIMS,
+            'explicit use_moe %r contradicts certified record use_moe %r'
+            % (bool(use_moe), sel_meta.get('use_moe')))
+    if expected_digest is not None and sel.weight_sha256 != expected_digest:
+        raise ResolutionError(E_MIXED,
+            'independently expected weight digest %s != certified %s; refusing'
+            % (expected_digest, sel.weight_sha256))
+    return sel
+
+
+def resolve_native(save_dir, weight, hidden_size=None, use_moe=None,
+                   expected_stage=None, allow_legacy=False,
+                   expected_sha256=None, expected_legacy_sha256=None):
     """Resolve exactly one generation and expose its immutable VerifiedSelection. A valid
     record wins and is bound to the generation it certifies (never re-resolved through a
     mutable pointer/alias); an invalid/unreadable record or a committed reference without
-    a record is a hard error; absent is only usable as an explicit historical path when
-    allow_legacy is set. No auto-fallback to an older file when full_sft is missing."""
+    a record is a hard error. Absent is only usable as an explicit historical RAW path when
+    allow_legacy is set AND an independent expected digest is supplied; unverified chat
+    targets are always rejected. No auto-fallback to an older file when full_sft is missing.
+    use_moe=None means unspecified (dense/moe discovered and an ambiguity rejected)."""
     stage = expected_stage if expected_stage is not None else _norm_stage(weight)
+    expected_digest = _merge_expected_digest(expected_sha256, expected_legacy_sha256)
     if hidden_size is None:
         cand, rr = discover_verified(save_dir, weight, expected_stage=stage)
         if rr is not None and rr.state == 'valid':
             sel = rr.selection
             meta = sel.run_meta
-            validate_run_meta(meta)
+            _check_verified_against_request(rr, meta, expected_digest, use_moe)
             return Resolved(True, 'valid', sel.weight_path, sel.resume_path, rr.record, meta,
                             rr.reason, selection=sel)
         # no verified record for an unknown hidden_size
@@ -149,41 +203,101 @@ def resolve_native(save_dir, weight, hidden_size=None, use_moe=False,
                 'an explicit --hidden_size and --allow-legacy' % (weight, save_dir))
         raise ResolutionError(E_MISSING,
             'cannot resolve unrecorded weight %r without an explicit hidden_size' % weight)
-    weight_path, resume_path = paths_for(save_dir, weight, hidden_size, use_moe)
-    rr = tu.inspect_completion_record(weight_path, expected_stage=stage)
-    if rr.state == 'valid':
-        # Never consult resolve_committed / the current pointer here: load exactly the
-        # certified pair bound by the record, and require explicit flags to agree with it.
+    flags = [False, True] if use_moe is None else [bool(use_moe)]
+    valid, absent_paths, ref_present = [], [], []
+    for flag in flags:
+        weight_path, resume_path = paths_for(save_dir, weight, hidden_size, flag)
+        rr = tu.inspect_completion_record(weight_path, expected_stage=stage)
+        if rr.state == 'valid':
+            sel = rr.selection
+            meta = sel.run_meta
+            validate_run_meta(meta)
+            if meta.get('hidden_size') is not None and int(meta['hidden_size']) != int(hidden_size):
+                raise ResolutionError(E_DIMS,
+                    'explicit hidden_size %r contradicts certified record hidden_size %r'
+                    % (hidden_size, meta.get('hidden_size')))
+            if bool(meta.get('use_moe', False)) != bool(flag):
+                raise ResolutionError(E_DIMS,
+                    'requested target use_moe %r contradicts certified record use_moe %r'
+                    % (bool(flag), meta.get('use_moe')))
+            if expected_digest is not None and sel.weight_sha256 != expected_digest:
+                raise ResolutionError(E_MIXED,
+                    'independently expected weight digest %s != certified %s; refusing'
+                    % (expected_digest, sel.weight_sha256))
+            valid.append((flag, weight_path, resume_path, rr))
+        elif rr.state in ('invalid', 'unreadable'):
+            raise ResolutionError(E_INVALID,
+                'completion record is %s for %s: %s; refusing to load an uncertified plain weight file'
+                % (rr.state, weight_path, rr.reason))
+        else:
+            if os.path.exists(tu._ref_path(weight_path)):
+                ref_present.append(weight_path)
+            absent_paths.append((flag, weight_path, resume_path))
+    if len(valid) > 1:
+        raise ResolutionError(E_MIXED,
+            'ambiguous: both dense and MoE certified generations exist for weight %r hidden %r '
+            'in %s; pass --use_moe explicitly' % (weight, hidden_size, save_dir))
+    if len(valid) == 1:
+        _flag, weight_path, resume_path, rr = valid[0]
         sel = rr.selection
         meta = sel.run_meta
-        validate_run_meta(meta)
-        if meta.get('hidden_size') is not None and int(meta['hidden_size']) != int(hidden_size):
-            raise ResolutionError(E_DIMS,
-                'explicit hidden_size %r contradicts certified record hidden_size %r'
-                % (hidden_size, meta.get('hidden_size')))
-        if bool(meta.get('use_moe', False)) != bool(use_moe):
-            raise ResolutionError(E_DIMS,
-                'explicit use_moe %r contradicts certified record use_moe %r'
-                % (bool(use_moe), meta.get('use_moe')))
+        _check_verified_against_request(rr, meta, expected_digest, use_moe)
         return Resolved(True, 'valid', sel.weight_path, sel.resume_path, rr.record, meta,
                         rr.reason, selection=sel)
-    if rr.state in ('invalid', 'unreadable'):
-        raise ResolutionError(E_INVALID,
-            'completion record is %s for %s: %s; refusing to load an uncertified plain weight file'
-            % (rr.state, weight_path, rr.reason))
-    # absent
-    if os.path.exists(tu._ref_path(weight_path)):
+    if use_moe is not None:
+        # An explicitly requested dense/moe target is absent but its sibling at the same
+        # hidden size carries a valid record -> the requested structure contradicts evidence.
+        other_flag = not bool(use_moe)
+        other_path, _other_resume = paths_for(save_dir, weight, hidden_size, other_flag)
+        other_rr = tu.inspect_completion_record(other_path, expected_stage=stage)
+        if other_rr.state == 'valid':
+            raise ResolutionError(E_DIMS,
+                'explicit use_moe %r contradicts certified record use_moe %r for weight %r hidden %r'
+                % (bool(use_moe), bool(other_flag), weight, hidden_size))
+        if other_rr.state in ('invalid', 'unreadable'):
+            raise ResolutionError(E_INVALID,
+                'completion record is %s for %s: %s; refusing to fall back'
+                % (other_rr.state, other_path, other_rr.reason))
+    if ref_present:
         raise ResolutionError(E_INVALID,
             'target %s has a committed generation reference but no completion record '
-            '(intermediate or unpublished output); refusing legacy fallback' % weight_path)
+            '(intermediate or unpublished output); refusing legacy fallback' % ref_present[0])
     if not allow_legacy:
         raise ResolutionError(E_MISSING,
             'no completion record for %s (intermediate or unrecorded output); pass --allow-legacy '
-            'only for an explicit historical weight' % weight_path)
-    if not os.path.exists(weight_path):
-        raise ResolutionError(E_MISSING, 'required weight missing: %s' % weight_path)
+            'only for an explicit historical weight' % absent_paths[0][1])
+    if _is_chat_target(stage, weight):
+        raise ResolutionError(E_MISSING,
+            'weight %r is unrecorded (legacy); it cannot be treated as a chat-ready full_sft. '
+            'A verified generation requires a completion record.' % weight)
+    if expected_digest is None:
+        legacy_target = next((item[1] for item in absent_paths if os.path.exists(item[1])),
+                             absent_paths[0][1])
+        raise ResolutionError(E_INVALID,
+            'unrecorded legacy weight %s requires an independently supplied expected sha256 digest'
+            % legacy_target)
+    chosen = None
+    if use_moe is not None:
+        chosen = next((item for item in absent_paths if item[0] == bool(use_moe)), None)
+    else:
+        chosen = next((item for item in absent_paths if item[0] is False and os.path.exists(item[1])), None)
+        if chosen is None:
+            chosen = next((item for item in absent_paths if os.path.exists(item[1])), None)
+    if chosen is None or not os.path.exists(chosen[1]):
+        raise ResolutionError(E_MISSING,
+            'required weight missing: %s' % (absent_paths[0][1] if absent_paths else weight))
+    _flag, weight_path, resume_path = chosen
+    try:
+        actual = tu.sha256_file(weight_path).lower()
+    except OSError as exc:
+        raise ResolutionError(E_MISSING, 'required weight unreadable: %s (%s)' % (weight_path, exc))
+    if actual != expected_digest:
+        raise ResolutionError(E_MIXED,
+            'legacy weight digest mismatch: expected %s != actual %s; refusing'
+            % (expected_digest, actual))
     return Resolved(True, 'legacy', weight_path, resume_path, None, None,
-                    'legacy unrecorded weight (explicit)')
+                    'legacy unrecorded weight (explicit, digest verified)',
+                    legacy_sha256=actual)
 
 
 def validate_run_meta(run_meta, source='run_meta'):
@@ -369,6 +483,56 @@ def format_pretrain_input(tokenizer, text):
     return bos + text
 
 
+def resolve_context_limit(tokenizer, model=None, max_position_embeddings=None):
+    """Context limit from an explicit value, else the loaded model config, else a sensible
+    tokenizer limit. Unknown/huge sentinel limits fall back to the documented 32768."""
+    lim = max_position_embeddings
+    if lim is None and model is not None:
+        lim = getattr(getattr(model, 'config', None), 'max_position_embeddings', None)
+    if lim is None:
+        lim = getattr(tokenizer, 'model_max_length', None)
+    if isinstance(lim, bool) or not isinstance(lim, int) or lim <= 0 or lim >= 10**12:
+        lim = 32768
+    return int(lim)
+
+
+def prepare_generation_inputs(tokenizer, text, max_new_tokens, *, model=None,
+                              max_position_embeddings=None, device=None):
+    """Tokenize a runtime prompt and validate the prompt + generation budget against the
+    context limit. Refuses silently truncated prompts or a non-positive budget (E_DIMS)."""
+    if not isinstance(text, str) or not text:
+        raise ResolutionError(E_DIMS, 'prompt text must be a non-empty string')
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens <= 0:
+        raise ResolutionError(E_DIMS,
+            'max_new_tokens must be a positive integer, got %r' % (max_new_tokens,))
+    limit = resolve_context_limit(tokenizer, model=model,
+                                  max_position_embeddings=max_position_embeddings)
+    enc = tokenizer(text, return_tensors='pt', truncation=False)
+    if enc is None or 'input_ids' not in enc:
+        raise ResolutionError(E_DIMS, 'tokenizer did not return input_ids for the prompt')
+    ids = enc['input_ids']
+    if not torch.is_tensor(ids) or ids.dim() != 2 or ids.shape[0] != 1:
+        raise ResolutionError(E_DIMS, 'unexpected tokenized prompt shape: %r'
+                              % (tuple(ids.shape) if torch.is_tensor(ids) else type(ids).__name__,))
+    prompt_len = int(ids.shape[1])
+    if prompt_len <= 0:
+        raise ResolutionError(E_DIMS, 'tokenized prompt is empty')
+    if prompt_len > limit:
+        raise ResolutionError(E_DIMS,
+            'prompt length %d exceeds context limit %d; refusing silent truncation'
+            % (prompt_len, limit))
+    if prompt_len + max_new_tokens > limit:
+        raise ResolutionError(E_DIMS,
+            'prompt length %d + max_new_tokens %d exceeds context limit %d; refusing silent '
+            'truncation of required content' % (prompt_len, max_new_tokens, limit))
+    if device is not None:
+        try:
+            enc = enc.to(device)
+        except AttributeError:
+            enc = type(enc)({k: v.to(device) for k, v in enc.items()})
+    return enc
+
+
 def _validate_state_dict(state, model):
     if not isinstance(state, dict) or not state:
         raise ResolutionError(E_DIMS, 'weight payload is not a non-empty tensor dict')
@@ -383,20 +547,23 @@ def _validate_state_dict(state, model):
 
 
 def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
-                         hidden_size=None, use_moe=False, expected_stage=None,
+                         hidden_size=None, use_moe=None, expected_stage=None,
                          allow_legacy=False, strict=True, inference_rope_scaling=False,
                          require_full_sft_for_chat=True, num_hidden_layers=None,
-                         num_attention_heads=None, num_key_value_heads=None):
+                         num_attention_heads=None, num_key_value_heads=None,
+                         expected_sha256=None, expected_legacy_sha256=None):
     """Resolve a verified generation once, derive config from its record, strict-load on CPU
     with weights_only=True, validate against the tokenizer, then move to the device. The optional
-    *_layers/*_heads overrides apply ONLY to an explicit legacy (unrecorded) weight; a verified
-    record's dimensions always win."""
+    *_layers/*_heads overrides must agree with a verified record and apply to an explicit legacy
+    (unrecorded, digest-pinned) weight. Unverified chat targets are always rejected."""
     if tokenizer_path is None:
         tokenizer_path = os.path.join(_ROOT, 'model')
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     now_identity = tu.tokenizer_identity(tokenizer)
     resolved = resolve_native(save_dir, weight, hidden_size=hidden_size, use_moe=use_moe,
-                              expected_stage=expected_stage, allow_legacy=allow_legacy)
+                              expected_stage=expected_stage, allow_legacy=allow_legacy,
+                              expected_sha256=expected_sha256,
+                              expected_legacy_sha256=expected_legacy_sha256)
     if resolved.verified:
         selection = resolved.selection
         if selection is None:
@@ -437,7 +604,8 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
             hist['num_attention_heads'] = int(num_attention_heads)
         if num_key_value_heads is not None:
             hist['num_key_value_heads'] = int(num_key_value_heads)
-        hist['use_moe'] = bool(use_moe)
+        hist['use_moe'] = (bool(use_moe) if use_moe is not None
+                           else os.path.basename(resolved.weight_path).endswith('_moe.pth'))
         lm_config = WameedConfig(
             hidden_size=hist['hidden_size'], num_hidden_layers=hist['num_hidden_layers'],
             use_moe=hist['use_moe'], vocab_size=len(tokenizer),
@@ -445,7 +613,7 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
             num_key_value_heads=hist['num_key_value_heads'],
             inference_rope_scaling=inference_rope_scaling,
         )
-        if require_full_sft_for_chat and weight in ('full_sft', 'chat', 'reason'):
+        if require_full_sft_for_chat and _is_chat_target(expected_stage, weight):
             # legacy/unrecorded weights are not certified chat-ready
             raise ResolutionError(E_MISSING,
                 'weight %r is unrecorded (legacy); it cannot be treated as a chat-ready full_sft. '
@@ -458,7 +626,15 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
             raise ResolutionError(E_MIXED,
                 'certified generation changed after verification: %s' % exc.msg)
     else:
-        state = torch.load(resolved.weight_path, map_location='cpu', weights_only=True)
+        try:
+            state, actual = tu._load_legacy_pinned(
+                resolved.weight_path, expected_sha256=resolved.legacy_sha256, label='weight')
+        except tu.ResumeError as exc:
+            raise ResolutionError(E_MIXED,
+                'legacy weight could not be pinned to its verified digest: %s' % exc.msg)
+        if actual != resolved.legacy_sha256:
+            raise ResolutionError(E_MIXED,
+                'legacy weight changed after digest verification: %s' % resolved.weight_path)
     _validate_state_dict(state, model)
     model.load_state_dict(state, strict=strict)
     del state
@@ -477,8 +653,8 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
         'tokenizer_path': tokenizer_path, 'tokenizer_identity_sha256': now_identity,
         'vocab_size_used': lm_config.vocab_size, 'special': special,
         'chat_stop_ids': special['chat_stop'], 'raw_stop_ids': special['raw_stop'],
+        'weight_sha256': selection.weight_sha256 if resolved.verified else resolved.legacy_sha256,
     }
     if resolved.verified:
         info['selection'] = selection
-        info['weight_sha256'] = selection.weight_sha256
     return model, tokenizer, info

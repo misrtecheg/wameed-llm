@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStream
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from trainer.trainer_utils import safe_math_eval
+from trainer.runtime_resolution import prepare_generation_inputs
 
 st.set_page_config(page_title="Wameed-LLM", initial_sidebar_state="collapsed")
 
@@ -359,7 +360,9 @@ def main():
             template_kwargs["tools"] = tools
         new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
 
-        inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
+        inputs = prepare_generation_inputs(tokenizer, new_prompt,
+                                           st.session_state.max_new_tokens,
+                                           model=model, device=device)
 
         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
         generation_kwargs = {
@@ -400,7 +403,9 @@ def main():
             full_answer += "\n" + "\n".join(tool_results) + "\n"
             placeholder.markdown(process_assistant_content(full_answer, is_streaming=True), unsafe_allow_html=True)
             new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
-            inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
+            inputs = prepare_generation_inputs(tokenizer, new_prompt,
+                                               st.session_state.max_new_tokens,
+                                               model=model, device=device)
             streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
             generation_kwargs["input_ids"] = inputs.input_ids
             generation_kwargs["attention_mask"] = inputs.attention_mask

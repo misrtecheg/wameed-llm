@@ -13,8 +13,12 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
 from model.model_wameed import WameedConfig, WameedForCausalLM
 from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval
-from trainer.runtime_resolution import load_verified_native, format_chat_input, chat_stop_ids, cut_after_first_stop
+from trainer.runtime_resolution import (
+    load_verified_native, format_chat_input, chat_stop_ids, cut_after_first_stop,
+    prepare_generation_inputs, stage_for_task_mode)
 warnings.filterwarnings('ignore')
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 TOOLS = [
     {"type": "function", "function": {"name": "calculate_math", "description": "Calculate the result of a math expression, supporting add/subtract/multiply/divide, exponentiation, square root, etc. / حساب نتيجة تعبير رياضي مع دعم الجمع والطرح والضرب والقسمة والأس والجذر التربيعي", "parameters": {"type": "object", "properties": {"expression": {"type": "string", "description": "Math expression, e.g. 123+456, 2**10, sqrt(144) / تعبير رياضي مثل 123+456 و2**10 وsqrt(144)"}}, "required": ["expression"]}}},
@@ -58,11 +62,20 @@ TEST_CASES = [
 def init_model(args):
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         # Native path: resolve exactly one verified generation through the shared runtime module
-        # (record-derived dims, weights_only CPU strict load before the device move).
+        # (record-derived dims, weights_only CPU strict load before the device move); unverified
+        # chat models are refused even with legacy opt-in.
+        stage = stage_for_task_mode(getattr(args, 'task_mode', 'chat'), args.weight)
+        use_moe = getattr(args, 'use_moe', None)
         model, tokenizer, _info = load_verified_native(
             args.save_dir, args.weight, device=args.device,
-            tokenizer_path=args.load_from, hidden_size=args.hidden_size,
-            use_moe=bool(args.use_moe), allow_legacy=True)
+            tokenizer_path=args.load_from, hidden_size=getattr(args, 'hidden_size', None),
+            use_moe=(None if use_moe is None else bool(use_moe)),
+            expected_stage=stage,
+            allow_legacy=bool(getattr(args, 'allow_legacy', 0)),
+            expected_legacy_sha256=(getattr(args, 'expected_legacy_sha256', '') or None),
+            num_hidden_layers=getattr(args, 'num_hidden_layers', None),
+            num_attention_heads=getattr(args, 'num_attention_heads', None),
+            num_key_value_heads=getattr(args, 'num_key_value_heads', None))
     else:
         tokenizer = AutoTokenizer.from_pretrained(args.load_from)
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
@@ -120,7 +133,8 @@ def generate(model, tokenizer, messages, tools, args):
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
     input_text = format_chat_input(tokenizer, messages, tools=tools, open_thinking=False)
     stop = chat_stop_ids(tokenizer)
-    inputs = tokenizer(input_text, return_tensors="pt", truncation=True).to(args.device)
+    inputs = prepare_generation_inputs(tokenizer, input_text, args.max_new_tokens,
+                                       model=model, device=args.device)
     st = time.time()
     print('🧠: ', end='')
     generated_ids = model.generate(
@@ -206,15 +220,20 @@ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="Wameed-LLM ToolCall evaluation / تقييم استدعاء الأدوات في Wameed-LLM")
     parser.add_argument('--backend', default='local', choices=['local', 'api'], type=str, help="Inference backend (local=local model, api=OpenAI-compatible endpoint) / خلفية الاستدلال (local=نموذج محلي، api=واجهة متوافقة مع OpenAI)")
-    parser.add_argument('--load_from', default='../model', type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
-    parser.add_argument('--save_dir', default='../out', type=str, help="Model weights directory / مجلد أوزان النموذج")
+    parser.add_argument('--load_from', default=os.path.join(_REPO_ROOT, 'model'), type=str, help="Model load path (model=native torch weights, other paths=transformers format) / مسار تحميل النموذج (model=أوزان torch الأصلية، المسارات الأخرى=صيغة transformers)")
+    parser.add_argument('--save_dir', default=os.path.join(_REPO_ROOT, 'out'), type=str, help="Model weights directory / مجلد أوزان النموذج")
     parser.add_argument('--weight', default='full_sft', type=str, help="Weight name prefix (pretrain, full_sft, rlhf, reason, ppo_actor, grpo, spo) / بادئة اسم الوزن (pretrain، full_sft، rlhf، reason، ppo_actor، grpo، spo)")
-    parser.add_argument('--hidden_size', default=768, type=int, help="Hidden layer dimension / بُعد الطبقة المخفية")
-    parser.add_argument('--num_hidden_layers', default=8, type=int, help="Number of hidden layers / عدد الطبقات المخفية")
-    parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes) / استخدام بنية MoE (0=لا، 1=نعم)")
+    parser.add_argument('--hidden_size', default=None, type=int, help="Hidden layer dimension (omit to discover the single certified generation) / بُعد الطبقة المخفية (اتركه لاكتشاف الجيل الموثق الوحيد)")
+    parser.add_argument('--num_hidden_layers', default=None, type=int, help="Number of hidden layers (omit to use the certified record) / عدد الطبقات المخفية (اتركه لاستخدام السجل الموثق)")
+    parser.add_argument('--num_attention_heads', default=None, type=int, help="Number of attention heads (optional check against record) / عدد رؤوس الانتباه (فحص اختياري مقابل السجل)")
+    parser.add_argument('--num_key_value_heads', default=None, type=int, help="Number of key/value heads (optional check against record) / عدد رؤوس المفتاح/القيمة (فحص اختياري)")
+    parser.add_argument('--use_moe', default=None, type=int, choices=[0, 1], help="Use MoE architecture (0=no, 1=yes; omit to discover) / استخدام بنية MoE (0=لا، 1=نعم؛ اتركه للاكتشاف)")
+    parser.add_argument('--task_mode', '--task-mode', dest='task_mode', default='chat', choices=['chat'], type=str, help="Explicit task mode (tool calling is chat-only and requires a certified full_sft record) / وضع المهمة الصريح (استدعاء الأدوات للمحادثة فقط ويتطلب سجل full_sft موثقًا)")
+    parser.add_argument('--allow_legacy', '--allow-legacy', dest='allow_legacy', nargs='?', const=1, default=0, type=int, choices=[0, 1], help="Explicit opt-in for historical RAW weights (unverified chat is still refused) / موافقة صريحة للأوزان الخام التاريخية (المحادثة غير الموثقة تبقى مرفوضة)")
+    parser.add_argument('--expected_legacy_sha256', '--legacy_sha256', '--expected-legacy-sha256', '--legacy-sha256', dest='expected_legacy_sha256', default='', type=str, help="Independently supplied sha256 digest of a historical RAW weight / بصمة sha256 مستقلة لوزن خام تاريخي")
     parser.add_argument('--max_new_tokens', default=512, type=int, help="Maximum generation length / أقصى طول للتوليد")
     parser.add_argument('--temperature', default=0.9, type=float, help="Generation temperature, controls randomness (0-1, higher=more random) / حرارة التوليد، تتحكم في العشوائية (0-1، الأعلى أكثر عشوائية)")
     parser.add_argument('--top_p', default=0.9, type=float, help="nucleus sampling threshold (0-1) / عتبة أخذ العينات nucleus (0-1)")
@@ -224,7 +243,11 @@ def main():
     parser.add_argument('--api_key', default='sk-123', type=str, help="api_key of the OpenAI-compatible endpoint / مفتاح api_key للواجهة المتوافقة مع OpenAI")
     parser.add_argument('--api_model', default='wameed', type=str, help="Model name used in API requests / اسم النموذج المستخدم في طلبات API")
     parser.add_argument('--stream', default=1, type=int, help="Stream output in API mode (0=no, 1=yes) / البث في وضع API (0=لا، 1=نعم)")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     model = tokenizer = client = None
     if args.backend == 'local': model, tokenizer = init_model(args)
