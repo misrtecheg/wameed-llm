@@ -147,7 +147,7 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 
         resume_tmp = resume_path + '.tmp'
         torch.save(resume_data, resume_tmp)
-        os.replace(resume_tmp, resume_path)
+        _replace_with_retry(resume_tmp, resume_path)
         del state_dict, resume_data
         torch.cuda.empty_cache()
     else:  # Load mode / وضع التحميل
@@ -511,7 +511,7 @@ def _atomic_copy(src, dst):
     with open(src, 'rb') as fi, open(tmp, 'wb') as fo:
         shutil.copyfileobj(fi, fo)
         _fsync_write_handle(fo)
-    os.replace(tmp, dst)
+    _replace_with_retry(tmp, dst)
     return dst
 
 
@@ -702,7 +702,7 @@ def atomic_torch_save(obj, path):
         os.makedirs(d, exist_ok=True)
     tmp = path + '.tmp'
     torch.save(obj, tmp)
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
     return path
 
 
@@ -1356,6 +1356,29 @@ def _lock_path(base_path):
     return base_path + '.wlock'
 
 
+def _replace_with_retry(tmp, path, attempts=50):
+    """os.replace with bounded retries for transient Windows sharing violations.
+
+    Windows can briefly deny renaming over a destination that is open for reading (for
+    example by an indexer or scanner). Retry only transient access/sharing errors on
+    Windows; other errors and persistent denial propagate unchanged.
+    """
+    last = None
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            transient = os.name == 'nt' and (
+                isinstance(exc, PermissionError)
+                or getattr(exc, 'winerror', None) in (5, 32, 33))
+            if not transient:
+                raise
+            last = exc
+            time.sleep(min(0.005 * (attempt + 1), 0.05))
+    raise last
+
+
 def write_atomic_text(path, text):
     tmp = path + '.tmp'
     d = os.path.dirname(os.path.abspath(path))
@@ -1365,7 +1388,7 @@ def write_atomic_text(path, text):
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
     return path
 
 

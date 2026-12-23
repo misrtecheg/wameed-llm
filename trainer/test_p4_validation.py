@@ -889,6 +889,42 @@ class P4ValidationUnitTests(unittest.TestCase):
         self.assertEqual(len([r for r in metric_rows(rdir) if r.get('event') == 'validation']), 1)
         self.assertIsNone(s2.status['validation_loss'])
 
+    def test_atomic_text_replace_retries_transient_windows_sharing_errors(self):
+        if os.name != 'nt':
+            self.skipTest('Windows sharing-violation retry is Windows-specific')
+        path = self._path('ref.json')
+        real_replace = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) <= 2:
+                raise PermissionError(13, 'Access is denied', dst, 5)
+            return real_replace(src, dst)
+
+        os.replace = flaky
+        try:
+            tu.write_atomic_text(path, '{"ok": true}')
+        finally:
+            os.replace = real_replace
+        self.assertEqual(len(calls), 3)
+        with open(path, encoding='utf-8') as fh:
+            self.assertEqual(fh.read(), '{"ok": true}')
+        # Non-transient failures still propagate immediately.
+        calls2 = []
+
+        def hard(src, dst):
+            calls2.append(dst)
+            raise FileNotFoundError(2, 'missing', dst)
+
+        os.replace = hard
+        try:
+            with self.assertRaises(FileNotFoundError):
+                tu.write_atomic_text(self._path('ref2.json'), '{}')
+        finally:
+            os.replace = real_replace
+        self.assertEqual(len(calls2), 1)
+
     def test_cli_start_rejects_invalid_validation_before_writes(self):
         data = self._path('data.jsonl')
         with open(data, 'w', encoding='utf-8') as fh:
