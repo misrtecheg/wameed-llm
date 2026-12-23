@@ -1241,6 +1241,11 @@ class ManagedSession:
         self.status['pending_request'] = None
         self.status['pending_requests'] = []
         self._flush(force=True, derived=True)
+        if self._acquired:
+            # Readiness is established by real writer ownership plus persisted running
+            # state; record it durably even if the submitting CLI already timed out.
+            self._settle_own_restart('applied', '', ready=True,
+                                     outcome='ready', state='running')
         return self.status
 
     def set_validation_status(self, status_text, loss=None):
@@ -1426,6 +1431,49 @@ class ManagedSession:
             target = req.get('target_attempt') if isinstance(req, dict) else None
             write_ack(self.run_dir, stem, cmd, target or self.attempt_id, status, reason)
             settled.append(stem)
+        return settled
+
+    def _settle_own_restart(self, status, reason='', **fields):
+        """Persist the lifecycle outcome of an explicit restart reserved for this attempt.
+
+        Called only while this session owns the real writer lock, at the lifecycle event
+        (readiness, completion, failure) that establishes the startup result, so the
+        outcome stays durable even when the submitting CLI has already timed out.  The
+        settlement is once-only: a later stop, failure or attempt never rewrites a
+        terminal acknowledgement, and current run state stays separate from it.
+        حجز إعادة التشغيل الصريح يُسوّى مرة واحدة عند حدث دورة الحياة الفعلي
+        """
+        acks_dir = self.layout['acks_dir']
+        try:
+            names = sorted(os.listdir(acks_dir))
+        except OSError:
+            return []
+        fields = dict(fields)
+        fields.setdefault('state', self.state)
+        fields.setdefault('pid', os.getpid())
+        fields.setdefault('resumed', True)
+        settled = []
+        for name in names:
+            if not name.endswith('.json') or name.endswith('.tmp'):
+                continue
+            stem = name[:-5]
+            if not REQ_ID_RE.match(stem):
+                continue
+            ack = read_json(os.path.join(acks_dir, name))
+            if not isinstance(ack, dict):
+                continue
+            if ack.get('status') in TERMINAL_ACK_STATUSES:
+                continue
+            if ack.get('operation') != RESTART_OPERATION:
+                continue
+            if ack.get('target_attempt') != self.attempt_id:
+                continue
+            if ack.get('run_id') not in (None, self.run_id):
+                continue
+            result = settle_restart_request(
+                self.run_dir, stem, self.attempt_id, status, reason, **fields)
+            if isinstance(result, dict):
+                settled.append(result)
         return settled
 
     def _reject(self, req, reason):
@@ -1724,6 +1772,9 @@ class ManagedSession:
             self._flush(force=True, derived=True)
             self._settle_unread_requests_locked(
                 'plan completed before request was processed')
+            if self._acquired:
+                self._settle_own_restart('applied', '', ready=True,
+                                         outcome='completed', state='completed')
         self.release()
         for req in saves:
             write_ack(self.run_dir, req['request_id'], 'save', self.attempt_id, 'applied', '')
@@ -1732,6 +1783,7 @@ class ManagedSession:
                       'rejected', reason)
 
     def finish_stopped(self):
+        startup_pending = self._acquired and self.state == 'starting'
         self._suspend_paused_clock()
         self.state = 'stopped'
         self.status.update({'state': 'stopped', 'published_completion': False,
@@ -1744,6 +1796,9 @@ class ManagedSession:
             self._flush(force=True, derived=True)
             self._settle_unread_requests_locked(
                 'run stopped before request was processed')
+            if startup_pending:
+                self._settle_own_restart('error', 'attempt stopped before becoming ready',
+                                         ready=False, outcome='stopped', state='stopped')
         self.release()
         self._write_deferred_stop_acks()
 
@@ -1753,6 +1808,7 @@ class ManagedSession:
             # write nothing into the run directory.
             return
         reason = '%s: %s' % (type(exc).__name__, exc)
+        startup_pending = self._acquired and self.state == 'starting'
         if self.state == 'failed' and self.status.get('error'):
             # Preserve the original failure (e.g. the underlying save error) instead of
             # replacing it with a generic follow-up wrapper.
@@ -1769,6 +1825,9 @@ class ManagedSession:
             self._flush(force=True, derived=True)
             self._settle_unread_requests_locked(
                 'attempt failed before request was processed: %s' % reason, status='error')
+            if startup_pending:
+                self._settle_own_restart('error', reason, ready=False,
+                                         outcome='failed', state='failed')
         self.release()
         for req_id, req in pending:
             write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'error', reason)

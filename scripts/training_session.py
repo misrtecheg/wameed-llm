@@ -860,7 +860,23 @@ def cmd_resume(args):
                 sm.reserve_restart_request(
                     rdir, args.run_id, request_id, attempt_id,
                     previous_attempt=previous_attempt, deadline=deadline)
-            proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=True)
+            try:
+                proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=True)
+            except Exception as exc:
+                if not request_id:
+                    raise
+                # spawn_trainer raises only before a child process exists (log/prepare or
+                # Popen failure): persist a definitive pre-launch error for the original
+                # request id and attempt; no retry re-executes or starts a worker.
+                reason = ('restart launch failed before any child process started: %s: %s'
+                          % (type(exc).__name__, exc))
+                settled = sm.settle_restart_request(
+                    rdir, request_id, attempt_id, 'error', reason,
+                    ready=False, outcome='launch_failed', state=state,
+                    pid=None, resumed=True)
+                if isinstance(settled, dict):
+                    return _emit_ack(settled)
+                raise
             outcome = sm.attempt_start_outcome(rdir, attempt_id, proc=proc, deadline=deadline)
             if request_id:
                 _settle_restart_from_outcome(
