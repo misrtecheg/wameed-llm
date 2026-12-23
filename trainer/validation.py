@@ -119,26 +119,49 @@ class DeterministicSFTDataset:
     def __init__(self, jsonl_path, tokenizer, max_length=1024):
         from dataset.lm_dataset import SFTDataset
         self._inner = SFTDataset(jsonl_path, tokenizer, max_length=max_length)
-        self._inner.chat_end_token = ('<|im_end|>' if self._inner.instruction_format
-                                      else tokenizer.eos_token)
-        self._inner.eos_id = tokenizer(f'{self._inner.chat_end_token}\n',
-                                       add_special_tokens=False).input_ids
+        self._chat_end_id = tokenizer('<|im_end|>\n', add_special_tokens=False).input_ids
         self.max_length = max_length
 
     def __len__(self):
         return len(self._inner)
 
+    def _assistant_labels(self, ids, end_seq):
+        """Label assistant targets on the unpadded prompt only.
+
+        Boundaries come from positions in the real prompt, never from token ids, so
+        padding (whose id equals the eos id) can never become a target and a genuine
+        end token immediately before padding is retained. Returns a max_length list.
+        """
+        labels = [-100] * self.max_length
+        bos = self._inner.bos_id
+        elen = len(end_seq)
+        i = 0
+        while i < len(ids):
+            if ids[i:i + len(bos)] == bos:
+                start = i + len(bos)
+                end = start
+                while end < len(ids) and not (elen and ids[end:end + elen] == end_seq):
+                    end += 1
+                stop = min(end + elen, len(ids)) if end < len(ids) else len(ids)
+                for j in range(start, min(stop, self.max_length)):
+                    labels[j] = ids[j]
+                i = stop if end < len(ids) else len(ids)
+            else:
+                i += 1
+        return labels
+
     def __getitem__(self, index):
         inner = self._inner
         sample = inner.samples[index]
-        if inner.instruction_format:
-            conversations = sample['conversations']
-        else:
-            conversations = sample['conversations']
+        conversations = sample['conversations']
         prompt = inner.create_chat_prompt(conversations, remove_empty_think=True)
-        input_ids = inner.tokenizer(prompt).input_ids[:self.max_length]
-        input_ids += [inner.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
-        labels = inner.generate_labels(input_ids)
+        ids = inner.tokenizer(prompt).input_ids[:self.max_length]
+        end_seq = self._chat_end_id
+        if end_seq and not any(ids[j:j + len(end_seq)] == end_seq
+                               for j in range(len(ids))):
+            end_seq = inner.eos_id
+        labels = self._assistant_labels(ids, end_seq)
+        input_ids = list(ids) + [inner.tokenizer.pad_token_id] * (self.max_length - len(ids))
         return (torch.tensor(input_ids, dtype=torch.long),
                 torch.tensor(labels, dtype=torch.long))
 

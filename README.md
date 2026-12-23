@@ -397,6 +397,42 @@ python train_full_sft.py --from_resume 1
 
 </details>
 
+<details>
+<summary>📋 Managed sessions, safe stop/resume and optional validation / الجلسات المُدارة والإيقاف الآمن والاستئناف والتحقق الاختياري</summary>
+
+**English**
+- Supported scope: local managed `pretrain` and `full_sft` runs only; managed multi-rank distributed runs and other trainers are not supported. Run from the repository root with the venv Python.
+- Copyable PowerShell commands (tested syntax):
+
+```powershell
+venv\Scripts\python.exe scripts\training_session.py start --runs-root runs --stage pretrain --run-id demo-pre --data-path dataset\pretrain_real_arabic.jsonl
+venv\Scripts\python.exe scripts\training_session.py watch demo-pre --runs-root runs
+venv\Scripts\python.exe scripts\training_session.py pause demo-pre --runs-root runs
+venv\Scripts\python.exe scripts\training_session.py resume demo-pre --runs-root runs
+venv\Scripts\python.exe scripts\training_session.py save demo-pre --runs-root runs
+venv\Scripts\python.exe scripts\training_session.py stop demo-pre --runs-root runs
+venv\Scripts\python.exe scripts\training_session.py status demo-pre --runs-root runs
+venv\Scripts\python.exe scripts\training_session.py start --runs-root runs --stage full_sft --run-id demo-sft --base-run demo-pre --data-path dataset\sft_real_arabic.jsonl
+# Optional independent validation file (not the training file or dataset/eval_understanding.jsonl):
+venv\Scripts\python.exe scripts\training_session.py start --runs-root runs --stage pretrain --run-id demo-val --data-path dataset\pretrain_real_arabic.jsonl --val-data-path dataset\my_independent_val.jsonl --eval-interval 500
+```
+
+- States and transitions: `running` ↔ `paused`, and `running`/`paused` → `stopped`/`completed`, plus `failed` and `interrupted`. Save, pause and stop requests are cooperative and confirmed at safe accumulation boundaries; a request at batch 3 of a four-batch group waits for batch 4 or the final partial batch.
+- Paused versus stopped: a paused run keeps its process, writer lock, memory and GPU allocated while waiting at the boundary, and `resume` continues that live process in memory. A stopped or interrupted run has no live writer and releases memory, GPU and the writer lock; `resume` starts a fresh process only on explicit command from the last verified committed generation, validates run identity, generation, bindings, data, tokenizer, validation identity, optimizer, scaler and RNG, and continues at the next unprocessed batch.
+- Recovery limits: a completed run refuses resume, a second live writer is refused, and `status.json` is not checkpoint authority; a generation committed just before a status update is reconciled on restart. On a failed save the run is marked `failed` and the previous verified generation stays authoritative; fix the cause, then resume explicitly. Abandoned work is never reported as durable progress, and automatic rollback is refused.
+- Optional validation: validation is never split automatically from training data, and the final `dataset/eval_understanding.jsonl` benchmark must not be used for tuning. Reject the training file itself, identical content, known held-out test inputs and exact overlap; overlap checks only compare exact normalized text/instruction/response/turn matches, so paraphrases and cross-file duplicates outside the compared files are not detected. Validation data identity and settings are frozen and must stay consistent across restart. Evaluations run at safe boundaries per `--eval-interval` (0 means final only) and always at the final boundary, using deterministic preprocessing, eval mode and no gradients.
+- Loss definitions: total causal cross-entropy is summed over shifted targets and divided by the count of valid shifted targets excluding `-100`; genuine end tokens are preserved even when padding shares their ID (masking uses label positions), SFT measures assistant targets only, and MoE auxiliary loss stays separate. Zero valid targets raise an explicit error. Training loss is the optimizer objective on training batches; validation loss is the independent held-out metric. Without `--val-data-path`, validation is reported unavailable and no validation curve is fabricated; `metrics.jsonl` records validation points only when an evaluation actually ran.
+
+**العربية**
+- النطاق المدعوم: تشغيلا `pretrain` و`full_sft` المحليان المُداران فقط؛ التشغيل الموزّع متعدد الرتب والمدربات الأخرى غير مدعومة. نفّذ من جذر المستودع باستخدام بايثون البيئة الافتراضية.
+- الحالات والانتقالات: `running` ↔ `paused` ثم `stopped`/`completed`، إضافة إلى `failed` و`interrupted`. طلبات الحفظ والإيقاف المؤقت والإيقاف نهائية تعاونية وتُثبَّت عند حدود التجميع الآمنة؛ فالطلب عند الدفعة 3 من مجموعة من أربع دفعات ينتظر الدفعة 4 أو الدفعة الأخيرة الجزئية.
+- الإيقاف المؤقت مقابل النهائي: التشغيل المؤقت يبقي العملية وقفل الكاتب والذاكرة وبطاقة الرسومات محجوزة أثناء الانتظار عند الحد، ويستأنف `resume` العملية الحية في الذاكرة. التشغيل النهائي أو المنقطع لا يبقي كاتبًا حيًا ويحرّر الذاكرة وبطاقة الرسومات وقفل الكاتب؛ ويبدأ `resume` عملية جديدة عند الطلب الصريح فقط من آخر جيل موثّق ومُلتزم، بعد التحقق من هوية التشغيل والجيل والارتباطات والبيانات والمجزّئ وهوية التحقق والمُحسِّن والمُقايِس وحالة العشوائية، ثم يكمل من الدفعة التالية غير المعالَجة.
+- حدود الاسترداد: التشغيل المكتمل يرفض الاستئناف، ويُرفض الكاتب الحي الثاني، و`status.json` ليس مرجعية نقطة التوقف؛ ويُسوّى الجيل الملتزم قبل تحديث الحالة عند إعادة التشغيل. عند فشل الحفظ تُعلَّم الجلسة `failed` ويبقى الجيل الموثّق السابق مرجعًا؛ أصلح السبب ثم استأنف صراحةً. لا يُعرض العمل المهجور تقدمًا دائمًا، ويُرفض التراجع التلقائي.
+- التحقق الاختياري: لا يُقسَّم التدريب تلقائيًا، ولا يُستخدم معيار `dataset/eval_understanding.jsonl` النهائي للضبط. يُرفض ملف التدريب نفسه والمحتوى المطابق ومدخلات الاختبار المحجوزة والتداخل التام؛ فحص التداخل يقارن التطابق التام بعد تطبيع النص/التعليمة/الرد/الدور فقط، لذا لا تُكتشف إعادة الصياغة والتكرارات خارج الملفات المقارنة. تُجمَّد هوية بيانات التحقق وإعداداته ويجب ثباتها عبر إعادة التشغيل. تُنفَّذ التقييمات عند الحدود الآمنة وفق `--eval-interval` (القيمة 0 تعني النهاية فقط) ودائمًا عند الحد النهائي، بمعالجة حتمية ووضع تقييم ودون تدرجات.
+- تعريف الخسائر: تُجمع الخسارة السببية الإجمالية عبر الأهداف المُزاحة وتُقسم على عدد الأهداف المُزاحة الصالحة باستثناء `-100`؛ تُحفظ رموز النهاية الحقيقية حتى عند مشاركة الحشو لمعرّفها (التقنيع بالمواضع لا بالمعرّفات)، ويقيس SFT أهداف المساعد فقط، وتبقى خسارة MoE المساعدة منفصلة. الأهداف الصالحة الصفرية ترفع خطأً صريحًا. خسارة التدريب هي هدف المُحسِّن على دفعات التدريب، وخسارة التحقق مقياس مستقل محجوز. دون `--val-data-path` يُبلَّغ عن التحقق كغير متاح ولا يُختلق منحنى تحقق؛ ويسجّل `metrics.jsonl` نقاط التحقق فقط عند تنفيذ تقييم فعلي.
+
+</details>
+
 #### 2.1 Pretraining (required) / التدريب المسبق (مطلوب)
 
 ```bash

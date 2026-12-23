@@ -661,7 +661,6 @@ class ManagedSession:
         self._loss = None
         self._aux_loss = None
         self._lr = None
-        self._last_val = None
         self._validation_status = 'unavailable (no validation file)'
         self._start_epoch = 0
         self._start_step = 0
@@ -850,11 +849,15 @@ class ManagedSession:
 
     def set_validation_status(self, status_text, loss=None):
         self._validation_status = status_text
-        self._last_val = loss
         self.status['validation_status'] = status_text
         if loss is not None:
             self.status['validation_loss'] = float(loss)
         self._flush(force=True, derived=True)
+        if loss is not None:
+            # Record a validation point only when an evaluation actually ran; training
+            # rows never inherit a stale validation value as a fabricated curve.
+            self.append_metric({'event': 'validation', 'validation_loss': float(loss),
+                                'validation_status': status_text})
 
     # ---- per-batch progress (cheap in memory, throttled durable writes) ----
     def on_batch(self, epoch, step, epochs, iters, loss=None, aux_loss=None, lr=None,
@@ -898,8 +901,6 @@ class ManagedSession:
             'training_loss': self._loss, 'aux_loss': self._aux_loss, 'lr': self._lr,
             'active_elapsed_seconds': round(self.active_elapsed(), 3),
         }
-        if self._last_val is not None:
-            row['validation_loss'] = self._last_val
         if extra:
             row.update(extra)
         try:
@@ -944,7 +945,6 @@ class ManagedSession:
         self.status['state'] = 'failed'
         self.status['pending_request'] = None
         self.status['pending_requests'] = []
-        self._last_val = None
         self._flush(force=True, derived=True)
         return reason
 
