@@ -65,10 +65,14 @@ class P4ControlTests(unittest.TestCase):
         t.start()
         try:
             deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and s.state != 'paused':
+            ack = None
+            while time.monotonic() < deadline:
+                if s.state == 'paused':
+                    ack = self.ack('req-pause')
+                    if isinstance(ack, dict) and ack.get('status') == 'applied':
+                        break
                 time.sleep(0.01)
             self.assertEqual(s.state, 'paused')
-            ack = self.ack('req-pause')
             self.assertEqual(ack['status'], 'applied')
             self.assertEqual(ack['epoch'], 0)
             self.assertEqual(ack['batch'], 2)
@@ -119,16 +123,23 @@ class P4ControlTests(unittest.TestCase):
             s.act_on_boundary(0, 2, 2, 4, verify_fn=lambda: calls.append(1) or True)
         self.assertEqual(calls, [1])
         self.assertEqual(cm.exception.reason, 'stop requested')
+        # Applied stop is exposed only after finish_stopped releases writer ownership.
         stop_ack = self.ack('req-stop')
         save_ack = self.ack('req-save')
-        self.assertEqual(stop_ack['status'], 'applied')
-        self.assertEqual(stop_ack['batch'], 2)
+        self.assertEqual(stop_ack['status'], 'accepted')
+        self.assertNotEqual(stop_ack['status'], 'applied')
         self.assertEqual(save_ack['status'], 'applied')
         self.assertEqual(save_ack['save'], {'epoch': 0, 'batch': 2})
         self.assertEqual(s.state, 'stopped')
         st = sm.read_json(os.path.join(self.rdir, 'status.json'))
         self.assertEqual(st['state'], 'stopped')
         self.assertEqual(st['pending_requests'], [])
+        self.assertEqual(st['last_transition']['command'], 'stop')
+        self.assertEqual(st['last_transition']['attempt_id'], self.att)
+        s.finish_stopped()
+        stop_ack = self.ack('req-stop')
+        self.assertEqual(stop_ack['status'], 'applied')
+        self.assertEqual(stop_ack['batch'], 2)
 
     def test_last_batch_race_terminal_completion_beats_pending_pause(self):
         s = self.new_session()
@@ -211,13 +222,140 @@ class P4ControlTests(unittest.TestCase):
             s._wait_while_paused(0, 2, verify_fn=lambda: True)
         self.assertEqual(cm.exception.reason, 'stop while paused')
         ack = self.ack('req-stop')
-        self.assertEqual(ack['status'], 'applied')
-        self.assertEqual(ack.get('while'), 'paused')
-        self.assertEqual(ack['batch'], 2)
+        self.assertEqual(ack['status'], 'accepted')
+        self.assertNotEqual(ack['status'], 'applied')
         self.assertEqual(s.state, 'stopped')
         st = sm.read_json(os.path.join(self.rdir, 'status.json'))
         self.assertEqual(st['state'], 'stopped')
         self.assertFalse(st['published_completion'])
+        s.finish_stopped()
+        ack = self.ack('req-stop')
+        self.assertEqual(ack['status'], 'applied')
+        self.assertEqual(ack.get('while'), 'paused')
+        self.assertEqual(ack['batch'], 2)
+
+    def test_pause_and_resume_acks_follow_persisted_state(self):
+        s = self.new_session()
+        self.put('pause', 'req-pause')
+        s.poll_requests()
+        # Acceptance never carries applied before the boundary transition exists.
+        self.assertEqual(self.ack('req-pause')['status'], 'accepted')
+        observed = []
+        real_write_ack = sm.write_ack
+
+        def spy(run_dir, request_id, command, target_attempt, status, reason='', **fields):
+            if status == 'applied':
+                disk = sm.read_json(os.path.join(self.rdir, 'status.json'), {}) or {}
+                observed.append((request_id, command, s.state, disk.get('state'),
+                                 disk.get('attempt_id'), disk.get('last_transition')))
+            return real_write_ack(run_dir, request_id, command, target_attempt, status,
+                                  reason, **fields)
+
+        s._wait_while_paused = lambda *a, **k: 'resume'
+        sm.write_ack = spy
+        try:
+            self.assertEqual(s.act_on_boundary(0, 2, 2, 4, verify_fn=lambda: True), 'continue')
+        finally:
+            sm.write_ack = real_write_ack
+        self.assertEqual(len(observed), 1, observed)
+        _rid, cmd, mem, disk_state, disk_att, trans = observed[0]
+        self.assertEqual(cmd, 'pause')
+        self.assertEqual(mem, 'paused')
+        self.assertEqual(disk_state, 'paused')
+        self.assertEqual(disk_att, self.att)
+        self.assertEqual(trans['command'], 'pause')
+        self.assertEqual(trans['attempt_id'], self.att)
+
+        # Reverse in-memory transition: resume acknowledgement only after running is persisted.
+        s.state = 'paused'
+        s.status['state'] = 'paused'
+        s.status['paused_at'] = sm.utc_now_iso()
+        s._flush(force=True, derived=True)
+        self.put('resume', 'req-resume')
+        observed = []
+        sm.write_ack = spy
+        try:
+            self.assertEqual(sm.ManagedSession._wait_while_paused(
+                s, 0, 2, verify_fn=lambda: True), 'resume')
+        finally:
+            sm.write_ack = real_write_ack
+        self.assertEqual(len(observed), 1, observed)
+        _rid, cmd, mem, disk_state, disk_att, trans = observed[0]
+        self.assertEqual(cmd, 'resume')
+        self.assertEqual(mem, 'running')
+        self.assertEqual(disk_state, 'running')
+        self.assertEqual(trans['command'], 'resume')
+        self.assertEqual(trans['attempt_id'], self.att)
+
+    def test_stop_ack_waits_for_writer_release_and_immediate_restart_can_acquire(self):
+        s = self.new_session()
+        self.assertTrue(s.lock.acquire())
+        try:
+            self.put('stop', 'req-stop')
+            s.poll_requests()
+            with self.assertRaises(sm.StopTraining):
+                s.act_on_boundary(0, 2, 2, 4, verify_fn=lambda: True)
+            lock_path = os.path.join(self.rdir, 'writer.lock')
+            self.assertEqual(self.ack('req-stop')['status'], 'accepted')
+            self.assertFalse(sm.lock_probe(lock_path), 'lock must still be owned by the stopping writer')
+            s.finish_stopped()
+            self.assertEqual(self.ack('req-stop')['status'], 'applied')
+            self.assertTrue(sm.lock_probe(lock_path))
+            probe = sm.RunLock(lock_path)
+            self.assertTrue(probe.acquire())
+            probe.release()
+            writer = sm.read_json(os.path.join(self.rdir, 'writer.json'))
+            self.assertTrue(writer.get('released'))
+        finally:
+            s.release()
+
+    def test_failed_status_with_live_lock_is_never_ready(self):
+        lock_path = os.path.join(self.rdir, 'writer.lock')
+        held = sm.RunLock(lock_path)
+        self.assertTrue(held.acquire())
+        try:
+            sm.write_status(self.runs, self.rid, {
+                'schema': sm.STATUS_SCHEMA, 'run_id': self.rid, 'attempt_id': 'att-f',
+                'state': 'failed', 'error': 'boom'})
+            sm.atomic_write_json(os.path.join(self.rdir, 'writer.json'), {
+                'schema': 'wameed.writer.v1', 'run_id': self.rid,
+                'attempt_id': 'att-f', 'pid': os.getpid()})
+            outcome = sm.attempt_start_outcome(self.rdir, 'att-f', timeout=0.2)
+            self.assertEqual(outcome['outcome'], 'failed')
+            self.assertFalse(outcome['ready'])
+            self.assertIn('boom', outcome.get('error') or '')
+            ready, status = sm.wait_for_writer_ready(self.rdir, 'att-f', timeout=0.2)
+            self.assertFalse(ready)
+            self.assertEqual(status.get('state'), 'failed')
+        finally:
+            held.release()
+
+    def test_missing_writer_or_free_lock_never_proves_ready_but_fast_completion_does(self):
+        sm.write_status(self.runs, self.rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': self.rid, 'attempt_id': self.att,
+            'state': 'running'})
+        outcome = sm.attempt_start_outcome(self.rdir, self.att, timeout=0.15)
+        self.assertEqual(outcome['outcome'], 'unresolved')
+        self.assertFalse(outcome['ready'])
+        sm.atomic_write_json(os.path.join(self.rdir, 'writer.json'), {
+            'schema': 'wameed.writer.v1', 'run_id': self.rid,
+            'attempt_id': self.att, 'pid': os.getpid()})
+        outcome = sm.attempt_start_outcome(self.rdir, self.att, timeout=0.15)
+        self.assertEqual(outcome['outcome'], 'unresolved')
+        self.assertFalse(outcome['ready'])
+        sm.atomic_write_json(os.path.join(self.rdir, 'writer.json'), {
+            'schema': 'wameed.writer.v1', 'run_id': self.rid,
+            'attempt_id': self.att, 'pid': os.getpid(), 'released': True})
+        outcome = sm.attempt_start_outcome(self.rdir, self.att, timeout=0.15)
+        self.assertEqual(outcome['outcome'], 'unresolved')
+        self.assertFalse(outcome['ready'])
+        sm.write_status(self.runs, self.rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': self.rid, 'attempt_id': self.att,
+            'state': 'completed', 'published_completion': True})
+        outcome = sm.attempt_start_outcome(self.rdir, self.att, timeout=0.15)
+        self.assertEqual(outcome['outcome'], 'completed')
+        self.assertTrue(outcome['ready'])
+        self.assertTrue(outcome['success'])
 
     def test_first_ctrl_c_maps_to_cooperative_stop_request(self):
         s = self.new_session()

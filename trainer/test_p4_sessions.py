@@ -319,7 +319,7 @@ class P4SessionTests(unittest.TestCase):
     def test_cli_help_validation_errors_and_explicit_stage(self):
         p = self.cli('--help', timeout=60)
         self.assertEqual(p.returncode, 0)
-        for cmd in ('start', 'list', 'status', 'watch', 'save', 'pause', 'resume', 'stop'):
+        for cmd in ('start', 'list', 'status', 'watch', 'save', 'pause', 'resume', 'stop', 'result'):
             self.assertIn(cmd, p.stdout)
         empty = self.cli_json('list', '--runs-root', self.runs)
         self.assertEqual(empty, {'runs': []})
@@ -569,12 +569,13 @@ class P4SessionTests(unittest.TestCase):
         self.assertEqual(stopped['status'], 'applied', stopped)
         self.assertEqual(stopped['command'], 'stop')
         self.assertEqual(stopped['target_attempt'], attempt)
-        self.assertTrue(self.wait_for(
-            lambda: self.read_status('pre-ctl').get('state') == 'stopped' and
-            sm.lock_probe(os.path.join(rdir, 'writer.lock')), timeout=30),
-            self.read_status('pre-ctl'))
+        # Applied stop is returned only after the stopped status is persisted and the old
+        # writer has relinquished ownership; no caller-side polling is needed.
         final_status = self.read_status('pre-ctl')
         self.assertEqual(final_status['state'], 'stopped')
+        self.assertTrue(sm.lock_probe(os.path.join(rdir, 'writer.lock')))
+        writer = sm.read_json(os.path.join(rdir, 'writer.json'), {}) or {}
+        self.assertTrue(writer.get('released'))
         self.assertFalse(final_status['published_completion'])
         ok, reason, _rec = tu.verify_final_output(weight_path, expected_stage='pretrain',
                                                   expected_session_id='pre-ctl')
@@ -594,6 +595,185 @@ class P4SessionTests(unittest.TestCase):
         p = self.cli('pause', 'pre-ctl', '--runs-root', self.runs, '--timeout', '5', timeout=30)
         self.assertEqual(p.returncode, 2, p.stdout)
         self.children.remove(pid)
+
+    def test_cli_control_timeout_result_retrieval_and_idempotency(self):
+        rid, rdir, _run = sm.create_run(self.runs, {'stage': 'pretrain'}, run_id='ctl-timeout')
+        att = 'att-A'
+        sm.write_status(self.runs, rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': rid, 'stage': 'pretrain',
+            'state': 'running', 'attempt_id': att})
+        # Pending request with no worker: unresolved exits 13 with machine-readable evidence.
+        p = self.cli('save', rid, '--runs-root', self.runs, '--request-id', 'req-to',
+                     '--timeout', '0.25', timeout=30)
+        self.assertEqual(p.returncode, 13, p.stdout)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['status'], 'unresolved')
+        self.assertTrue(out['unresolved'])
+        self.assertEqual(out['request_id'], 'req-to')
+        self.assertEqual(out['command'], 'save')
+        self.assertEqual(out['attempt_id'], att)
+        self.assertEqual(out['target_attempt'], att)
+        self.assertEqual(out['ack_status'], 'pending')
+        self.assertIn('result', out['retrieve'])
+        req_dir = os.path.join(rdir, 'control', 'requests')
+        req_path = os.path.join(req_dir, 'req-to.json')
+        self.assertTrue(os.path.isfile(req_path))
+        self.assertIsNone(sm.read_ack(rdir, 'req-to'))
+
+        # A timeout does not cancel the queued request: a worker still accepts and applies it.
+        sess = sm.ManagedSession(rdir, rid, att, 'pretrain')
+        sess.status = sm.load_status(self.runs, rid)
+        sess.state = 'running'
+        sess.poll_requests()
+        self.assertEqual(sm.read_ack(rdir, 'req-to')['status'], 'accepted')
+
+        # Timeout after acceptance is unresolved too, and result never issues a second action.
+        p = self.cli('result', rid, 'req-to', '--runs-root', self.runs,
+                     '--timeout', '0.25', timeout=30)
+        self.assertEqual(p.returncode, 13, p.stdout)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['status'], 'unresolved')
+        self.assertEqual(out['ack_status'], 'accepted')
+        self.assertEqual(out['request_id'], 'req-to')
+        self.assertEqual(out['attempt_id'], att)
+        files = [n for n in os.listdir(req_dir) if n.startswith('req-to')]
+        self.assertEqual(files, ['req-to.json'])
+
+        # Eventual outcome is retrievable after the original CLI call timed out.
+        sess.apply_save_requests({'epoch': 0, 'batch': 2})
+        out = self.cli_json('result', rid, 'req-to', '--runs-root', self.runs,
+                            '--timeout', '5', timeout=30)
+        self.assertEqual(out['status'], 'applied')
+        self.assertEqual(out['save'], {'epoch': 0, 'batch': 2})
+
+        # Duplicate id stays idempotent even after the run stopped; conflict is refused.
+        stopped = sm.load_status(self.runs, rid)
+        stopped['state'] = 'stopped'
+        sm.write_status(self.runs, rid, stopped)
+        out = self.cli_json('save', rid, '--runs-root', self.runs,
+                            '--request-id', 'req-to', '--timeout', '5', timeout=30)
+        self.assertEqual(out['status'], 'applied')
+        self.assertEqual(out['request_id'], 'req-to')
+        self.assertEqual([n for n in os.listdir(req_dir) if n.startswith('req-to')],
+                         ['req-to.json'])
+        p = self.cli('stop', rid, '--runs-root', self.runs, '--request-id', 'req-to',
+                     '--timeout', '5', timeout=30)
+        self.assertEqual(p.returncode, 2, p.stdout)
+
+        # Result also works for a queued request with no acknowledgement yet.
+        sm.create_request(rdir, rid, 'save', att, request_id='req-queued')
+        p = self.cli('result', rid, 'req-queued', '--runs-root', self.runs,
+                     '--timeout', '0.25', timeout=30)
+        self.assertEqual(p.returncode, 13, p.stdout)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['ack_status'], 'pending')
+        self.assertEqual(out['request_id'], 'req-queued')
+        p = self.cli('result', rid, 'no-such', '--runs-root', self.runs,
+                     '--timeout', '1', timeout=30)
+        self.assertEqual(p.returncode, 2, p.stdout)
+
+    def test_cli_startup_unresolved_uses_distinct_exit_and_machine_payload(self):
+        data = os.path.join(self.tmp, 'train.jsonl')
+        write_pretrain_data(data, 4)
+        p = self.cli('start', '--runs-root', self.runs, '--stage', 'pretrain',
+                     '--run-id', 'start-to', '--data-path', data,
+                     '--tokenizer-json', TOK_JSON, '--tokenizer-path', TOK_PATH,
+                     '--hidden-size', '16', '--num-hidden-layers', '2',
+                     '--max-seq-len', '16', '--batch-size', '2', '--epochs', '1000',
+                     '--accumulation-steps', '2', '--save-interval', '1',
+                     '--log-interval', '1', '--device', 'cpu', '--dtype', 'float32',
+                     '--num-workers', '0', '--timeout', '0', timeout=120)
+        self.assertEqual(p.returncode, 13, p.stdout)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['status'], 'unresolved')
+        self.assertTrue(out['unresolved'])
+        self.assertFalse(out['ready'])
+        self.assertEqual(out['outcome'], 'unresolved')
+        self.assertTrue(out['attempt_id'])
+        self.assertIsNone(out['request_id'])
+        self.assertTrue(out['pid'])
+        self.children.append(out['pid'])
+        self.terminate_tree(out['pid'])
+        rdir = os.path.join(self.runs, 'start-to')
+        self.assertTrue(self.wait_for(
+            lambda: sm.lock_probe(os.path.join(rdir, 'writer.lock')), timeout=15))
+        st = self.read_status('start-to')
+        self.assertNotEqual(st.get('published_completion'), True)
+
+    def test_cli_immediate_handoff_after_pause_and_stop_success(self):
+        data = os.path.join(self.tmp, 'train.jsonl')
+        write_pretrain_data(data, 24)
+        start_args = [
+            'start', '--runs-root', self.runs, '--stage', 'pretrain', '--run-id', 'pre-handoff',
+            '--data-path', data, '--epochs', '10000', '--batch-size', '2',
+            '--hidden-size', '32', '--num-hidden-layers', '2', '--max-seq-len', '32',
+            '--accumulation-steps', '2', '--save-interval', '2', '--log-interval', '2',
+            '--device', 'cpu', '--dtype', 'float32', '--num-workers', '0', '--seed', '7',
+            '--tokenizer-json', TOK_JSON, '--tokenizer-path', TOK_PATH]
+        started = self.cli_json(*start_args, timeout=120)
+        self.assertTrue(started['ready'], started)
+        attempt1, pid1 = started['attempt_id'], started['pid']
+        self.children.append(pid1)
+        rdir = os.path.join(self.runs, 'pre-handoff')
+
+        # Pause applied is durable before the CLI returns; immediate resume works in memory.
+        paused = self.cli_json('pause', 'pre-handoff', '--runs-root', self.runs,
+                               '--request-id', 'hand-pause-1', '--timeout', '45', timeout=90)
+        self.assertEqual(paused['status'], 'applied', paused)
+        st = self.read_status('pre-handoff')
+        self.assertEqual(st['state'], 'paused')
+        self.assertEqual(st['attempt_id'], attempt1)
+        self.assertEqual(st['last_transition']['command'], 'pause')
+        resumed = self.cli_json('resume', 'pre-handoff', '--runs-root', self.runs,
+                                '--request-id', 'hand-resume-1', '--timeout', '45', timeout=90)
+        self.assertEqual(resumed['status'], 'applied', resumed)
+        self.assertEqual(resumed['target_attempt'], attempt1)
+        st = self.read_status('pre-handoff')
+        self.assertEqual(st['state'], 'running')
+        self.assertEqual(st['attempt_id'], attempt1)
+        self.assertEqual(st['last_transition']['command'], 'resume')
+
+        # Stop from running returns only after lock release; immediate explicit resume succeeds.
+        stopped = self.cli_json('stop', 'pre-handoff', '--runs-root', self.runs,
+                                '--request-id', 'hand-stop-1', '--timeout', '45', timeout=90)
+        self.assertEqual(stopped['status'], 'applied', stopped)
+        st = self.read_status('pre-handoff')
+        self.assertEqual(st['state'], 'stopped')
+        self.assertTrue(sm.lock_probe(os.path.join(rdir, 'writer.lock')))
+        restarted = self.cli_json('resume', 'pre-handoff', '--runs-root', self.runs,
+                                  '--request-id', 'hand-resume-2', '--timeout', '60', timeout=120)
+        self.assertTrue(restarted['ready'], restarted)
+        self.assertTrue(restarted['resumed'])
+        attempt2 = restarted['attempt_id']
+        self.assertNotEqual(attempt2, attempt1)
+        self.children.append(restarted['pid'])
+        st = self.read_status('pre-handoff')
+        self.assertEqual(st['attempt_id'], attempt2)
+        self.assertIn(st['state'], ('running', 'paused'))
+        self.children.remove(pid1)
+
+        # Stop while paused: immediate explicit resume again succeeds after lock release.
+        paused2 = self.cli_json('pause', 'pre-handoff', '--runs-root', self.runs,
+                                '--request-id', 'hand-pause-2', '--timeout', '45', timeout=90)
+        self.assertEqual(paused2['status'], 'applied', paused2)
+        self.assertEqual(paused2['target_attempt'], attempt2)
+        stopped2 = self.cli_json('stop', 'pre-handoff', '--runs-root', self.runs,
+                                 '--request-id', 'hand-stop-2', '--timeout', '45', timeout=90)
+        self.assertEqual(stopped2['status'], 'applied', stopped2)
+        self.assertEqual(stopped2.get('while'), 'paused')
+        st = self.read_status('pre-handoff')
+        self.assertEqual(st['state'], 'stopped')
+        self.assertTrue(sm.lock_probe(os.path.join(rdir, 'writer.lock')))
+        restarted2 = self.cli_json('resume', 'pre-handoff', '--runs-root', self.runs,
+                                   '--request-id', 'hand-resume-3', '--timeout', '60', timeout=120)
+        self.assertTrue(restarted2['ready'], restarted2)
+        self.assertTrue(restarted2['resumed'])
+        attempt3 = restarted2['attempt_id']
+        self.assertNotEqual(attempt3, attempt2)
+        self.children.append(restarted2['pid'])
+        st = self.read_status('pre-handoff')
+        self.assertEqual(st['attempt_id'], attempt3)
+        self.assertIn(st['state'], ('running', 'paused'))
 
     def test_managed_sft_handoff_from_certified_pretrain(self):
         pre_data = os.path.join(self.tmp, 'pretrain.jsonl')

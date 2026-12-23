@@ -35,6 +35,8 @@ REQ_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,96}$')
 COMMANDS = ('save', 'pause', 'resume', 'stop')
 ACTIVE_STATES = ('starting', 'running', 'stopping', 'paused')
 TERMINAL_STATES = ('completed', 'stopped', 'failed', 'interrupted')
+TERMINAL_ACK_STATUSES = ('applied', 'rejected', 'error')
+UNRESOLVED_EXIT = 13
 PORTABLE_TOKEN = ''
 
 
@@ -449,20 +451,41 @@ def read_ack(run_dir, request_id):
     return read_json(os.path.join(run_layout(run_dir)['acks_dir'], request_id + '.json'))
 
 
-def wait_for_ack(run_dir, request_id, timeout=120.0, poll=0.05):
-    deadline = time.monotonic() + max(0.0, float(timeout))
+def read_request(run_dir, request_id):
+    validate_request_id(request_id)
+    return read_json(os.path.join(run_layout(run_dir)['requests_dir'], request_id + '.json'))
+
+
+def wait_for_ack(run_dir, request_id, timeout=120.0, poll=0.05, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         ack = read_ack(run_dir, request_id)
         if isinstance(ack, dict):
             return ack
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return None
-        time.sleep(poll)
+        time.sleep(min(poll, remaining))
+
+
+def wait_for_terminal_ack(run_dir, request_id, deadline, poll=0.05):
+    """Wait until a durable terminal acknowledgement exists or the shared deadline passes."""
+    while True:
+        ack = read_ack(run_dir, request_id)
+        if isinstance(ack, dict) and ack.get('status') in TERMINAL_ACK_STATUSES:
+            return ack
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ack if isinstance(ack, dict) else None
+        time.sleep(min(poll, remaining))
 
 
 def submit_command(runs_root, run_id, command, target_attempt=None, request_id=None,
-                   timeout=120.0):
+                   timeout=120.0, deadline=None):
     """Write one unique request and wait for its durable acknowledgement."""
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
     run = load_run(runs_root, run_id)
     rdir = run_path(runs_root, run_id)
     status = load_status(runs_root, run_id)
@@ -477,8 +500,20 @@ def submit_command(runs_root, run_id, command, target_attempt=None, request_id=N
             if existing_ack.get('command') != command or existing_ack.get('target_attempt') != target_attempt:
                 raise SessionError('request id was already used for another command/target / معرف الطلب مستخدم سابقًا', 2)
             return existing_ack
+        existing_req = read_request(rdir, request_id)
+        if isinstance(existing_req, dict):
+            if existing_req.get('command') != command or existing_req.get('run_id') != run_id \
+                    or existing_req.get('target_attempt') != target_attempt:
+                raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
+            ack = wait_for_terminal_ack(rdir, request_id, deadline)
+            if ack is None:
+                return {'schema': ACK_SCHEMA, 'request_id': request_id, 'command': command,
+                        'target_attempt': target_attempt, 'status': 'pending',
+                        'reason': 'no acknowledgement yet / لم يصل إقرار بعد',
+                        'request': existing_req}
+            return ack
     req = create_request(rdir, run_id, command, target_attempt, request_id=request_id)
-    ack = wait_for_ack(rdir, req['request_id'], timeout=timeout)
+    ack = wait_for_ack(rdir, req['request_id'], timeout=timeout, deadline=deadline)
     if ack is None:
         return {'schema': ACK_SCHEMA, 'request_id': req['request_id'], 'command': command,
                 'target_attempt': target_attempt, 'status': 'pending',
@@ -668,6 +703,7 @@ class ManagedSession:
         self._closed = False
         self._acquired = False
         self._signal_installed = False
+        self._deferred_stop_acks = []
 
     # ---- construction / environment ----
     @classmethod
@@ -842,6 +878,7 @@ class ManagedSession:
         self.status['processed_batches_this_attempt'] = 0
         self._seen = set()
         self._pending = {}
+        self._deferred_stop_acks = []
         self.status['pending_request'] = None
         self.status['pending_requests'] = []
         self._flush(force=True, derived=True)
@@ -912,6 +949,58 @@ class ManagedSession:
         return row
 
     # ---- save / transition state ----
+    def _transition_record(self, command, request_ids=None, epoch=None, batch=None, **extra):
+        rec = {
+            'command': command, 'attempt_id': self.attempt_id,
+            'request_ids': list(request_ids or []), 'at': utc_now_iso(),
+        }
+        if epoch is not None:
+            rec['epoch'] = int(epoch)
+        if batch is not None:
+            rec['batch'] = int(batch)
+        rec.update(extra)
+        return rec
+
+    def _set_transition(self, command, request_ids=None, epoch=None, batch=None, **extra):
+        rec = self._transition_record(command, request_ids, epoch, batch, **extra)
+        self.status['last_transition'] = rec
+        return rec
+
+    def _pending_status_fields(self):
+        active = [{'request_id': r['request_id'], 'command': r['command']}
+                  for r in self._pending.values()]
+        self.status['pending_requests'] = active
+        self.status['pending_request'] = active[0] if active else None
+        return active
+
+    def _record_last_save(self, save_info, reqs):
+        if not reqs:
+            return
+        last_verified = self.status.get('last_verified_save')
+        gid = save_info.get('gid') if isinstance(save_info, dict) else None
+        if not gid and isinstance(last_verified, dict):
+            gid = last_verified.get('gid')
+        self.status['last_save'] = {
+            'attempt_id': self.attempt_id,
+            'request_ids': [r['request_id'] for r in reqs],
+            'save': dict(save_info or {}), 'gid': gid,
+            'at': utc_now_iso(),
+        }
+
+    def _write_save_acks(self, reqs, save_info):
+        for req in reqs:
+            write_ack(self.run_dir, req['request_id'], 'save', self.attempt_id,
+                      'applied', '', save=save_info)
+
+    def _defer_stop_ack(self, req, **fields):
+        self._deferred_stop_acks.append((req['request_id'], dict(fields)))
+
+    def _write_deferred_stop_acks(self):
+        deferred, self._deferred_stop_acks = self._deferred_stop_acks, []
+        for req_id, fields in deferred:
+            write_ack(self.run_dir, req_id, 'stop', self.attempt_id,
+                      'applied', '', **fields)
+
     def mark_verified_save(self, epoch, step, gid, time_text=None):
         global_pos = int(epoch) * self._plan_iters + int(step)
         self._last_save_pos = (int(epoch), int(step))
@@ -935,17 +1024,20 @@ class ManagedSession:
 
     def fail_save(self, exc, epoch=None, step=None):
         reason = '%s: %s' % (type(exc).__name__, exc)
-        for req_id, req in list(self._pending.items()):
-            if req['command'] in ('save', 'pause', 'stop'):
-                write_ack(self.run_dir, req_id, req['command'], self.attempt_id,
-                          'error', reason)
-                self._pending.pop(req_id, None)
+        pending = list(self._pending.items())
+        self._pending = {}
         self.state = 'failed'
-        self.status['error'] = reason
-        self.status['state'] = 'failed'
-        self.status['pending_request'] = None
-        self.status['pending_requests'] = []
+        self.status.update({
+            'state': 'failed', 'error': reason,
+            'pending_request': None, 'pending_requests': [],
+            'failed_at': utc_now_iso(),
+        })
+        self._set_transition('fail', [rid for rid, _r in pending],
+                             epoch=epoch, batch=step, error=reason)
         self._flush(force=True, derived=True)
+        for req_id, req in pending:
+            write_ack(self.run_dir, req_id, req['command'], self.attempt_id,
+                      'error', reason)
         return reason
 
     def _reject(self, req, reason):
@@ -963,10 +1055,7 @@ class ManagedSession:
         return True
 
     def _sync_pending_status(self):
-        active = [{'request_id': r['request_id'], 'command': r['command']}
-                  for r in self._pending.values()]
-        self.status['pending_requests'] = active
-        self.status['pending_request'] = active[0] if active else None
+        self._pending_status_fields()
         self._flush(force=True, derived=True)
 
     def poll_requests(self):
@@ -1043,11 +1132,12 @@ class ManagedSession:
         return [r for r in self._pending.values() if r['command'] in commands]
 
     def apply_save_requests(self, save_info):
-        for req_id, req in list(self._pending.items()):
-            if req['command'] == 'save':
-                write_ack(self.run_dir, req_id, 'save', self.attempt_id, 'applied', '', save=save_info)
-                self._pending.pop(req_id, None)
+        saves = [req for req in self._pending.values() if req['command'] == 'save']
+        for req in saves:
+            self._pending.pop(req['request_id'], None)
+        self._record_last_save(save_info, saves)
         self._sync_pending_status()
+        self._write_save_acks(saves, save_info)
 
     def _verify_or_fail(self, verify_fn):
         if verify_fn is None:
@@ -1058,6 +1148,52 @@ class ManagedSession:
             ok = False
             self.fail_save(exc)
         return bool(ok)
+
+    def _verified_gid(self):
+        save = self.status.get('last_verified_save')
+        return save.get('gid') if isinstance(save, dict) else None
+
+    def _settle_stop_transition(self, epoch, step, stops, save_info, while_paused=False):
+        """Persist the stopped transition, then expose non-stop acks.
+
+        Stop applied acknowledgements are deliberately deferred until finish_stopped()
+        has released the writer lock, so a successful stop CLI return guarantees an
+        immediate explicit restart can acquire ownership.
+        """
+        pauses = self.has_pending('pause')
+        resumes = self.has_pending('resume')
+        saves = [req for req in self._pending.values() if req['command'] == 'save']
+        rejected = [(req, 'stop takes precedence over pause') for req in pauses] + \
+                   [(req, 'stop takes precedence over resume') for req in resumes]
+        settled = list(stops) + [req for req, _reason in rejected] + saves
+        for req in settled:
+            self._pending.pop(req['request_id'], None)
+        if while_paused:
+            self._suspend_paused_clock()
+        else:
+            self._freeze_active()
+        self.state = 'stopped'
+        self.status.update({'state': 'stopped', 'published_completion': False})
+        self._pending_status_fields()
+        self._record_last_save(save_info, saves)
+        extra = {}
+        if while_paused:
+            extra['while'] = 'paused'
+        self._set_transition(
+            'stop', [r['request_id'] for r in stops], epoch=epoch, batch=step,
+            gid=self._verified_gid(),
+            save_request_ids=[r['request_id'] for r in saves],
+            rejected_request_ids=[r['request_id'] for r, _reason in rejected], **extra)
+        self._flush(force=True, derived=True)
+        self._write_save_acks(saves, save_info)
+        for req, reason in rejected:
+            write_ack(self.run_dir, req['request_id'], req['command'], self.attempt_id,
+                      'rejected', reason)
+        ack_fields = {'epoch': int(epoch), 'batch': int(step)}
+        if while_paused:
+            ack_fields['while'] = 'paused'
+        for req in stops:
+            self._defer_stop_ack(req, **ack_fields)
 
     def act_on_boundary(self, epoch, step, epochs, iters, verify_fn=None, terminal=False):
         """Apply pending pause/stop after the boundary save was verified.
@@ -1076,41 +1212,38 @@ class ManagedSession:
             self.apply_save_requests({'epoch': int(epoch), 'batch': int(step)})
             return 'complete'
         if stops:
-            stop_req = stops[0]
             verified = self._verify_or_fail(verify_fn)
             if not verified:
                 raise SessionError('cannot confirm stop: save verification failed / فشل التحقق من الحفظ', 10)
-            for req in stops:
-                write_ack(self.run_dir, req['request_id'], 'stop', self.attempt_id,
-                          'applied', '', epoch=int(epoch), batch=int(step))
-                self._pending.pop(req['request_id'], None)
-            for req in pauses:
-                write_ack(self.run_dir, req['request_id'], 'pause', self.attempt_id,
-                          'rejected', 'stop takes precedence over pause')
-                self._pending.pop(req['request_id'], None)
-            self.apply_save_requests({'epoch': int(epoch), 'batch': int(step)})
-            self._freeze_active()
-            self.state = 'stopped'
-            self.status['state'] = 'stopped'
-            self.status['pending_request'] = None
-            self.status['pending_requests'] = []
-            self._flush(force=True, derived=True)
+            self._settle_stop_transition(
+                epoch, step, stops, {'epoch': int(epoch), 'batch': int(step)},
+                while_paused=False)
             raise StopTraining('stop requested')
         if pauses:
             verified = self._verify_or_fail(verify_fn)
             if not verified:
                 raise SessionError('cannot confirm pause: save verification failed / فشل التحقق من الحفظ', 10)
-            self._freeze_pause()
-            for req in pauses:
-                write_ack(self.run_dir, req['request_id'], 'pause', self.attempt_id,
-                          'applied', '', epoch=int(epoch), batch=int(step))
+            save_info = {'epoch': int(epoch), 'batch': int(step)}
+            saves = [req for req in self._pending.values() if req['command'] == 'save']
+            for req in list(pauses) + saves:
                 self._pending.pop(req['request_id'], None)
-            self.apply_save_requests({'epoch': int(epoch), 'batch': int(step)})
+            self._freeze_pause()
             self.state = 'paused'
             self.status['state'] = 'paused'
             self.status['paused_at'] = utc_now_iso()
             self._paused_at = time.monotonic()
+            self._pending_status_fields()
+            self._record_last_save(save_info, saves)
+            self._set_transition(
+                'pause', [r['request_id'] for r in pauses], epoch=epoch, batch=step,
+                gid=self._verified_gid(),
+                save_request_ids=[r['request_id'] for r in saves])
+            # Persist paused state with the attempt identity before exposing applied acks.
             self._flush(force=True, derived=True)
+            for req in pauses:
+                write_ack(self.run_dir, req['request_id'], 'pause', self.attempt_id,
+                          'applied', '', epoch=int(epoch), batch=int(step))
+            self._write_save_acks(saves, save_info)
             self._wait_while_paused(epoch, step, verify_fn)
         return 'continue'
 
@@ -1128,22 +1261,10 @@ class ManagedSession:
             if stops:
                 if not self._verify_or_fail(verify_fn):
                     raise SessionError('cannot confirm stop while paused: verification failed', 10)
-                for req in stops:
-                    write_ack(self.run_dir, req['request_id'], 'stop', self.attempt_id,
-                              'applied', '', epoch=int(epoch), batch=int(step),
-                              **{'while': 'paused'})
-                    self._pending.pop(req['request_id'], None)
-                for req_id, req in list(self._pending.items()):
-                    if req['command'] == 'pause':
-                        write_ack(self.run_dir, req_id, 'pause', self.attempt_id, 'rejected',
-                                  'stop takes precedence over pause')
-                        self._pending.pop(req_id, None)
-                self._suspend_paused_clock()
-                self.state = 'stopped'
-                self.status['state'] = 'stopped'
-                self.status['pending_request'] = None
-                self.status['pending_requests'] = []
-                self._flush(force=True, derived=True)
+                self._settle_stop_transition(
+                    epoch, step, stops,
+                    {'epoch': int(epoch), 'batch': int(step), 'reused': True},
+                    while_paused=True)
                 raise StopTraining('stop while paused')
             resumes = self.has_pending('resume')
             saves = self.has_pending('save')
@@ -1153,15 +1274,20 @@ class ManagedSession:
                 self.apply_save_requests({'epoch': int(epoch), 'batch': int(step), 'reused': True})
             if resumes:
                 for req in resumes:
-                    write_ack(self.run_dir, req['request_id'], 'resume', self.attempt_id,
-                              'applied', '', epoch=int(epoch), batch=int(step))
                     self._pending.pop(req['request_id'], None)
                 self._resume_paused_clock()
                 self.state = 'running'
                 self.status['state'] = 'running'
                 self.status.pop('paused_at', None)
-                self._sync_pending_status()
+                self._pending_status_fields()
+                self._set_transition(
+                    'resume', [r['request_id'] for r in resumes],
+                    epoch=epoch, batch=step, gid=self._verified_gid())
+                # Persist the resumed state before exposing applied acknowledgements.
                 self._flush(force=True, derived=True)
+                for req in resumes:
+                    write_ack(self.run_dir, req['request_id'], 'resume', self.attempt_id,
+                              'applied', '', epoch=int(epoch), batch=int(step))
                 return 'resume'
             now = time.monotonic()
             if now - last_hb >= self.FULL_HEARTBEAT_INTERVAL:
@@ -1179,14 +1305,12 @@ class ManagedSession:
         self._active_started = time.monotonic()
 
     def finish_completed(self, publication=None):
-        for req_id, req in list(self._pending.items()):
-            if req['command'] in ('pause', 'stop'):
-                write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'rejected',
-                          'plan completed at terminal boundary before %s took effect' % req['command'])
-                self._pending.pop(req_id, None)
-            elif req['command'] == 'save':
-                write_ack(self.run_dir, req_id, 'save', self.attempt_id, 'applied', '')
-                self._pending.pop(req_id, None)
+        pending = list(self._pending.items())
+        self._pending = {}
+        rejected = [(req, 'plan completed at terminal boundary before %s took effect' % req['command'])
+                    for _rid, req in pending if req['command'] in ('pause', 'stop')]
+        saves = [req for _rid, req in pending if req['command'] == 'save']
+        self._record_last_save({}, saves)
         self._freeze_active()
         self.state = 'completed'
         self.status.update({
@@ -1194,9 +1318,16 @@ class ManagedSession:
             'publication': publication or {}, 'pending_request': None, 'pending_requests': [],
             'error': None, 'completed_at': utc_now_iso(),
         })
+        self._set_transition('complete', [rid for rid, _req in pending],
+                             gid=self._verified_gid())
         self.append_metric({'event': 'completed'})
         self._flush(force=True, derived=True)
         self.release()
+        for req in saves:
+            write_ack(self.run_dir, req['request_id'], 'save', self.attempt_id, 'applied', '')
+        for req, reason in rejected:
+            write_ack(self.run_dir, req['request_id'], req['command'], self.attempt_id,
+                      'rejected', reason)
 
     def finish_stopped(self):
         self._suspend_paused_clock()
@@ -1204,8 +1335,12 @@ class ManagedSession:
         self.status.update({'state': 'stopped', 'published_completion': False,
                             'pending_request': None, 'pending_requests': [],
                             'stopped_at': utc_now_iso()})
+        last_transition = self.status.get('last_transition')
+        if not isinstance(last_transition, dict) or last_transition.get('attempt_id') != self.attempt_id:
+            self._set_transition('stop', gid=self._verified_gid())
         self._flush(force=True, derived=True)
         self.release()
+        self._write_deferred_stop_acks()
 
     def record_failure(self, exc):
         if not self._acquired and self.state == 'starting' and self.lock.fd is None:
@@ -1217,16 +1352,18 @@ class ManagedSession:
             # Preserve the original failure (e.g. the underlying save error) instead of
             # replacing it with a generic follow-up wrapper.
             reason = self.status['error']
-        for req_id, req in list(self._pending.items()):
-            write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'error', reason)
-            self._pending.pop(req_id, None)
+        pending = list(self._pending.items())
+        self._pending = {}
         self._suspend_paused_clock()
         self.state = 'failed'
         self.status.update({'state': 'failed', 'error': reason,
                             'pending_request': None, 'pending_requests': [],
                             'failed_at': utc_now_iso()})
+        self._set_transition('fail', [rid for rid, _req in pending], error=reason)
         self._flush(force=True, derived=True)
         self.release()
+        for req_id, req in pending:
+            write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'error', reason)
 
     def release(self):
         if self._closed:
@@ -1283,6 +1420,8 @@ class ManagedSession:
         }
 
     def _flush(self, force=False, derived=False):
+        if self._closed:
+            return dict(self.status)
         now = time.monotonic()
         if not force and now - self._last_flush < self.STATUS_FLUSH_INTERVAL:
             return self.status
@@ -1420,19 +1559,88 @@ def spawn_trainer(run, attempt_id, resume=False, extra_env=None):
     return proc, log_path, cmd
 
 
-def wait_for_writer_ready(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05):
+def attempt_start_outcome(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05,
+                          deadline=None):
+    """Classify startup using matching attempt evidence, not mere process/file presence.
+
+    Returns a dict with outcome in ready/completed/failed/stopped/exited/unresolved.
+    ``completed`` is a successful fast completion with a published terminal record.
+    A failed/interrupted status is never reported ready even if the old process still
+    holds the writer lock. An active state is ready only when status, writer.json and
+    the OS writer lock all agree on this attempt.
+    """
     layout = run_layout(run_dir)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
         writer = read_json(layout['writer_json'], {}) or {}
         status = read_json(layout['status_json'], {}) or {}
-        if writer.get('attempt_id') == attempt_id and not writer.get('released') and \
-                status.get('attempt_id') == attempt_id and status.get('state') != 'starting':
-            return True, status
+        attempt_status = status.get('attempt_id') == attempt_id
+        state = status.get('state') if attempt_status else None
+        writer_match = (writer.get('attempt_id') == attempt_id
+                        and not writer.get('released')
+                        and (status.get('run_id') is None
+                             or writer.get('run_id') == status.get('run_id')))
+        if attempt_status and state == 'completed' and status.get('published_completion'):
+            return {'outcome': 'completed', 'ready': True, 'success': True,
+                    'state': state, 'attempt_id': attempt_id, 'status': status,
+                    'returncode': proc.poll() if proc is not None else None,
+                    'error': None, 'reason': 'run completed and published'}
+        if attempt_status and state in ('failed', 'interrupted'):
+            return {'outcome': 'failed', 'ready': False, 'success': False,
+                    'state': state, 'attempt_id': attempt_id, 'status': status,
+                    'returncode': proc.poll() if proc is not None else None,
+                    'error': status.get('error'), 'reason': 'attempt failed'}
+        if attempt_status and state == 'stopped':
+            return {'outcome': 'stopped', 'ready': False, 'success': False,
+                    'state': state, 'attempt_id': attempt_id, 'status': status,
+                    'returncode': proc.poll() if proc is not None else None,
+                    'error': status.get('error'), 'reason': 'attempt stopped'}
+        if attempt_status and state in ('running', 'paused', 'stopping') and writer_match:
+            if not lock_probe(layout['writer_lock']):
+                return {'outcome': 'ready', 'ready': True, 'success': True,
+                        'state': state, 'attempt_id': attempt_id, 'status': status,
+                        'returncode': proc.poll() if proc is not None else None,
+                        'error': None, 'reason': 'matching live writer owns the lock'}
         if proc is not None and proc.poll() is not None:
-            return False, status
-        time.sleep(poll)
-    return False, read_json(layout['status_json'], {}) or {}
+            rc = proc.poll()
+            status = read_json(layout['status_json'], {}) or status
+            attempt_status = status.get('attempt_id') == attempt_id
+            state = status.get('state') if attempt_status else None
+            if attempt_status and state == 'completed' and status.get('published_completion'):
+                return {'outcome': 'completed', 'ready': True, 'success': True,
+                        'state': state, 'attempt_id': attempt_id, 'status': status,
+                        'returncode': rc, 'error': None,
+                        'reason': 'run completed and published'}
+            if attempt_status and state in ('failed', 'interrupted'):
+                return {'outcome': 'failed', 'ready': False, 'success': False,
+                        'state': state, 'attempt_id': attempt_id, 'status': status,
+                        'returncode': rc, 'error': status.get('error'),
+                        'reason': 'attempt failed'}
+            if attempt_status and state == 'stopped':
+                return {'outcome': 'stopped', 'ready': False, 'success': False,
+                        'state': state, 'attempt_id': attempt_id, 'status': status,
+                        'returncode': rc, 'error': status.get('error'),
+                        'reason': 'attempt stopped'}
+            return {'outcome': 'exited', 'ready': False, 'success': False,
+                    'state': state or 'unknown', 'attempt_id': attempt_id,
+                    'status': status, 'returncode': rc,
+                    'error': status.get('error') if attempt_status else None,
+                    'reason': 'process exited without matching ready or published completion evidence'}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {'outcome': 'unresolved', 'ready': False, 'success': False,
+                    'state': state or (status.get('state') if status else 'unknown'),
+                    'attempt_id': attempt_id, 'status': status,
+                    'returncode': proc.poll() if proc is not None else None,
+                    'error': None,
+                    'reason': 'startup evidence unresolved within deadline'}
+        time.sleep(min(poll, remaining))
+
+
+def wait_for_writer_ready(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05):
+    outcome = attempt_start_outcome(run_dir, attempt_id, proc=proc, timeout=timeout, poll=poll)
+    return bool(outcome.get('ready')), outcome.get('status', {})
 
 
 def tail_log(run_dir, max_lines=25):

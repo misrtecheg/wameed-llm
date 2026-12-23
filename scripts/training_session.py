@@ -1,9 +1,11 @@
 """Windows-friendly CLI for managed Wameed-LLM training sessions.
 
-Subcommands: start, list, status, watch, save, pause, resume, stop.
+Subcommands: start, list, status, watch, save, pause, resume, stop, result.
 Run:  venv\\Scripts\\python.exe scripts\\training_session.py --help
 تُدير هذه الأداة جلسات التدريب المُدارة: البدء، الحالة، المراقبة، الحفظ، الإيقاف المؤقت،
-الاستئناف، والإيقاف الآمن. لا تحتاج إلى منفذ شبكة أو خدمة نظام.
+الاستئناف، الإيقاف الآمن، واسترجاع نتيجة الطلبات السابقة. لا تحتاج إلى منفذ شبكة أو خدمة نظام.
+Blocking control commands use one bounded monotonic --timeout. Unresolved outcomes exit 13
+with a machine-readable JSON payload and never cancel the queued request.
 """
 import argparse
 import json
@@ -25,6 +27,58 @@ SYNTHETIC_PRETRAIN_PREFIXES = ('pretrain', 'pretrain_384', 'pretrain_256', 'pret
 def _emit(obj, code=0):
     sm.safe_print(json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True))
     return code
+
+
+def _unresolved_payload(run_id, request_id, command, attempt_id, last_ack=None, reason=None):
+    ack = last_ack if isinstance(last_ack, dict) else None
+    payload = {
+        'schema': sm.ACK_SCHEMA, 'run_id': run_id, 'request_id': request_id,
+        'command': command, 'target_attempt': attempt_id, 'attempt_id': attempt_id,
+        'status': 'unresolved', 'unresolved': True,
+        'ack_status': ack.get('status') if ack else 'pending',
+        'reason': reason or ('timed out waiting for a terminal acknowledgement; '
+                             'the queued request was not cancelled and can be retrieved with result / '
+                             'انتهت المهلة دون إقرار نهائي والطلب ما زال قائمًا'),
+        'retrieve': 'training_session.py result %s %s' % (run_id, request_id),
+    }
+    if ack:
+        for key in ('epoch', 'batch', 'while', 'save'):
+            if key in ack:
+                payload[key] = ack[key]
+    return payload
+
+
+def _emit_startup_outcome(run_id, stage, attempt_id, outcome, proc, run_dir, extra=None):
+    extra = dict(extra or {})
+    status = outcome.get('status') if isinstance(outcome.get('status'), dict) else {}
+    pid = status.get('pid') or (proc.pid if proc is not None else None)
+    if outcome.get('ready'):
+        payload = {
+            'run_id': run_id, 'stage': stage, 'state': outcome.get('state'),
+            'attempt_id': attempt_id, 'ready': True, 'outcome': outcome.get('outcome'),
+            'pid': pid, 'run_dir': run_dir,
+        }
+        payload.update(extra)
+        return _emit(payload, 0)
+    if outcome.get('outcome') == 'unresolved':
+        payload = {
+            'run_id': run_id, 'stage': stage, 'state': outcome.get('state'),
+            'attempt_id': attempt_id, 'ready': False, 'status': 'unresolved',
+            'unresolved': True, 'outcome': 'unresolved', 'request_id': None,
+            'pid': pid, 'run_dir': run_dir,
+            'reason': outcome.get('reason') or 'startup evidence unresolved within deadline',
+        }
+        payload.update(extra)
+        return _emit(payload, sm.UNRESOLVED_EXIT)
+    tail = sm.tail_log(run_dir)
+    detail = outcome.get('error') or outcome.get('reason') or 'startup failed'
+    rc = outcome.get('returncode')
+    summary = 'trainer %s before becoming ready (outcome=%s, state=%s, attempt=%s, rc=%s): %s' % (
+        'failed' if outcome.get('outcome') == 'failed' else 'exited',
+        outcome.get('outcome'), outcome.get('state'), attempt_id, rc, detail)
+    if tail:
+        summary += '\n' + tail
+    raise sm.SessionError(summary, 1)
 
 
 def _resolve_runs_root(args):
@@ -315,6 +369,7 @@ def _canonicalize_options(v, stage, run_dir):
 
 
 def cmd_start(args):
+    deadline = time.monotonic() + max(0.0, float(getattr(args, 'timeout', 120.0)))
     runs_root = _resolve_runs_root(args)
     stage = args.stage
     if int(os.environ.get('WORLD_SIZE') or 1) > 1:
@@ -439,19 +494,8 @@ def cmd_start(args):
     lock.acquire()
     try:
         proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=False)
-        ready, st = sm.wait_for_writer_ready(run_dir, attempt_id, proc=proc, timeout=45.0)
-        if not ready:
-            rc = proc.poll()
-            tail = sm.tail_log(run_dir)
-            if rc is not None:
-                raise sm.SessionError('trainer exited before becoming ready (rc=%s)\n%s' % (rc, tail), 1)
-            return _emit({'run_id': run_id, 'stage': stage, 'state': st.get('state', 'starting'),
-                          'attempt_id': attempt_id, 'ready': False,
-                          'message': 'trainer is still starting / ما زال المدرب يبدأ'}, 0)
-        return _emit({'run_id': run_id, 'stage': stage, 'state': st.get('state'),
-                      'attempt_id': attempt_id, 'ready': True,
-                      'pid': st.get('pid') or proc.pid,
-                      'run_dir': run_dir}, 0)
+        outcome = sm.attempt_start_outcome(run_dir, attempt_id, proc=proc, deadline=deadline)
+        return _emit_startup_outcome(run_id, stage, attempt_id, outcome, proc, run_dir)
     finally:
         lock.release()
 
@@ -503,33 +547,105 @@ def cmd_watch(args):
         return 0
 
 
-def cmd_control(args, command):
+def _emit_ack(ack):
+    return _emit(ack, 0 if ack.get('status') == 'applied' else 1)
+
+
+def _wait_existing_control(rdir, run_id, request_id, command, attempt, deadline):
+    """Handle a duplicate request id without issuing a second action.
+
+    Returns (handled, exit_code).  A request id is bound to the run, command and
+    target attempt; conflicting reuse is refused with exit code 2.
+    """
+    ack = sm.read_ack(rdir, request_id)
+    req = sm.read_request(rdir, request_id)
+    if not isinstance(ack, dict) and not isinstance(req, dict):
+        return False, None
+    cmd_seen = ack.get('command') if isinstance(ack, dict) else req.get('command')
+    target_seen = (ack.get('target_attempt') if isinstance(ack, dict)
+                   else req.get('target_attempt'))
+    if cmd_seen != command or (isinstance(req, dict) and req.get('run_id') != run_id):
+        raise sm.SessionError(
+            'request id %s was already used for another command/run / معرف الطلب مستخدم سابقًا'
+            % request_id, 2)
+    if attempt is not None and target_seen != attempt:
+        raise sm.SessionError(
+            'request id %s targets another attempt / معرف الطلب لمحاولة أخرى' % request_id, 2)
+    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
+        return True, _emit_ack(ack)
+    terminal = sm.wait_for_terminal_ack(rdir, request_id, deadline)
+    if isinstance(terminal, dict) and terminal.get('status') in sm.TERMINAL_ACK_STATUSES:
+        return True, _emit_ack(terminal)
+    last = terminal if isinstance(terminal, dict) else (ack if isinstance(ack, dict) else None)
+    return True, _emit(
+        _unresolved_payload(run_id, request_id, command, target_seen, last_ack=last),
+        sm.UNRESOLVED_EXIT)
+
+
+def cmd_control(args, command, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(args.timeout))
     runs_root = _resolve_runs_root(args)
-    run = sm.load_run(runs_root, args.run_id)
+    sm.load_run(runs_root, args.run_id)
+    rdir = sm.run_path(runs_root, args.run_id)
     status = sm.load_status(runs_root, args.run_id)
+    attempt = status.get('attempt_id')
+    request_id = getattr(args, 'request_id', None)
+    if request_id:
+        sm.validate_request_id(request_id)
+        handled, code = _wait_existing_control(
+            rdir, args.run_id, request_id, command, attempt, deadline)
+        if handled:
+            return code
     if status.get('state') not in ('running', 'paused'):
         raise sm.SessionError('run %s is %s; cannot %s / لا يمكن تنفيذ الأمر في الحالة %s'
                               % (args.run_id, status.get('state'), command, status.get('state')), 2)
-    attempt = status.get('attempt_id')
     if not attempt:
         raise sm.SessionError('run %s has no live attempt / لا توجد محاولة حية' % args.run_id, 2)
-    ack = sm.submit_command(runs_root, args.run_id, command, target_attempt=attempt,
-                            request_id=args.request_id, timeout=args.timeout)
-    if ack.get('status') == 'accepted':
-        # Wait for the confirmed transition rather than only the prompt acknowledgement.
-        deadline = time.monotonic() + max(0.0, float(args.timeout))
-        while time.monotonic() < deadline:
-            cur = sm.read_ack(sm.run_path(runs_root, args.run_id), ack['request_id'])
-            if isinstance(cur, dict) and cur.get('status') != 'accepted':
-                ack = cur
-                break
-            time.sleep(0.05)
-        else:
-            ack['pending'] = True
-    return _emit(ack, 0 if ack.get('status') in ('applied', 'accepted', 'pending') else 1)
+    try:
+        req = sm.create_request(rdir, args.run_id, command, attempt, request_id=request_id)
+    except sm.SessionError as exc:
+        if request_id and exc.code == 2:
+            # A concurrent submission may have created the same id first.
+            handled, code = _wait_existing_control(
+                rdir, args.run_id, request_id, command, attempt, deadline)
+            if handled:
+                return code
+        raise
+    ack = sm.wait_for_terminal_ack(rdir, req['request_id'], deadline)
+    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
+        return _emit_ack(ack)
+    return _emit(
+        _unresolved_payload(args.run_id, req['request_id'], command, attempt, last_ack=ack),
+        sm.UNRESOLVED_EXIT)
+
+
+def cmd_result(args):
+    deadline = time.monotonic() + max(0.0, float(args.timeout))
+    runs_root = _resolve_runs_root(args)
+    sm.load_run(runs_root, args.run_id)
+    rdir = sm.run_path(runs_root, args.run_id)
+    sm.validate_request_id(args.request_id)
+    ack = sm.read_ack(rdir, args.request_id)
+    req = sm.read_request(rdir, args.request_id)
+    if not isinstance(ack, dict) and not isinstance(req, dict):
+        raise sm.SessionError('no request with id %s for run %s / لا يوجد طلب بهذا المعرف'
+                              % (args.request_id, args.run_id), 2)
+    command = (ack or {}).get('command') or (req or {}).get('command')
+    attempt = (ack or {}).get('target_attempt') or (req or {}).get('target_attempt')
+    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
+        return _emit_ack(ack)
+    terminal = sm.wait_for_terminal_ack(rdir, args.request_id, deadline)
+    if isinstance(terminal, dict) and terminal.get('status') in sm.TERMINAL_ACK_STATUSES:
+        return _emit_ack(terminal)
+    last = terminal if isinstance(terminal, dict) else (ack if isinstance(ack, dict) else None)
+    return _emit(
+        _unresolved_payload(args.run_id, args.request_id, command, attempt, last_ack=last),
+        sm.UNRESOLVED_EXIT)
 
 
 def cmd_resume(args):
+    deadline = time.monotonic() + max(0.0, float(args.timeout))
     runs_root = _resolve_runs_root(args)
     if int(os.environ.get('WORLD_SIZE') or 1) > 1:
         raise sm.SessionError('managed runs reject multi-rank distributed resume before writing / '
@@ -562,31 +678,21 @@ def cmd_resume(args):
             # committed generation; status.json is never trusted as checkpoint authority.
             attempt_id = sm.new_attempt_id()
             proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=True)
-            ready, st = sm.wait_for_writer_ready(rdir, attempt_id, proc=proc, timeout=45.0)
-            if not ready:
-                rc = proc.poll()
-                tail = sm.tail_log(rdir)
-                if rc is not None:
-                    raise sm.SessionError('resumed trainer exited before becoming ready (rc=%s)\n%s'
-                                          % (rc, tail), 1)
-                return _emit({'run_id': args.run_id, 'state': st.get('state', 'starting'),
-                              'attempt_id': attempt_id, 'ready': False,
-                              'message': 'trainer is still starting / ما زال المدرب يبدأ'}, 0)
-            return _emit({'run_id': args.run_id, 'stage': run.get('stage'),
-                          'state': st.get('state'), 'attempt_id': attempt_id,
-                          'ready': True, 'pid': st.get('pid') or proc.pid,
-                          'resumed': True}, 0)
+            outcome = sm.attempt_start_outcome(rdir, attempt_id, proc=proc, deadline=deadline)
+            return _emit_startup_outcome(args.run_id, run.get('stage'), attempt_id,
+                                         outcome, proc, rdir, extra={'resumed': True})
     finally:
         spawn_lock.release()
     if control_requested:
-        return cmd_control(args, 'resume')
+        return cmd_control(args, 'resume', deadline=deadline)
     return 0
 
 
 def build_parser():
     p = argparse.ArgumentParser(
         prog='training_session.py',
-        description='Managed training sessions for Wameed-LLM (start/list/status/watch/save/pause/resume/stop) / '
+        description='Managed training sessions for Wameed-LLM '
+                    '(start/list/status/watch/save/pause/resume/stop/result) / '
                     'إدارة جلسات التدريب')
     p.add_argument('--runs-root', '--runs_root', dest='runs_root', default=None,
                    help='managed runs directory (default <repo>/runs)')
@@ -600,6 +706,8 @@ def build_parser():
     # SFT-only options are accepted on pretrain too but rejected if used there.
     sp.add_argument('--base-dir', '--base_dir', dest='base_dir', default=None)
     sp.add_argument('--base-run', '--base_run', dest='base_run', default=None)
+    sp.add_argument('--timeout', type=float, default=120.0,
+                    help='single bounded startup evidence deadline in seconds / مهلة إثبات البدء')
     sp.set_defaults(func=cmd_start)
 
     sp = sub.add_parser('list', help='list managed runs / قائمة التشغيلات')
@@ -634,6 +742,14 @@ def build_parser():
     sp.add_argument('--request-id', '--request_id', dest='request_id', default=None)
     sp.add_argument('--timeout', type=float, default=120.0)
     sp.set_defaults(func=cmd_resume)
+
+    sp = sub.add_parser('result', help='retrieve the eventual outcome of a submitted request without '
+                                      'reissuing it / استرجاع نتيجة طلب سابق دون إعادة إرساله')
+    _add_runs_root(sp)
+    sp.add_argument('run_id')
+    sp.add_argument('request_id')
+    sp.add_argument('--timeout', type=float, default=120.0)
+    sp.set_defaults(func=cmd_result)
     return p
 
 
