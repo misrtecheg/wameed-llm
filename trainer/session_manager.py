@@ -881,6 +881,7 @@ class ManagedSession:
                 write_ack(self.run_dir, req_id, req['command'], self.attempt_id,
                           'error', reason)
                 self._pending.pop(req_id, None)
+        self.state = 'failed'
         self.status['error'] = reason
         self.status['state'] = 'failed'
         self.status['pending_request'] = None
