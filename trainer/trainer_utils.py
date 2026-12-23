@@ -325,7 +325,8 @@ def sha256_file(path, chunk=1 << 20):
 
 # ---- P1-R1: completion-record schema, session, tokenizer identity, pair check ----
 RECORD_SCHEMA = 'wameed.final.v1'
-GENREF_SCHEMA = 'wameed.genref.v1'
+GENREF_SCHEMA = 'wameed.genref.v2'
+GENREF_LEGACY_SCHEMA = 'wameed.genref.v1'
 SPECIAL_TOKEN_ATTRS = ('bos_token', 'eos_token', 'unk_token', 'pad_token',
                        'sep_token', 'cls_token', 'mask_token', 'additional_special_tokens')
 
@@ -1147,7 +1148,26 @@ def _owner_path(weight_path):
     return os.path.splitext(weight_path)[0] + '.owner.json'
 
 
-def _read_owner(weight_path):
+def _load_ref_readonly(weight_path):
+    """Read the committed generation reference without mutating anything. Returns
+    (state, ref) where state is 'absent', 'invalid' or 'ok'. A corrupt reference is
+    never silently ignored."""
+    rp = _ref_path(weight_path)
+    if not os.path.exists(rp):
+        return 'absent', None
+    try:
+        with open(rp, encoding='utf-8') as fh:
+            obj = json.loads(fh.read())
+    except Exception:
+        return 'invalid', None
+    if not isinstance(obj, dict) or obj.get('schema') not in (GENREF_SCHEMA, GENREF_LEGACY_SCHEMA):
+        return 'invalid', None
+    if not isinstance(obj.get('gid'), str) or not obj.get('gid'):
+        return 'invalid', None
+    return 'ok', obj
+
+
+def _read_owner_legacy_only(weight_path):
     p = _owner_path(weight_path)
     if not os.path.exists(p):
         return None
@@ -1159,6 +1179,43 @@ def _read_owner(weight_path):
         return {'schema': None}
 
 
+def read_committed_state(weight_path):
+    """Read-only snapshot of the committed generation owner/position for trainer
+    preflight. Never writes or creates an owner marker."""
+    state, ref = _load_ref_readonly(weight_path)
+    if state == 'invalid':
+        raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
+    if state == 'absent':
+        owner = _read_owner_legacy_only(weight_path)
+        if owner is not None and owner.get('schema') != OWNER_SCHEMA:
+            raise ResumeError(10, f'[SAVE] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
+        return {'gid': None, 'owner': owner.get('session_id') if isinstance(owner, dict) else None,
+                'position': None, 'ref': None}
+    owner_sid = ref.get('owner_session') if ref.get('schema') == GENREF_SCHEMA else None
+    if owner_sid is None and ref.get('schema') == GENREF_LEGACY_SCHEMA:
+        legacy = _read_owner_legacy_only(weight_path)
+        if legacy is not None and isinstance(legacy, dict) and legacy.get('schema') == OWNER_SCHEMA:
+            owner_sid = legacy.get('session_id')
+    pos = ref.get('position') if ref.get('schema') == GENREF_SCHEMA else None
+    if not isinstance(pos, dict):
+        pos = None
+    return {'gid': ref.get('gid'), 'owner': owner_sid, 'position': pos, 'ref': ref}
+
+
+def _read_owner(weight_path):
+    state, ref = _load_ref_readonly(weight_path)
+    if state == 'invalid':
+        return {'schema': None}
+    if state == 'ok':
+        if ref.get('schema') == GENREF_SCHEMA:
+            sid = ref.get('owner_session')
+            if sid is None:
+                return None
+            return {'schema': OWNER_SCHEMA, 'session_id': sid, 'target': os.path.abspath(weight_path)}
+        return _read_owner_legacy_only(weight_path)
+    return _read_owner_legacy_only(weight_path)
+
+
 def _write_owner(weight_path, session_id):
     write_atomic_text(_owner_path(weight_path), json.dumps(
         {'schema': OWNER_SCHEMA, 'session_id': session_id,
@@ -1168,8 +1225,13 @@ def _write_owner(weight_path, session_id):
 
 
 def _check_session_owner(weight_path, session_id, allow_new_session=False):
-    """Refuse a writer whose session_id differs from the target's recorded owner, so two
-    sessions cannot interleave writes to the same target. A corrupt marker is refused."""
+    """Read-only ownership pre-check. It never writes an owner marker: ownership changes
+    only at the single atomic reference commit under the writer lock. A corrupt marker or
+    reference is refused; a different owner is refused unless the caller is allowed to
+    request an explicit replacement under the lock."""
+    state, _ref = _load_ref_readonly(weight_path)
+    if state == 'invalid':
+        raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
     owner = _read_owner(weight_path)
     if owner is None:
         return
@@ -1179,7 +1241,6 @@ def _check_session_owner(weight_path, session_id, allow_new_session=False):
     if current == session_id:
         return
     if session_id is not None and allow_new_session:
-        _write_owner(weight_path, session_id)
         return
     raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {current!r}, not {session_id!r}; refusing an interleaved write / هدف الكتابة يملكه جلسة أخرى')
 
@@ -1209,13 +1270,20 @@ def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=No
     return weight_obj, resume_data
 
 
+def _file_meta(path):
+    return {'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
+
+
 def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifacts_root=None,
-                      allow_new_session=False):
+                      allow_new_session=False, expected_prev_gid=None, expected_owner_session=None):
     """Stage the (weight, resume) pair into a uniquely named generation and verify it, then
-    switch ONE reference atomically. The reference switch is the commit: an interruption
-    before it leaves the previous generation authoritative, so a mixed or half-written pair
-    is never accepted. The save path never deletes files of other targets or foreign files.
-    نشر جيل موثّق ثم تبديل مرجع واحد ذرّي."""
+    switch ONE reference atomically. That single reference write is the commit point for
+    both ownership and the committed generation: an interruption before it leaves the
+    previous owner/generation authoritative, and ownership never changes through a
+    separate marker file. Pre-lock checks are read-only; ownership, expected prior
+    generation, monotonic position and replacement decisions are re-evaluated under the
+    writer lock before any mutation. The save path never deletes unowned files.
+    نشر جيل موثّق ثم تبديل مرجع واحد ذرّي يضم المالك والجيل معًا."""
     assert_within_sandbox(weight_path)
     assert_within_sandbox(resume_path)
     root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
@@ -1223,20 +1291,61 @@ def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifac
     session_id = run_meta.get('session_id') if isinstance(run_meta, dict) else None
     if not isinstance(session_id, str) or not session_id:
         session_id = None
-    # ownership gate before waiting on the lock so another session is refused promptly
+    # Read-only pre-check so an obvious foreign writer is refused promptly without
+    # touching any file; the authoritative decision is made under the lock below.
     _check_session_owner(weight_path, session_id, allow_new_session=allow_new_session)
     lp = _acquire_lock(weight_path)
     try:
-        if session_id is not None:
-            _check_session_owner(weight_path, session_id, allow_new_session=allow_new_session)
-            _write_owner(weight_path, session_id)
-        prev_ref = None
-        try:
-            with open(_ref_path(weight_path), encoding='utf-8') as fh:
-                prev_ref = json.loads(fh.read())
-        except Exception:
-            prev_ref = None
-        prev_gid = prev_ref.get('gid') if isinstance(prev_ref, dict) and prev_ref.get('schema') == GENREF_SCHEMA else None
+        state, prev_ref = _load_ref_readonly(weight_path)
+        if state == 'invalid':
+            raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
+        legacy_owner = _read_owner_legacy_only(weight_path)
+        if legacy_owner is not None and legacy_owner.get('schema') != OWNER_SCHEMA:
+            raise ResumeError(10, f'[SAVE] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
+        prev_gid = prev_ref.get('gid') if isinstance(prev_ref, dict) else None
+        prev_owner = None
+        prev_pos = None
+        replaced = []
+        owned = []
+        if isinstance(prev_ref, dict) and prev_ref.get('schema') == GENREF_SCHEMA:
+            prev_owner = prev_ref.get('owner_session')
+            pos = prev_ref.get('position')
+            if isinstance(pos, dict) and _is_int(pos.get('epoch')) and _is_int(pos.get('step')):
+                prev_pos = (int(pos['epoch']), int(pos['step']))
+            if isinstance(prev_ref.get('replaced_sessions'), list):
+                replaced = [s for s in prev_ref['replaced_sessions'] if isinstance(s, str)]
+            if isinstance(prev_ref.get('owned_gids'), list):
+                owned = [g for g in prev_ref['owned_gids'] if isinstance(g, str) and g]
+        elif isinstance(legacy_owner, dict) and legacy_owner.get('schema') == OWNER_SCHEMA:
+            prev_owner = legacy_owner.get('session_id')
+        if prev_owner is None and isinstance(legacy_owner, dict) and legacy_owner.get('schema') == OWNER_SCHEMA:
+            prev_owner = legacy_owner.get('session_id')
+
+        if prev_owner is not None and session_id is None:
+            raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {prev_owner!r}; a writer without a session cannot replace it / هدف الكتابة يملكه جلسة أخرى')
+        replacement = False
+        if prev_owner is not None and session_id is not None and prev_owner != session_id:
+            if not allow_new_session:
+                raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {prev_owner!r}, not {session_id!r}; refusing an interleaved write / هدف الكتابة يملكه جلسة أخرى')
+            if session_id in replaced:
+                raise ResumeError(10, f'[SAVE] session {session_id!r} previously owned this target and cannot reclaim it by alternating overwrites / جلسة سابقة لا تستعيد الهدف بتبادل الكتابة')
+            if expected_prev_gid is not None and expected_prev_gid != prev_gid:
+                raise ResumeError(10, f'[SAVE] stale writer: expected prior generation {expected_prev_gid!r} but committed generation is {prev_gid!r} / كاتب متأخر')
+            if expected_owner_session is not None and expected_owner_session != prev_owner:
+                raise ResumeError(10, f'[SAVE] stale writer: expected owner {expected_owner_session!r} but current owner is {prev_owner!r} / كاتب متأخر')
+            replacement = True
+        else:
+            if expected_prev_gid is not None and expected_prev_gid != prev_gid:
+                raise ResumeError(10, f'[SAVE] stale writer: expected prior generation {expected_prev_gid!r} but committed generation is {prev_gid!r} / كاتب متأخر')
+            if expected_owner_session is not None and prev_owner is not None and expected_owner_session != prev_owner:
+                raise ResumeError(10, f'[SAVE] stale writer: expected owner {expected_owner_session!r} but current owner is {prev_owner!r} / كاتب متأخر')
+            if prev_owner is not None and prev_owner == session_id and prev_pos is not None \
+                    and isinstance(resume_data, dict) \
+                    and _is_int(resume_data.get('epoch')) and _is_int(resume_data.get('step')):
+                new_pos = (int(resume_data['epoch']), int(resume_data['step']))
+                if new_pos < prev_pos:
+                    raise ResumeError(10, f'[SAVE] session {session_id!r} cannot roll the committed position back from {prev_pos} to {new_pos} / تراجع عن موضع الجيل المنشور')
+
         gid = uuid.uuid4().hex[:12]
         gw = f'{os.path.splitext(weight_path)[0]}.gen.{gid}.pth'
         gr = f'{os.path.splitext(resume_path)[0]}.gen.{gid}.pth'
@@ -1247,29 +1356,60 @@ def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifac
         if _COMMIT_HOOK['fail_after'] == 2:
             raise RuntimeError('[TEST] injected failure before the reference switch')
         _assert_pair_consistent(gw, gr)
+        wmeta = _file_meta(gw)
+        rmeta = _file_meta(gr)
+        ref_path = _ref_path(weight_path)
+        base = os.path.dirname(os.path.abspath(ref_path))
+        new_replaced = list(replaced)
+        if replacement and prev_owner and prev_owner not in new_replaced:
+            new_replaced.append(prev_owner)
+        if replacement:
+            new_owned = [gid]
+        else:
+            new_owned = list(owned)
+            if gid not in new_owned:
+                new_owned.append(gid)
+        pos_dict = None
+        if isinstance(resume_data, dict) and _is_int(resume_data.get('epoch')) and _is_int(resume_data.get('step')):
+            pos_dict = {'epoch': int(resume_data['epoch']), 'step': int(resume_data['step'])}
         ref = {
             'schema': GENREF_SCHEMA, 'gid': gid, 'artifacts_root': root,
-            'weight': {'relpath': os.path.relpath(os.path.abspath(gw), root)},
-            'resume': {'relpath': os.path.relpath(os.path.abspath(gr), root)},
+            'weight': {'relpath': os.path.relpath(os.path.abspath(gw), root),
+                       'sha256': wmeta['sha256'], 'bytes': wmeta['bytes']},
+            'resume': {'relpath': os.path.relpath(os.path.abspath(gr), root),
+                       'sha256': rmeta['sha256'], 'bytes': rmeta['bytes']},
+            'target': {
+                'weight': os.path.relpath(os.path.abspath(weight_path), base),
+                'resume': os.path.relpath(os.path.abspath(resume_path), base),
+            },
+            'owner_session': session_id,
+            'position': pos_dict,
+            'replaced_sessions': new_replaced,
+            'owned_gids': new_owned,
         }
-        write_atomic_text(_ref_path(weight_path), json.dumps(ref, ensure_ascii=False, indent=2))
+        write_atomic_text(ref_path, json.dumps(ref, ensure_ascii=False, indent=2))
         if _COMMIT_HOOK['fail_after'] == 3:
             raise RuntimeError('[TEST] injected failure after publication of the reference')
         _atomic_copy(gw, weight_path)
         _atomic_copy(gr, resume_path)
         _prune_generations(weight_path, resume_path, keep_gid=gid,
-                           keep_gids=(prev_gid,) if prev_gid else ())
+                           keep_gids=(prev_gid,) if prev_gid else (), owned_gids=new_owned)
         return gid, ref
     finally:
         _release_lock(lp)
 
 
-def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=()):
-    """Remove ONLY stale staged generation files belonging to THIS target pair's exact
-    stems. Foreign files, other targets (including overlapping prefixes), the current
-    generation, the preceding recoverable pair and any generation referenced by a
-    completion record are preserved. General retention/cleanup policy is deferred to its
-    own task. يحذف أجيال الهدف نفسه فقط بعد النشر الحالي."""
+def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=(), owned_gids=None):
+    """Remove ONLY stale staged generation files that this target positively owns:
+    a gid is deletable only when it is listed in the committed reference's owned_gids
+    list for THIS target pair. Filename shape alone never establishes ownership, so
+    unowned/foreign files, sentinels, other targets (including overlapping prefixes),
+    the current generation, the preceding recoverable pair and any generation referenced
+    by a completion record are preserved. When ownership is uncertain files are retained.
+    يحذف أجيال الهدف نفسه المؤكدة الملكية فقط بعد النشر الحالي."""
+    if owned_gids is None:
+        owned_gids = []
+    owned_set = {g for g in owned_gids if isinstance(g, str) and g}
     targets = []
     for p in (weight_path, resume_path):
         ap = os.path.abspath(p)
@@ -1307,6 +1447,8 @@ def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=()):
             if n in protected_names:
                 continue
             gid = n[len(prefix):-4]
+            if gid not in owned_set:
+                continue  # ownership not proven for this target: retain
             if gid in protected_gids:
                 continue
             try:
@@ -1496,7 +1638,8 @@ def inspect_completion_record(weight_path, expected_stage=None, expected_session
     return RecordResult('valid', True, 'final output verified', record, selection=selection)
 
 
-def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=None, artifacts_root=None):
+def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=None, artifacts_root=None,
+                         expected_gid=None):
     """Certify the COMMITTED generation pair: resolve it, verify final counters + FP16-vs-
     checkpoint tensor equality + finite values, then atomically publish a record binding both
     entries and the run identity. Never certifies a scratch/mid-plan/absent-session state.
@@ -1514,6 +1657,23 @@ def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=N
             raise ResumeError(10, f'[FINAL] target is owned by session {owner.get("session_id")!r}, not {session_id!r} / جلسة أخرى تملك الهدف')
     lp = _acquire_lock(weight_path)
     try:
+        # Recheck ownership under the writer lock immediately before publication.
+        state, ref_now = _load_ref_readonly(weight_path)
+        if state == 'invalid':
+            raise ResumeError(10, f'[FINAL] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
+        owner_now = _read_owner(weight_path)
+        if owner_now is not None:
+            if owner_now.get('schema') != OWNER_SCHEMA:
+                raise ResumeError(10, f'[FINAL] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
+            if owner_now.get('session_id') != session_id:
+                raise ResumeError(10, f'[FINAL] target is owned by session {owner_now.get("session_id")!r}, not {session_id!r} / جلسة أخرى تملك الهدف')
+        if state == 'ok' and isinstance(ref_now, dict) and ref_now.get('schema') == GENREF_SCHEMA:
+            if ref_now.get('owner_session') is not None and ref_now.get('owner_session') != session_id:
+                raise ResumeError(10, f'[FINAL] committed generation owner {ref_now.get("owner_session")!r} != publisher {session_id!r} / مالك الجيل لا يطابق الناشر')
+        if expected_gid is not None:
+            gid_now = ref_now.get('gid') if isinstance(ref_now, dict) else None
+            if state != 'ok' or gid_now != expected_gid:
+                raise ResumeError(10, f'[FINAL] stale publisher: expected committed generation {expected_gid!r} but current is {gid_now!r} / ناشر متأخر')
         w_act, r_act, _ref = resolve_committed(weight_path, resume_path)
         for p in (w_act, r_act):
             if not os.path.exists(p):

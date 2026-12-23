@@ -23,7 +23,7 @@ from trainer.trainer_utils import (
     ResumeError, resolve_weight_path, resolve_resume_path, save_resume, load_resume_strict,
     build_run_meta, atomic_torch_save, publish_final_output, verify_final_output,
     assert_within_sandbox, new_session_id, make_pair_payloads, commit_generation,
-    resolve_committed, restore_rng_state,
+    resolve_committed, restore_rng_state, read_committed_state,
 )
 
 warnings.filterwarnings('ignore')
@@ -31,6 +31,7 @@ warnings.filterwarnings('ignore')
 # Set True inside the loop as soon as one optimizer update happens this run; used so a
 # session that resumes already at plan end never re-publishes (no rewrite).
 DID_WORK = False
+COMMIT_CTX = {'expected_gid': None, 'expected_owner': None, 'allow_new': False}
 
 
 def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_step=0, wandb=None):
@@ -76,8 +77,14 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
             model.eval()
             assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
             weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb)
-            commit_generation(weight_path, resume_path, weight_obj, resume_data,
-                              allow_new_session=bool(getattr(args, 'overwrite', 0) == 1))
+            new_gid, _new_ref = commit_generation(
+                weight_path, resume_path, weight_obj, resume_data,
+                allow_new_session=COMMIT_CTX['allow_new'],
+                expected_prev_gid=COMMIT_CTX['expected_gid'],
+                expected_owner_session=COMMIT_CTX['expected_owner'])
+            COMMIT_CTX['expected_gid'] = new_gid
+            COMMIT_CTX['expected_owner'] = None
+            COMMIT_CTX['allow_new'] = False
             model.train()
             while next_save <= step:
                 next_save += args.save_interval
@@ -142,9 +149,14 @@ if __name__ == "__main__":
         # ===== Fresh / initial-weight start: never clobber an existing or completed session =====
         if args.from_resume != 1:
             rec_ok, rec_reason, _ = verify_final_output(weight_path)
-            existing = os.path.exists(weight_path) or os.path.exists(resume_path)
+            cur_committed = read_committed_state(weight_path)
+            existing = os.path.exists(weight_path) or os.path.exists(resume_path) or (cur_committed['gid'] is not None)
             if (existing or rec_ok) and args.overwrite != 1:
                 raise ResumeError(7, f'[STOP] refusing to overwrite existing session output {weight_path} (final={rec_ok}: {rec_reason}); pass --overwrite 1 to replace it / أوقف الكتابة فوق جلسة موجودة')
+            COMMIT_CTX.update(
+                expected_gid=cur_committed['gid'] if args.overwrite == 1 else None,
+                expected_owner=cur_committed['owner'] if args.overwrite == 1 else None,
+                allow_new=bool(args.overwrite == 1 and (cur_committed['gid'] is not None or cur_committed['owner'] is not None)))
 
         # ===== Build model + tokenizer + data (needed to fingerprint the plan) =====
         session_id = new_session_id()
@@ -169,15 +181,21 @@ if __name__ == "__main__":
         resume_rng_state = None
         if args.from_resume == 1:
             _w_act, r_act, _ref = resolve_committed(weight_path, resume_path)
+            COMMIT_CTX.update(
+                expected_gid=_ref.get('gid') if isinstance(_ref, dict) else None,
+                expected_owner=_ref.get('owner_session') if isinstance(_ref, dict) and _ref.get('schema') == 'wameed.genref.v2' else None,
+                allow_new=False)
             ckp = load_resume_strict(r_act, run_meta, require_scaler=scaler.is_enabled(),
                                      model=model, optimizer=optimizer, require_session=True)
+            stored_sid = (ckp.get('run_meta') or {}).get('session_id')
+            if not isinstance(stored_sid, str) or not stored_sid.strip():
+                raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
+            if COMMIT_CTX['expected_owner'] is not None and COMMIT_CTX['expected_owner'] != stored_sid:
+                raise ResumeError(10, f'[RESUME] committed generation owner {COMMIT_CTX["expected_owner"]!r} != saved session {stored_sid!r} / مالك الجيل لا يطابق الجلسة')
             model.load_state_dict(ckp['model'], strict=True)
             optimizer.load_state_dict(ckp['optimizer'])
             if scaler.is_enabled() and ckp.get('scaler'):
                 scaler.load_state_dict(ckp['scaler'])
-            stored_sid = (ckp.get('run_meta') or {}).get('session_id')
-            if not isinstance(stored_sid, str) or not stored_sid.strip():
-                raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
             session_id = stored_sid
             run_meta['session_id'] = stored_sid
             resume_rng_state = ckp.get('rng_state')
@@ -220,7 +238,8 @@ if __name__ == "__main__":
 
         # ===== Publish a completion record only when this run produced the final outputs =====
         if is_main_process() and DID_WORK:
-            publish_final_output(weight_path, resume_path, run_meta, stage='pretrain', session_id=session_id)
+            publish_final_output(weight_path, resume_path, run_meta, stage='pretrain', session_id=session_id,
+                                 expected_gid=COMMIT_CTX['expected_gid'])
             Logger(f'[FINAL] completion record published for {weight_path} / نُشرت شهادة الإكمال')
 
 
