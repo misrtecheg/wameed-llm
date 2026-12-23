@@ -24,6 +24,7 @@ from trainer.trainer_utils import (
     verify_final_output, assert_within_sandbox, legacy_base_evidence, build_and_load_model,
     inspect_completion_record, new_session_id, make_pair_payloads, commit_generation,
     resolve_committed, restore_rng_state, read_committed_state, _ref_path as _genref_path,
+    check_destination_targets, validate_committed_loaded, paths_same,
 )
 
 warnings.filterwarnings('ignore')
@@ -200,8 +201,6 @@ if __name__ == "__main__":
     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
     setup_seed(args.seed + (dist.get_rank() if dist.is_initialized() else 0))
 
-    os.makedirs(args.save_dir, exist_ok=True)
-    os.makedirs(args.resume_dir, exist_ok=True)
     lm_config = WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
 
     # Guards run before anything is loaded so a wrong base weight cannot be trained on.
@@ -218,15 +217,17 @@ if __name__ == "__main__":
         _base_tokenizer_identity = None
 
         # Output must never alias the input base weight: refuse even with --overwrite so a
-        # write cannot destroy the source it reads from.
+        # write cannot destroy the source it reads from. Compare canonical and resolved paths.
         if args.from_weight != 'none':
-            ba = os.path.normcase(os.path.abspath(base_weight_path))
-            oa = os.path.normcase(os.path.abspath(out_weight_path))
-            ra = os.path.normcase(os.path.abspath(out_resume_path))
             base_resume = base_weight_path[:-4] + '_resume.pth' if base_weight_path.endswith('.pth') else base_weight_path + '_resume.pth'
-            bra = os.path.normcase(os.path.abspath(base_resume))
-            if oa == ba or ra == ba or oa == bra:
+            if paths_same(out_weight_path, base_weight_path) or paths_same(out_resume_path, base_weight_path) \
+                    or paths_same(out_weight_path, base_resume):
                 raise ResumeError(7, f'[STOP] refusing to write SFT output onto its own base weight ({base_weight_path}); choose a different --save_weight/--save_dir / لا تُكتب المخرجات فوق الوزن الأساسي')
+
+        # Both destinations must be bound to this exact target before any mutation.
+        check_destination_targets(out_weight_path, out_resume_path)
+        os.makedirs(args.save_dir, exist_ok=True)
+        os.makedirs(args.resume_dir, exist_ok=True)
 
         # Fresh / base-weight start: never clobber an existing or completed SFT output.
         if args.from_resume != 1:
@@ -324,6 +325,7 @@ if __name__ == "__main__":
                 raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
             if COMMIT_CTX['expected_owner'] is not None and COMMIT_CTX['expected_owner'] != stored_sid:
                 raise ResumeError(10, f'[RESUME] committed generation owner {COMMIT_CTX["expected_owner"]!r} != saved session {stored_sid!r} / مالك الجيل لا يطابق الجلسة')
+            validate_committed_loaded(_ref, out_weight_path, out_resume_path, _w_act, r_act, ckp)
             model.load_state_dict(ckp['model'], strict=True)
             optimizer.load_state_dict(ckp['optimizer'])
             if scaler.is_enabled() and ckp.get('scaler'):

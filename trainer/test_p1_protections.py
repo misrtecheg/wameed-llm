@@ -354,7 +354,8 @@ class HelperUnit(unittest.TestCase):
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
             torch.save({'w': torch.ones(4)}, w)
             torch.save(self._valid_ckp(), r)
-            tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1')
+            tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
+                                    allow_legacy_uncommitted=True)
             ok, reason, rec = tu.verify_final_output(w)
             self.assertTrue(ok, reason)
             self.assertIn('wameed.final.v1', rec['schema'])
@@ -381,7 +382,8 @@ class HelperUnit(unittest.TestCase):
             torch.save({'w': torch.ones(4)}, w)
             torch.save(self._valid_ckp(step=1), r)  # nonterminal (E=1,B=3)
             try:
-                tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1')
+                tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
+                                        allow_legacy_uncommitted=True)
                 self.fail('expected code 10')
             except tu.ResumeError as e:
                 self.assertEqual(e.code, 10)
@@ -400,7 +402,8 @@ class HelperUnit(unittest.TestCase):
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
             torch.save({'w': torch.ones(4)}, w)
             torch.save(self._valid_ckp(), r)
-            tu.publish_final_output(w, r, _meta(), stage='full_sft', session_id='s1')
+            tu.publish_final_output(w, r, _meta(), stage='full_sft', session_id='s1',
+                                    allow_legacy_uncommitted=True)
             # a full_sft record cannot qualify as a pretrain base
             rr = tu.inspect_completion_record(w, expected_stage='pretrain')
             self.assertFalse(rr.ok)
@@ -411,7 +414,8 @@ class HelperUnit(unittest.TestCase):
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
             torch.save({'w': torch.ones(4)}, w)
             torch.save(self._valid_ckp(), r)
-            tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1')
+            tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
+                                    allow_legacy_uncommitted=True)
             rec = json.loads(open(tu._record_path(w), encoding='utf-8').read())
             del rec['files']['resume']
             with open(tu._record_path(w), 'w', encoding='utf-8') as f:
@@ -427,7 +431,8 @@ class HelperUnit(unittest.TestCase):
             w = wpath(inner, 't'); r = rpath(inner, 't')
             torch.save({'w': torch.ones(4)}, w)
             torch.save(self._valid_ckp(), r)
-            tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1')
+            tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
+                                    allow_legacy_uncommitted=True)
             # relocate the whole bundle preserving relative layout, then verify at the new home
             moved = os.path.join(d, 'dst')
             shutil.copytree(inner, moved)
@@ -778,7 +783,8 @@ class SftIntegration(unittest.TestCase):
                'epoch': 0, 'step': 3, 'world_size': 1, 'scaler': None,
                'run_meta': _meta(epochs=1, iters_per_epoch=3)}
         torch.save(ckp, rp)
-        tu.publish_final_output(bp, rp, _meta(), stage='full_sft', session_id='x1')
+        tu.publish_final_output(bp, rp, _meta(), stage='full_sft', session_id='x1',
+                                allow_legacy_uncommitted=True)
         rc, out = run_trainer(SFT, bd, self._args(os.path.join(bd, 'out'), bd, os.path.join(bd, 'ckp'), self.data, from_weight='pretrain_real'))
         self.assertEqual(rc, 8)
 

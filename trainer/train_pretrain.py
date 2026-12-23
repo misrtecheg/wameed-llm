@@ -24,6 +24,7 @@ from trainer.trainer_utils import (
     build_run_meta, atomic_torch_save, publish_final_output, verify_final_output,
     assert_within_sandbox, new_session_id, make_pair_payloads, commit_generation,
     resolve_committed, restore_rng_state, read_committed_state,
+    check_destination_targets, validate_committed_loaded,
 )
 
 warnings.filterwarnings('ignore')
@@ -130,8 +131,6 @@ if __name__ == "__main__":
     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
     setup_seed(args.seed + (dist.get_rank() if dist.is_initialized() else 0))
 
-    os.makedirs(args.save_dir, exist_ok=True)
-    os.makedirs(args.resume_dir, exist_ok=True)
     vocab_size = load_tokenizer_vocab_size(args.tokenizer_json)
     Logger(f'Vocabulary size from {args.tokenizer_json}: {vocab_size}')
     lm_config = WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers,
@@ -146,6 +145,11 @@ if __name__ == "__main__":
     resume_path = resolve_resume_path(args.resume_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
 
     try:
+        # Destination binding check is read-only and runs before creating directories,
+        # loading data or applying any optimizer update.
+        check_destination_targets(weight_path, resume_path)
+        os.makedirs(args.save_dir, exist_ok=True)
+        os.makedirs(args.resume_dir, exist_ok=True)
         # ===== Fresh / initial-weight start: never clobber an existing or completed session =====
         if args.from_resume != 1:
             rec_ok, rec_reason, _ = verify_final_output(weight_path)
@@ -192,6 +196,7 @@ if __name__ == "__main__":
                 raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
             if COMMIT_CTX['expected_owner'] is not None and COMMIT_CTX['expected_owner'] != stored_sid:
                 raise ResumeError(10, f'[RESUME] committed generation owner {COMMIT_CTX["expected_owner"]!r} != saved session {stored_sid!r} / مالك الجيل لا يطابق الجلسة')
+            validate_committed_loaded(_ref, weight_path, resume_path, _w_act, r_act, ckp)
             model.load_state_dict(ckp['model'], strict=True)
             optimizer.load_state_dict(ckp['optimizer'])
             if scaler.is_enabled() and ckp.get('scaler'):

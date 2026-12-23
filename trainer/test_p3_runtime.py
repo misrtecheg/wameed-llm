@@ -91,7 +91,8 @@ def _make_verified(save_dir, weight, model, tok, stage='full_sft', E=2, B=5,
     rpath = wpath[:-4] + '_resume.pth'
     tu.atomic_torch_save(wobj, wpath)
     tu.atomic_torch_save(rdata, rpath)
-    tu.publish_final_output(wpath, rpath, meta, stage, session_id='sess-test-1')
+    tu.publish_final_output(wpath, rpath, meta, stage, session_id='sess-test-1',
+                            allow_legacy_uncommitted=True)
     return wpath, rpath, meta
 
 
@@ -105,7 +106,8 @@ def _publish_with_meta(save_dir, weight, model, meta, hidden):
     tu.atomic_torch_save(wobj, wpath)
     tu.atomic_torch_save(rdata, rpath)
     tu.publish_final_output(wpath, rpath, meta, meta['stage'],
-                            session_id=meta.get('session_id') or 'sess-agree')
+                            session_id=meta.get('session_id') or 'sess-agree',
+                            allow_legacy_uncommitted=True)
     return wpath, rpath
 
 
