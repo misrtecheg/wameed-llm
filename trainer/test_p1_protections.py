@@ -352,7 +352,7 @@ class HelperUnit(unittest.TestCase):
     def test_publish_verify_and_content_change(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            torch.save({'w': torch.ones(4)}, w)
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, w)
             torch.save(self._valid_ckp(), r)
             tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
                                     allow_legacy_uncommitted=True)
@@ -360,7 +360,7 @@ class HelperUnit(unittest.TestCase):
             self.assertTrue(ok, reason)
             self.assertIn('wameed.final.v1', rec['schema'])
             self.assertEqual(set(rec['files']), {'weight', 'resume'})
-            torch.save({'w': torch.zeros(9)}, w)
+            torch.save({'w': torch.zeros(9, dtype=torch.float16)}, w)
             ok2, reason2, _ = tu.verify_final_output(w)
             self.assertFalse(ok2)
             self.assertIn('changed', reason2)
@@ -368,7 +368,7 @@ class HelperUnit(unittest.TestCase):
     def test_publish_requires_session_id(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            torch.save({'w': torch.ones(4)}, w)
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, w)
             torch.save(self._valid_ckp(), r)
             try:
                 tu.publish_final_output(w, r, _meta(), stage='pretrain')
@@ -379,7 +379,7 @@ class HelperUnit(unittest.TestCase):
     def test_publish_terminal_position_required(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            torch.save({'w': torch.ones(4)}, w)
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, w)
             torch.save(self._valid_ckp(step=1), r)  # nonterminal (E=1,B=3)
             try:
                 tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
@@ -400,9 +400,10 @@ class HelperUnit(unittest.TestCase):
     def test_record_wrong_stage_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            torch.save({'w': torch.ones(4)}, w)
-            torch.save(self._valid_ckp(), r)
-            tu.publish_final_output(w, r, _meta(), stage='full_sft', session_id='s1',
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, w)
+            sft_meta = _meta(stage='full_sft')
+            torch.save(self._valid_ckp(run_meta=sft_meta), r)
+            tu.publish_final_output(w, r, sft_meta, stage='full_sft', session_id='s1',
                                     allow_legacy_uncommitted=True)
             # a full_sft record cannot qualify as a pretrain base
             rr = tu.inspect_completion_record(w, expected_stage='pretrain')
@@ -412,7 +413,7 @@ class HelperUnit(unittest.TestCase):
     def test_record_missing_resume_entry_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            torch.save({'w': torch.ones(4)}, w)
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, w)
             torch.save(self._valid_ckp(), r)
             tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
                                     allow_legacy_uncommitted=True)
@@ -429,7 +430,7 @@ class HelperUnit(unittest.TestCase):
             inner = os.path.join(d, 'src'); os.makedirs(os.path.join(inner, 'out'))
             os.makedirs(os.path.join(inner, 'ckp'))
             w = wpath(inner, 't'); r = rpath(inner, 't')
-            torch.save({'w': torch.ones(4)}, w)
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, w)
             torch.save(self._valid_ckp(), r)
             tu.publish_final_output(w, r, _meta(), stage='pretrain', session_id='s1',
                                     allow_legacy_uncommitted=True)
@@ -443,8 +444,8 @@ class HelperUnit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             wa = os.path.join(d, 'a.pth'); ra = os.path.join(d, 'ar.pth')
             wb = os.path.join(d, 'b.pth')
-            torch.save({'w': torch.ones(4)}, wa)
-            torch.save({'w': torch.full((4,), 7.0)}, wb)
+            torch.save({'w': torch.ones(4, dtype=torch.float16)}, wa)
+            torch.save({'w': torch.full((4,), 7.0, dtype=torch.float16)}, wb)
             torch.save(self._valid_ckp(), ra)
             try:
                 tu._assert_pair_consistent(wb, ra)  # weight from gen B, resume from gen A
@@ -463,17 +464,20 @@ class HelperUnit(unittest.TestCase):
 
     # ---- E: generation commit / recoverable saves ----
     def _pair(self, n):
-        return {'w': torch.full((4,), float(n))}
+        return {'w': torch.full((4,), float(n), dtype=torch.float16)}
+
+    def _resume_model(self, n):
+        return {'w': torch.full((4,), float(n), dtype=torch.float32)}
 
     def test_commit_then_interrupt_after_first_replacement(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            tu.commit_generation(w, r, self._pair(1), self._valid_ckp(model=self._pair(1), step=3))
+            tu.commit_generation(w, r, self._pair(1), self._valid_ckp(model=self._resume_model(1), step=3))
             good_w, good_r, _ = tu.resolve_committed(w, r)
             before = sha(good_w)
             tu._COMMIT_HOOK['fail_after'] = 1
             try:
-                tu.commit_generation(w, r, self._pair(2), self._valid_ckp(model=self._pair(2), step=3))
+                tu.commit_generation(w, r, self._pair(2), self._valid_ckp(model=self._resume_model(2), step=3))
                 self.fail('expected injected failure')
             except RuntimeError:
                 pass
@@ -488,12 +492,12 @@ class HelperUnit(unittest.TestCase):
     def test_commit_then_interrupt_before_reference_switch(self):
         with tempfile.TemporaryDirectory() as d:
             w = os.path.join(d, 'w.pth'); r = os.path.join(d, 'r.pth')
-            tu.commit_generation(w, r, self._pair(1), self._valid_ckp(model=self._pair(1), step=3))
+            tu.commit_generation(w, r, self._pair(1), self._valid_ckp(model=self._resume_model(1), step=3))
             w0, r0, _ = tu.resolve_committed(w, r)
             before = sha(w0)
             tu._COMMIT_HOOK['fail_after'] = 2
             try:
-                tu.commit_generation(w, r, self._pair(2), self._valid_ckp(model=self._pair(2), step=3))
+                tu.commit_generation(w, r, self._pair(2), self._valid_ckp(model=self._resume_model(2), step=3))
             except RuntimeError:
                 pass
             finally:
@@ -777,13 +781,13 @@ class SftIntegration(unittest.TestCase):
         bd = os.path.join(self.root, 'sftrec'); os.makedirs(bd)
         bp = os.path.join(bd, 'pretrain_real_384.pth')
         rp = tu.resolve_resume_path(bd, 'pretrain_real', 384, False)
-        torch.save({'w': torch.ones(4)}, bp)
+        torch.save({'w': torch.ones(4, dtype=torch.float16)}, bp)
         # build a minimal certified pair via publish then flip stage to full_sft
         ckp = {'model': {'w': torch.ones(4)}, 'optimizer': {'state': {'0': {'step': torch.tensor(3)}}, 'param_groups': [{'lr': 1.0}]},
                'epoch': 0, 'step': 3, 'world_size': 1, 'scaler': None,
-               'run_meta': _meta(epochs=1, iters_per_epoch=3)}
+               'run_meta': _meta(epochs=1, iters_per_epoch=3, stage='full_sft')}
         torch.save(ckp, rp)
-        tu.publish_final_output(bp, rp, _meta(), stage='full_sft', session_id='x1',
+        tu.publish_final_output(bp, rp, _meta(stage='full_sft'), stage='full_sft', session_id='x1',
                                 allow_legacy_uncommitted=True)
         rc, out = run_trainer(SFT, bd, self._args(os.path.join(bd, 'out'), bd, os.path.join(bd, 'ckp'), self.data, from_weight='pretrain_real'))
         self.assertEqual(rc, 8)

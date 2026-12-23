@@ -327,6 +327,8 @@ def sha256_file(path, chunk=1 << 20):
 RECORD_SCHEMA = 'wameed.final.v1'
 GENREF_SCHEMA = 'wameed.genref.v2'
 GENREF_LEGACY_SCHEMA = 'wameed.genref.v1'
+RESUME_FORMAT = 'wameed.resume.v2'
+PARAMTRACE_SCHEMA = 'wameed.paramtrace.v1'
 SPECIAL_TOKEN_ATTRS = ('bos_token', 'eos_token', 'unk_token', 'pad_token',
                        'sep_token', 'cls_token', 'mask_token', 'additional_special_tokens')
 
@@ -445,9 +447,11 @@ def _atomic_copy(src, dst):
 
 
 def _assert_pair_consistent(weight_file, resume_file):
-    """Require the FP16 export to equal the checkpoint model converted to FP16 exactly,
-    with finite FP32 values and matching keys/shapes. Binds the two files to one
-    generation so a mixed pair can never be certified. رتبط تصدير FP16 بحالة نقطة الاستئناف."""
+    """Require the FP16 export and FP32 resume to be one immutable generation:
+    expected dtypes (weight float16, resume model float32), matching keys and shapes,
+    finite values in BOTH representations and exact FP32->FP16 conversion equality.
+    An FP32 value whose FP16 export overflows to infinity is therefore rejected before
+    any pointer or record publication. رتبط تصدير FP16 بحالة نقطة الاستئناف."""
     w = torch.load(weight_file, map_location='cpu', weights_only=True)
     ck = torch.load(resume_file, map_location='cpu', weights_only=True)
     if not isinstance(w, dict) or not isinstance(ck, dict):
@@ -459,11 +463,19 @@ def _assert_pair_consistent(weight_file, resume_file):
         raise ResumeError(10, '[SAVE] weight/resume key mismatch / اختلاف مفاتيح الحالة')
     for k, v in m.items():
         t = w[k]
+        if not torch.is_tensor(v) or not torch.is_tensor(t):
+            raise ResumeError(10, f'[SAVE] non-tensor entry on {k} / مدخل ليس موترًا')
         if tuple(t.shape) != tuple(v.shape):
             raise ResumeError(10, f'[SAVE] shape mismatch on {k} / اختلاف الأشكال')
+        if v.dtype != torch.float32:
+            raise ResumeError(10, f'[SAVE] resume model dtype on {k} is {v.dtype}, expected float32 / نوع موتر الاستئناف غير متوقع')
+        if t.dtype != torch.float16:
+            raise ResumeError(10, f'[SAVE] weight export dtype on {k} is {t.dtype}, expected float16 / نوع التصدير غير متوقع')
         if not bool(torch.isfinite(v).all()):
             raise ResumeError(10, f'[SAVE] non-finite checkpoint value in {k} / قيم غير منتهية')
-        if not torch.equal(t, v.half()):
+        if not bool(torch.isfinite(t).all()):
+            raise ResumeError(10, f'[SAVE] non-finite FP16 export value in {k} (possible overflow) / قيم تصدير غير منتهية')
+        if not torch.equal(t, v.to(torch.float16)):
             raise ResumeError(10, f'[SAVE] FP16 export != resume model on {k} / عدم تطابق التحويل')
     return True
 
@@ -792,6 +804,239 @@ def _validate_scaler_state(state, require_scaler=False):
     return True
 
 
+def _validate_rng_state(state):
+    """Validate a saved RNG snapshot BEFORE it is applied. Every saved stream must be
+    structurally valid and accepted by the corresponding RNG implementation; malformed or
+    missing entries raise ResumeError(5) with an explicit rng diagnostic."""
+    if not isinstance(state, dict):
+        raise ResumeError(5, f'[RESUME] rng state is {type(state).__name__}, expected dict / حالة العشوائية غير سليمة')
+    for key in ('torch_cpu', 'torch_cuda', 'python', 'numpy'):
+        if key not in state:
+            raise ResumeError(5, f'[RESUME] rng state missing {key} / حقل عشوائية مفقود')
+    t = state.get('torch_cpu')
+    expect_shape = tuple(torch.get_rng_state().shape)
+    if not torch.is_tensor(t) or t.dtype != torch.uint8 or t.device.type != 'cpu' \
+            or tuple(t.shape) != expect_shape:
+        raise ResumeError(5, f'[RESUME] rng torch_cpu state is malformed: expected uint8 CPU tensor of shape {expect_shape} / حالة عشوائية تالفة')
+    try:
+        _g = torch.Generator()
+        _g.set_state(t.clone())
+    except Exception as exc:
+        raise ResumeError(5, f'[RESUME] rng torch_cpu state rejected by torch: {exc} / حالة عشوائية تالفة')
+    cuda = state.get('torch_cuda')
+    if not isinstance(cuda, (list, tuple)):
+        raise ResumeError(5, f'[RESUME] rng torch_cuda must be a list/tuple of uint8 tensors / حالة عشوائية تالفة')
+    for i, s in enumerate(cuda):
+        if not torch.is_tensor(s) or s.dtype != torch.uint8 or s.device.type != 'cpu' or s.ndim != 1:
+            raise ResumeError(5, f'[RESUME] rng torch_cuda entry {i} is malformed / حالة عشوائية تالفة')
+    py = state.get('python')
+    if py is not None:
+        if not isinstance(py, (list, tuple)) or len(py) != 3:
+            raise ResumeError(5, '[RESUME] rng python state is malformed / حالة عشوائية تالفة')
+        try:
+            inner = tuple(py[1])
+        except Exception:
+            raise ResumeError(5, '[RESUME] rng python state is malformed / حالة عشوائية تالفة')
+        try:
+            random.Random().setstate((py[0], inner, py[2]))
+        except Exception as exc:
+            raise ResumeError(5, f'[RESUME] rng python state rejected: {exc} / حالة عشوائية تالفة')
+    nps = state.get('numpy')
+    if nps is not None:
+        if not isinstance(nps, (list, tuple)) or len(nps) != 5:
+            raise ResumeError(5, '[RESUME] rng numpy state is malformed / حالة عشوائية تالفة')
+        try:
+            alg, keys, pos, has_g, cached = nps[0], nps[1], nps[2], nps[3], nps[4]
+            if not isinstance(alg, str) or not alg:
+                raise ValueError('algorithm name must be a nonempty string')
+            if not isinstance(keys, (list, tuple)) or not keys:
+                raise ValueError('key array must be a nonempty list')
+            if any(not _is_int(k) or k < 0 or k > 0xFFFFFFFF for k in keys):
+                raise ValueError('key array contains invalid uint32 entries')
+            if not _is_int(pos) or pos < 0 or not _is_int(has_g) or has_g not in (0, 1):
+                raise ValueError('state counters are invalid')
+            if isinstance(cached, bool) or not isinstance(cached, (int, float)) or not math.isfinite(float(cached)):
+                raise ValueError('cached gaussian value is invalid')
+            np.random.RandomState().set_state(
+                (alg, np.array(keys, dtype=np.uint32), int(pos), int(has_g), float(cached)))
+        except Exception as exc:
+            raise ResumeError(5, f'[RESUME] rng numpy state is malformed: {exc} / حالة عشوائية تالفة')
+    return True
+
+
+def _validate_param_trace(trace, ckp, model, optimizer, saved_state_ids, group_ids):
+    """Validate the parameter trace against the saved optimizer state and (when provided)
+    the live model/optimizer. Distinguishes an ACTIVE parameter whose state entry was lost
+    (corruption) from a genuinely never-updated/stateless or frozen/tied parameter."""
+    if not isinstance(trace, dict):
+        raise ResumeError(5, '[RESUME] parameter trace is missing or malformed / أثر المعاملات مفقود')
+    if trace.get('schema') != PARAMTRACE_SCHEMA:
+        raise ResumeError(5, f'[RESUME] parameter trace schema mismatch: {trace.get("schema")!r} / مخطط أثر المعاملات غير معروف')
+    stateful = trace.get('stateful_ids')
+    stateless = trace.get('stateless_ids')
+    entries = trace.get('entries')
+    for name, val in (('stateful_ids', stateful), ('stateless_ids', stateless)):
+        if not isinstance(val, list) or any(not _is_int(x) or x < 0 for x in val):
+            raise ResumeError(5, f'[RESUME] parameter trace {name} is malformed / أثر المعاملات تالف')
+        if len(set(val)) != len(val):
+            raise ResumeError(5, f'[RESUME] parameter trace {name} has duplicate ids / أثر المعاملات تالف')
+    if not isinstance(entries, dict):
+        raise ResumeError(5, '[RESUME] parameter trace entries are malformed / أثر المعاملات تالف')
+    trace_state = set(int(x) for x in stateful)
+    trace_stateless = set(int(x) for x in stateless)
+    saved_set = set(int(x) for x in saved_state_ids)
+    group_set = set(int(x) for x in group_ids)
+    lost = sorted(trace_state - saved_set)
+    if lost:
+        raise ResumeError(5, f'[RESUME] lost optimizer state for parameter(s) {lost} recorded as updated in the parameter trace / فقدان حالة محسّن لمعامل مُحدّث')
+    extra = sorted(saved_set - trace_state)
+    if extra:
+        raise ResumeError(5, f'[RESUME] optimizer state present for parameter(s) {extra} absent from the parameter trace stateful ids / حالة محسّن غير مطابقة للأثر')
+    if trace_stateless != (group_set - saved_set):
+        raise ResumeError(5, '[RESUME] parameter trace stateless_ids do not match the optimizer parameter groups and saved state / أثر المعاملات لا يطابق المجموعات')
+    if set(entries.keys()) != set(ckp['model'].keys()):
+        raise ResumeError(5, '[RESUME] parameter trace entries do not match the saved model keys / أثر المعاملات لا يطابق مفاتيح النموذج')
+    for k, ent in entries.items():
+        if not isinstance(ent, dict):
+            raise ResumeError(5, f'[RESUME] parameter trace entry {k} is malformed / أثر المعاملات تالف')
+        kind = ent.get('kind')
+        if kind not in ('parameter', 'buffer'):
+            raise ResumeError(5, f'[RESUME] parameter trace entry {k} has unknown kind {kind!r} / أثر المعاملات تالف')
+        oid = ent.get('optimizer_id')
+        if oid is not None and (not _is_int(oid) or oid < 0):
+            raise ResumeError(5, f'[RESUME] parameter trace entry {k} has invalid optimizer id / أثر المعاملات تالف')
+        for flag in ('requires_grad', 'tied', 'stateful'):
+            if not isinstance(ent.get(flag), bool):
+                raise ResumeError(5, f'[RESUME] parameter trace entry {k} has invalid {flag} flag / أثر المعاملات تالف')
+        if kind == 'buffer':
+            if oid is not None or ent['requires_grad'] or ent['tied'] or ent['stateful']:
+                raise ResumeError(5, f'[RESUME] parameter trace entry {k} is a buffer with parameter flags / أثر المعاملات تالف')
+        else:
+            if oid is not None and oid not in group_set:
+                raise ResumeError(5, f'[RESUME] parameter trace entry {k} references optimizer id {oid} outside the saved groups / أثر المعاملات تالف')
+            if ent['stateful'] != (oid is not None and oid in saved_set):
+                raise ResumeError(5, f'[RESUME] parameter trace stateful flag for {k} disagrees with the saved optimizer state / أثر المعاملات تالف')
+    if model is not None:
+        live_params = {}
+        counts = {}
+        for n, p in model.named_parameters(remove_duplicate=False):
+            live_params[n] = p
+            counts[id(p)] = counts.get(id(p), 0) + 1
+        live_buffers = {}
+        for n, b in model.named_buffers(remove_duplicate=False):
+            live_buffers[n] = b
+        live_pidx = {}
+        if optimizer is not None:
+            nxt = 0
+            for g in optimizer.param_groups:
+                for p in g['params']:
+                    if id(p) not in live_pidx:
+                        live_pidx[id(p)] = nxt
+                        nxt += 1
+        for k, ent in entries.items():
+            if k in live_params:
+                p = live_params[k]
+                if ent['kind'] != 'parameter':
+                    raise ResumeError(5, f'[RESUME] parameter trace classifies live parameter {k} as {ent["kind"]!r} / أثر المعاملات لا يطابق النموذج')
+                if ent['requires_grad'] != bool(getattr(p, 'requires_grad', False)):
+                    raise ResumeError(5, f'[RESUME] parameter trace requires_grad mismatch for {k} / أثر المعاملات لا يطابق النموذج')
+                if ent['tied'] != (counts.get(id(p), 1) > 1):
+                    raise ResumeError(5, f'[RESUME] parameter trace tied mismatch for {k} / أثر المعاملات لا يطابق النموذج')
+                if optimizer is not None:
+                    lid = live_pidx.get(id(p))
+                    if ent['optimizer_id'] != lid:
+                        raise ResumeError(5, f'[RESUME] parameter trace optimizer id mismatch for {k}: saved {ent["optimizer_id"]!r} live {lid!r} / أثر المعاملات لا يطابق المحسّن')
+                    if lid is None and ent['stateful']:
+                        raise ResumeError(5, f'[RESUME] parameter trace marks non-optimized parameter {k} stateful / أثر المعاملات لا يطابق المحسّن')
+            elif k in live_buffers:
+                if ent['kind'] != 'buffer':
+                    raise ResumeError(5, f'[RESUME] parameter trace classifies live buffer {k} as {ent["kind"]!r} / أثر المعاملات لا يطابق النموذج')
+            else:
+                raise ResumeError(5, f'[RESUME] parameter trace entry {k} has no matching live model tensor / أثر المعاملات لا يطابق النموذج')
+    return True
+
+
+def _is_real_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _validate_betas(betas, gi):
+    if not isinstance(betas, (list, tuple)) or len(betas) != 2:
+        raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid betas {betas!r}; expected two values in [0, 1) / قيم betas غير صالحة')
+    out = []
+    for b in betas:
+        if isinstance(b, bool) or not isinstance(b, (int, float)) \
+                or not math.isfinite(float(b)) or not (0.0 <= float(b) < 1.0):
+            raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid betas {betas!r}; expected two values in [0, 1) / قيم betas غير صالحة')
+        out.append(float(b))
+    return tuple(out)
+
+
+def _norm_setting(v):
+    if isinstance(v, (list, tuple)):
+        return tuple(_norm_setting(x) for x in v)
+    return v
+
+
+def _validate_optimizer_group_settings(opt, optimizer, is_new_format):
+    """Validate AdamW parameter-group settings against the intended configuration,
+    including betas in [0, 1). Learning rates are scheduling state and are intentionally
+    not compared. Returns True (no-op for non-AdamW optimizers)."""
+    saved_groups = opt['param_groups']
+    adamw_like = isinstance(optimizer, torch.optim.AdamW) or any(
+        isinstance(g, dict) and any(k in g for k in ('betas', 'eps', 'amsgrad'))
+        for g in saved_groups)
+    if not adamw_like:
+        return True
+    live_adamw = isinstance(optimizer, torch.optim.AdamW)
+    live_groups = optimizer.param_groups if live_adamw else []
+    if live_adamw:
+        if len(saved_groups) != len(live_groups):
+            raise ResumeError(5, '[RESUME] optimizer param group count does not match the configured optimizer / عدد مجموعات المحسّن غير مطابق')
+        for gi, lg in enumerate(live_groups):
+            if 'betas' in lg:
+                _validate_betas(lg['betas'], gi)
+    require_keys = ('betas', 'eps', 'weight_decay')
+    if live_adamw:
+        require_keys = ('betas', 'eps', 'weight_decay', 'amsgrad', 'maximize')
+    for gi, g in enumerate(saved_groups):
+        if not isinstance(g, dict):
+            raise ResumeError(5, f'[RESUME] optimizer param group {gi} is not a dict / مجموعة محسّن تالفة')
+        for key in require_keys:
+            if key not in g and is_new_format:
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} is missing {key} / إعداد محسّن مفقود')
+        if 'betas' in g:
+            _validate_betas(g['betas'], gi)
+        if 'eps' in g:
+            v = g['eps']
+            if not _is_real_number(v) or float(v) <= 0:
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid eps {v!r} / إعداد eps غير صالح')
+        if 'weight_decay' in g:
+            v = g['weight_decay']
+            if not _is_real_number(v) or float(v) < 0:
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid weight_decay {v!r} / إعداد weight_decay غير صالح')
+        for flag in ('amsgrad', 'maximize', 'capturable', 'differentiable', 'decoupled_weight_decay'):
+            if flag in g and not isinstance(g[flag], bool):
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid {flag} flag / إعداد {flag} غير صالح')
+        for flag in ('foreach', 'fused'):
+            if flag in g and g[flag] is not None and not isinstance(g[flag], bool):
+                raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid {flag} flag / إعداد {flag} غير صالح')
+    if live_adamw:
+        compare_keys = ('betas', 'eps', 'weight_decay', 'amsgrad', 'maximize', 'capturable',
+                        'differentiable', 'foreach', 'fused', 'decoupled_weight_decay')
+        for gi, (sg, lg) in enumerate(zip(saved_groups, live_groups)):
+            for key in compare_keys:
+                if key not in lg:
+                    continue
+                if key not in sg:
+                    if is_new_format:
+                        raise ResumeError(5, f'[RESUME] optimizer param group {gi} is missing {key} / إعداد محسّن مفقود')
+                    continue
+                if _norm_setting(sg[key]) != _norm_setting(lg[key]):
+                    raise ResumeError(5, f'[RESUME] optimizer param group {gi} {key} mismatch: saved {sg[key]!r} != configured {lg[key]!r} / إعداد محسّن غير مطابق')
+    return True
+
+
 def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scaler=False,
                        model=None, optimizer=None, require_session=False):
     """Hardened explicit resume (W02/R1-C). Refuses absence, corruption, missing fields, a
@@ -817,6 +1062,16 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
         raise ResumeError(5, '[RESUME] model/optimizer state must be dicts / بنية الحالة غير سليمة')
     if not _is_int(ckp['epoch']) or not _is_int(ckp['step']) or not _is_int(ckp['world_size']):
         raise ResumeError(5, '[RESUME] epoch/step/world_size must be plain ints (no bools) / الأنواع غير سليمة')
+    fmt = ckp.get('format')
+    if fmt is not None and fmt != RESUME_FORMAT:
+        raise ResumeError(5, f'[RESUME] unknown resume format {fmt!r} / نسخة استئناف غير معروفة')
+    is_new_format = fmt == RESUME_FORMAT
+    if is_new_format:
+        if ckp.get('rng_state') is None:
+            raise ResumeError(5, '[RESUME] new-format resume requires rng_state / حالة العشوائية مطلوبة')
+        _validate_rng_state(ckp['rng_state'])
+    elif ckp.get('rng_state') is not None:
+        _validate_rng_state(ckp['rng_state'])
     for k, t in ckp['model'].items():
         if not torch.is_tensor(t):
             raise ResumeError(5, f'[RESUME] model entry {k} is not a tensor / ليست موترًا')
@@ -915,6 +1170,11 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
         if lr is not None and (not isinstance(lr, (int, float)) or isinstance(lr, bool)
                                or not math.isfinite(float(lr)) or float(lr) < 0):
             raise ResumeError(5, f'[RESUME] optimizer param group {gi} has invalid lr / معدل تعلم غير صالح')
+    _validate_optimizer_group_settings(opt, optimizer, is_new_format)
+    group_ids = set()
+    for g in opt['param_groups']:
+        if isinstance(g, dict) and isinstance(g.get('params'), list):
+            group_ids.update(int(pi) for pi in g['params'] if _is_int(pi))
 
     def _scalar(v):
         if isinstance(v, torch.Tensor):
@@ -933,6 +1193,7 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
 
     detailed = optimizer is not None or model is not None
     steps = set()
+    state_ids = set()
     for key, s in opt['state'].items():
         if isinstance(key, bool):
             raise ResumeError(5, '[RESUME] optimizer state has an invalid parameter key / مفتاح معامل غير صالح')
@@ -942,6 +1203,9 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
             pi = int(key)
         else:
             raise ResumeError(5, f'[RESUME] optimizer state has a non-integer parameter key {key!r} / مفتاح معامل غير صالح')
+        if pi in state_ids:
+            raise ResumeError(5, f'[RESUME] duplicate optimizer state entry for parameter {pi} / حالة محسّن مكررة')
+        state_ids.add(pi)
         if optimizer is not None and pi not in param_tensors:
             raise ResumeError(5, f'[RESUME] optimizer state references unknown parameter id {pi} / مرجع معامل غير معروف')
         if not isinstance(s, dict):
@@ -969,6 +1233,13 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
                 raise ResumeError(5, f'[RESUME] negative second moment {mk} for parameter {pi} / عزم ثانٍ سالب')
             if optimizer is not None and pi in param_tensors and tuple(t.shape) != tuple(param_tensors[pi].shape):
                 raise ResumeError(5, f'[RESUME] optimizer {mk} shape mismatch for parameter {pi}: saved {tuple(t.shape)} != model {tuple(param_tensors[pi].shape)} / شكل عزم غير مطابق')
+    trace = ckp.get('param_trace')
+    if is_new_format:
+        if trace is None:
+            raise ResumeError(5, '[RESUME] new-format resume requires a parameter trace / أثر المعاملات مطلوب')
+        _validate_param_trace(trace, ckp, model, optimizer, state_ids, group_ids)
+    elif trace is not None:
+        _validate_param_trace(trace, ckp, model, optimizer, state_ids, group_ids)
     attempts = expected_update_attempts(epoch, iters, accum, step)
     if len(steps) > 1:
         raise ResumeError(5, '[RESUME] inconsistent optimizer step counters / عدّادات غير متناسقة')
@@ -1380,15 +1651,63 @@ def check_destination_targets(weight_path, resume_path, allow_legacy_uncommitted
 
 def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None):
     """Build the FP16 export and the FP32 resume payload from ONE state_dict snapshot, with
-    the optimizer update count and session id, so the two files are one immutable generation.
-    يبني التصدير FP16 وحالة FP32 من لقطة واحدة لتشكل جيلاً واحدًا."""
+    the optimizer update count, session id and a parameter trace that distinguishes
+    updated, genuinely inactive/stateless, tied and frozen parameters, so the two files are
+    one immutable generation.
+    يبني التصدير FP16 وحالة FP32 وأثر المعاملات من لقطة واحدة لتشكل جيلاً واحدًا."""
     raw = model.module if isinstance(model, DistributedDataParallel) else model
     raw = getattr(raw, '_orig_mod', raw)
     sd = raw.state_dict()
     weight_obj = {k: v.detach().half().cpu() for k, v in sd.items()}
+    opt_sd = optimizer.state_dict()
+    saved_ids = set()
+    for k in opt_sd.get('state', {}).keys():
+        if _is_int(k):
+            saved_ids.add(int(k))
+        elif isinstance(k, str) and k.isdigit():
+            saved_ids.add(int(k))
+    pidx = {}
+    nxt = 0
+    for g in optimizer.param_groups:
+        for p in g['params']:
+            if id(p) not in pidx:
+                pidx[id(p)] = nxt
+                nxt += 1
+    group_ids = set(pidx.values())
+    params = list(raw.named_parameters(remove_duplicate=False))
+    counts = {}
+    for _n, p in params:
+        counts[id(p)] = counts.get(id(p), 0) + 1
+    param_by_name = {n: p for n, p in params}
+    buf_names = {n for n, _b in raw.named_buffers(remove_duplicate=False)}
+    entries = {}
+    for k in sd.keys():
+        if k in param_by_name:
+            p = param_by_name[k]
+            oid = pidx.get(id(p))
+            entries[k] = {
+                'kind': 'parameter', 'optimizer_id': oid,
+                'requires_grad': bool(getattr(p, 'requires_grad', False)),
+                'tied': counts.get(id(p), 1) > 1,
+                'stateful': oid is not None and oid in saved_ids,
+            }
+        elif k in buf_names:
+            entries[k] = {'kind': 'buffer', 'optimizer_id': None,
+                          'requires_grad': False, 'tied': False, 'stateful': False}
+        else:
+            entries[k] = {'kind': 'buffer', 'optimizer_id': None,
+                          'requires_grad': False, 'tied': False, 'stateful': False}
+    param_trace = {
+        'schema': PARAMTRACE_SCHEMA,
+        'stateful_ids': sorted(saved_ids),
+        'stateless_ids': sorted(group_ids - saved_ids),
+        'entries': entries,
+    }
     resume_data = {
+        'format': RESUME_FORMAT,
         'model': {k: v.detach().float().cpu() for k, v in sd.items()},
-        'optimizer': optimizer.state_dict(),
+        'optimizer': opt_sd,
+        'param_trace': param_trace,
         'epoch': int(epoch), 'step': int(step),
         'world_size': dist.get_world_size() if dist.is_initialized() else 1,
         'scaler': scaler.state_dict() if scaler is not None else None,
@@ -1504,7 +1823,16 @@ def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifac
         atomic_torch_save(save_data, gr)
         if _COMMIT_HOOK['fail_after'] == 2:
             raise RuntimeError('[TEST] injected failure before the reference switch')
-        _assert_pair_consistent(gw, gr)
+        try:
+            _assert_pair_consistent(gw, gr)
+        except Exception:
+            for _p in (gw, gr):
+                try:
+                    if os.path.exists(_p):
+                        os.remove(_p)
+                except OSError:
+                    pass
+            raise
         wmeta = _file_meta(gw)
         rmeta = _file_meta(gr)
         ref_path = _ref_path(weight_path)
@@ -1942,6 +2270,8 @@ def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=N
                 raise ResumeError(6, f'[FINAL] required committed output missing: {p} / مخرج إلزامي مفقود')
         _assert_pair_consistent(w_act, r_act)
         ckp = torch.load(r_act, map_location='cpu', weights_only=True)
+        validate_committed_loaded(_ref, weight_path, resume_path, w_act, r_act, ckp,
+                                  allow_legacy=allow_legacy_uncommitted)
         e, st = int(ckp['epoch']), int(ckp['step'])
         rmeta = ckp.get('run_meta') or {}
         E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
@@ -1970,6 +2300,11 @@ def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=N
             },
             'files': {'weight': w_ent, 'resume': r_ent},
         }
+        # Validate the FULL candidate record against the selected checkpoint under the
+        # held locks before replacing any previously valid completion record.
+        ok_bind, bind_reason = _validate_record_binding(record, ckp, w_act, r_act, weight_path)
+        if not ok_bind:
+            raise ResumeError(10, f'[FINAL] candidate completion record rejected: {bind_reason} / سجل إكمال مرفوض')
         rec = write_atomic_text(_record_path(weight_path), json.dumps(record, ensure_ascii=False, indent=2))
         return rec, record
     finally:
