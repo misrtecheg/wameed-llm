@@ -1,4 +1,5 @@
-"""P4.3 focused tests: pause, safe stop, coalesced saves, failures, stop precedence and races."""
+"""P4.3/P4-R1 focused tests: pause, safe stop, coalesced saves, failures, stop precedence and races."""
+import itertools
 import os
 import shutil
 import signal
@@ -356,6 +357,291 @@ class P4ControlTests(unittest.TestCase):
         self.assertEqual(outcome['outcome'], 'completed')
         self.assertTrue(outcome['ready'])
         self.assertTrue(outcome['success'])
+
+    def test_stop_survives_sixty_four_saves_and_unread_requests_not_pruned(self):
+        s = self.new_session()
+        s.mark_verified_save(0, 2, 'gid1')
+        base = time.time() - 1000.0
+        stop_path = os.path.join(self.rdir, 'control', 'requests', 'req-stop.json')
+        self.put('stop', 'req-stop')
+        os.utime(stop_path, (base, base))
+        for i in range(64):
+            rid = 'save-%02d' % i
+            self.put('save', rid)
+            path = os.path.join(self.rdir, 'control', 'requests', rid + '.json')
+            os.utime(path, (base + i + 1, base + i + 1))
+        self.assertTrue(os.path.isfile(stop_path), 'unread stop request was pruned')
+        self.assertEqual(len(os.listdir(os.path.join(self.rdir, 'control', 'requests'))), 65)
+        s.poll_requests()
+        self.assertEqual(self.ack('req-stop')['status'], 'accepted')
+        self.assertEqual(len(s.has_pending('save')), 64)
+        calls = []
+        with self.assertRaises(sm.StopTraining):
+            s.act_on_boundary(0, 2, 2, 4, verify_fn=lambda: calls.append(1) or True)
+        self.assertEqual(calls, [1])
+        st = sm.read_json(os.path.join(self.rdir, 'status.json'))
+        self.assertEqual(st['state'], 'stopped')
+        self.assertEqual(st['pending_requests'], [])
+        self.assertEqual(st['last_transition']['command'], 'stop')
+        self.assertEqual(len(st['last_transition']['save_request_ids']), 64)
+        self.assertEqual(st['last_save']['gid'], 'gid1')
+        self.assertEqual(st['last_verified_save']['gid'], 'gid1')
+        for i in range(64):
+            ack = self.ack('save-%02d' % i)
+            self.assertEqual(ack['status'], 'applied')
+            self.assertEqual(ack['save'], {'epoch': 0, 'batch': 2})
+        self.assertEqual(self.ack('req-stop')['status'], 'accepted')
+        s.finish_stopped()
+        stop_ack = self.ack('req-stop')
+        self.assertEqual(stop_ack['status'], 'applied')
+        self.assertEqual(stop_ack['batch'], 2)
+
+    def test_admission_limit_is_explicit_and_preserves_stop(self):
+        self.new_session()
+        for i in range(sm.MAX_OUTSTANDING_NONSTOP):
+            self.put('save', 'adm-%03d' % i)
+        requests = os.path.join(self.rdir, 'control', 'requests')
+        with self.assertRaises(sm.SessionError) as cm:
+            self.put('save', 'adm-over')
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn('admission limit', str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(requests, 'adm-over.json')))
+        req = self.put('stop', 'adm-stop')
+        self.assertEqual(req['command'], 'stop')
+        dup = self.put('save', 'adm-000')
+        self.assertEqual(dup['request_id'], 'adm-000')
+        with self.assertRaises(sm.SessionError) as cm:
+            self.put('stop', 'adm-000')
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_accepted_and_tmp_survive_ack_pressure_only_settled_pruned(self):
+        s = self.new_session()
+        self.put('pause', 'keep-pause')
+        s.poll_requests()
+        self.assertEqual(self.ack('keep-pause')['status'], 'accepted')
+        requests = os.path.join(self.rdir, 'control', 'requests')
+        acks = self.acks
+        tmp = os.path.join(requests, 'inflight.json.999.deadbeef.tmp')
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write('{partial')
+        base = time.time() - 5000.0
+        os.utime(tmp, (base - 1, base - 1))
+        total = sm.CONTROL_HISTORY_RETAIN + 12
+        for i in range(total):
+            rid = 'hist-%04d' % i
+            self.put('save', rid)
+            os.utime(os.path.join(requests, rid + '.json'), (base + i, base + i))
+            sm.write_ack(self.rdir, rid, 'save', self.att, 'applied', '',
+                         save={'epoch': 0, 'batch': 0})
+        removed = total - sm.CONTROL_HISTORY_RETAIN
+        for i in range(removed):
+            rid = 'hist-%04d' % i
+            self.assertFalse(os.path.exists(os.path.join(requests, rid + '.json')), rid)
+            self.assertFalse(os.path.exists(os.path.join(acks, rid + '.json')), rid)
+        for i in (removed, total - 1):
+            rid = 'hist-%04d' % i
+            self.assertTrue(os.path.exists(os.path.join(requests, rid + '.json')), rid)
+            self.assertEqual(self.ack(rid)['status'], 'applied')
+        self.assertTrue(os.path.exists(tmp), 'in-flight temporary write was pruned')
+        self.assertTrue(os.path.isfile(os.path.join(requests, 'keep-pause.json')))
+        self.assertEqual(self.ack('keep-pause')['status'], 'accepted')
+        # The accepted pause still acts normally after acknowledgement pressure.
+        s._wait_while_paused = lambda *a, **k: 'resume'
+        self.assertEqual(s.act_on_boundary(0, 2, 2, 4, verify_fn=lambda: True), 'continue')
+        self.assertEqual(self.ack('keep-pause')['status'], 'applied')
+
+    def test_concurrent_duplicate_and_conflicting_admission_are_safe(self):
+        s = self.new_session()  # status running so admission is open
+        self.assertEqual(s.state, 'running')
+        requests = os.path.join(self.rdir, 'control', 'requests')
+
+        def worker(command, rid, barrier, out):
+            try:
+                barrier.wait(timeout=15)
+                req = sm.create_request(self.rdir, self.rid, command, self.att, request_id=rid)
+                out.append(('ok', req['request_id'], req['command'], req['run_id'],
+                            req['target_attempt']))
+            except sm.SessionError as exc:
+                out.append(('err', exc.code, str(exc)))
+            except Exception as exc:  # pragma: no cover - diagnostic
+                out.append(('exc', type(exc).__name__, str(exc)))
+
+        n = 8
+        barrier = threading.Barrier(n)
+        same = []
+        threads = [threading.Thread(target=worker,
+                                    args=('save', 'dup-id', barrier, same))
+                   for _ in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(len(same), n, same)
+        self.assertTrue(all(o[0] == 'ok' and o[1:] ==
+                            ('dup-id', 'save', self.rid, self.att) for o in same), same)
+        self.assertEqual([x for x in os.listdir(requests) if x.startswith('dup-id')],
+                         ['dup-id.json'])
+        with self.assertRaises(sm.SessionError) as cm:
+            sm.create_request(self.rdir, self.rid, 'save', 'att-other', request_id='dup-id')
+        self.assertEqual(cm.exception.code, 2)
+
+        barrier = threading.Barrier(n)
+        race = []
+        threads = [threading.Thread(target=worker,
+                                    args=('save' if i % 2 == 0 else 'stop',
+                                          'race-id', barrier, race))
+                   for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertTrue(any(o[0] == 'ok' for o in race), race)
+        winners = {o[2] for o in race if o[0] == 'ok'}
+        self.assertEqual(len(winners), 1, race)
+        for o in race:
+            if o[0] == 'err':
+                self.assertEqual(o[1], 2, o)
+            else:
+                self.assertEqual(o[0], 'ok', o)
+                self.assertEqual(o[2], next(iter(winners)), o)
+        stored = sm.read_json(os.path.join(requests, 'race-id.json'))
+        self.assertEqual(stored['command'], next(iter(winners)))
+        self.assertEqual(stored['run_id'], self.rid)
+        self.assertEqual(stored['target_attempt'], self.att)
+
+    def test_paused_save_resume_stop_before_one_poll_stop_wins_all_orderings(self):
+        for idx, order in enumerate(itertools.permutations(('save', 'resume', 'stop'))):
+            runs = os.path.join(self.tmp, 'perm%d' % idx)
+            rid, rdir, _ = sm.create_run(runs, {'stage': 'pretrain'}, run_id='perm')
+            s = sm.ManagedSession(rdir, rid, 'att-P', 'pretrain')
+            s.begin_training(2, 4, 0, 0, processed_total=0)
+            s.state = 'paused'
+            s.status['state'] = 'paused'
+            s.status['paused_at'] = sm.utc_now_iso()
+            s._paused_at = time.monotonic()
+            s.mark_verified_save(0, 2, 'gid-P')
+            ids = {}
+            for pos, cmd in enumerate(order):
+                ids[cmd] = 'r%d-%s' % (pos, cmd)
+                sm.create_request(rdir, rid, cmd, 'att-P', request_id=ids[cmd])
+            calls = []
+            with self.assertRaises(sm.StopTraining) as cm:
+                s._wait_while_paused(0, 2, verify_fn=lambda: calls.append(1) or True)
+            self.assertEqual(cm.exception.reason, 'stop while paused', order)
+            self.assertEqual(calls, [1], order)
+            save_ack = sm.read_ack(rdir, ids['save'])
+            resume_ack = sm.read_ack(rdir, ids['resume'])
+            stop_ack = sm.read_ack(rdir, ids['stop'])
+            self.assertEqual(save_ack['status'], 'applied', (order, save_ack))
+            self.assertEqual(save_ack['save'], {'epoch': 0, 'batch': 2, 'reused': True})
+            self.assertEqual(resume_ack['status'], 'rejected', (order, resume_ack))
+            self.assertIn('stop takes precedence over resume', resume_ack['reason'])
+            self.assertEqual(stop_ack['status'], 'accepted', (order, stop_ack))
+            s.finish_stopped()
+            stop_ack = sm.read_ack(rdir, ids['stop'])
+            self.assertEqual(stop_ack['status'], 'applied', (order, stop_ack))
+            self.assertEqual(stop_ack.get('while'), 'paused')
+            st = sm.read_json(os.path.join(rdir, 'status.json'))
+            self.assertEqual(st['state'], 'stopped')
+            self.assertEqual(st['pending_requests'], [])
+            self.assertEqual(st['pending_request'], None)
+            self.assertEqual(st['last_verified_save']['gid'], 'gid-P')
+            self.assertEqual(st['last_save']['attempt_id'], 'att-P')
+            self.assertEqual(st['last_save']['request_ids'], [ids['save']])
+            self.assertEqual(st['last_save']['gid'], 'gid-P')
+            tr = st['last_transition']
+            self.assertEqual(tr['command'], 'stop')
+            self.assertEqual(tr['attempt_id'], 'att-P')
+            self.assertEqual(tr['while'], 'paused')
+            self.assertEqual(tr['gid'], 'gid-P')
+            self.assertIn(ids['save'], tr['save_request_ids'])
+            self.assertIn(ids['resume'], tr['rejected_request_ids'])
+            for cmd in ('save', 'resume', 'stop'):
+                self.assertIn(sm.read_ack(rdir, ids[cmd])['status'],
+                              sm.TERMINAL_ACK_STATUSES)
+
+    def test_request_arriving_at_shutdown_is_settled_not_left_pending(self):
+        # Completion shutdown settles a never-polled request explicitly.
+        s = self.new_session()
+        self.put('save', 'late-complete')
+        s.finish_completed({'weight_path': 'w', 'published': True})
+        ack = self.ack('late-complete')
+        self.assertEqual(ack['status'], 'rejected')
+        self.assertIn('plan completed', ack['reason'])
+        st = sm.read_json(os.path.join(self.rdir, 'status.json'))
+        self.assertEqual(st['state'], 'completed')
+        self.assertEqual(st['pending_requests'], [])
+        with self.assertRaises(sm.SessionError) as cm:
+            self.put('save', 'after-complete')
+        self.assertEqual(cm.exception.code, 2)
+
+        # Stopped shutdown settles unread requests.
+        r2, d2, _ = sm.create_run(os.path.join(self.tmp, 'sd-stop'), {'stage': 'pretrain'}, run_id='sd2')
+        s2 = sm.ManagedSession(d2, r2, 'att-S', 'pretrain')
+        s2.begin_training(2, 4, 0, 0, processed_total=0)
+        sm.create_request(d2, r2, 'pause', 'att-S', request_id='late-stop')
+        s2.finish_stopped()
+        ack2 = sm.read_ack(d2, 'late-stop')
+        self.assertEqual(ack2['status'], 'rejected')
+        self.assertIn('run stopped', ack2['reason'])
+        st2 = sm.read_json(os.path.join(d2, 'status.json'))
+        self.assertEqual(st2['state'], 'stopped')
+        self.assertEqual(st2['pending_requests'], [])
+
+        # Failure shutdown (record_failure and fail_save) settles unread requests as error.
+        r3, d3, _ = sm.create_run(os.path.join(self.tmp, 'sd-fail'), {'stage': 'pretrain'}, run_id='sd3')
+        s3 = sm.ManagedSession(d3, r3, 'att-F', 'pretrain')
+        s3.begin_training(2, 4, 0, 0, processed_total=0)
+        sm.create_request(d3, r3, 'save', 'att-F', request_id='late-fail')
+        s3.record_failure(RuntimeError('boom'))
+        ack3 = sm.read_ack(d3, 'late-fail')
+        self.assertEqual(ack3['status'], 'error')
+        self.assertIn('boom', ack3['reason'])
+        st3 = sm.read_json(os.path.join(d3, 'status.json'))
+        self.assertEqual(st3['state'], 'failed')
+        self.assertEqual(st3['pending_requests'], [])
+
+        r4, d4, _ = sm.create_run(os.path.join(self.tmp, 'sd-savefail'), {'stage': 'pretrain'}, run_id='sd4')
+        s4 = sm.ManagedSession(d4, r4, 'att-G', 'pretrain')
+        s4.begin_training(2, 4, 0, 0, processed_total=0)
+        sm.create_request(d4, r4, 'save', 'att-G', request_id='late-savefail')
+        s4.fail_save(RuntimeError('disk fail'))
+        ack4 = sm.read_ack(d4, 'late-savefail')
+        self.assertEqual(ack4['status'], 'error')
+        self.assertIn('disk fail', ack4['reason'])
+        st4 = sm.read_json(os.path.join(d4, 'status.json'))
+        self.assertEqual(st4['state'], 'failed')
+        self.assertEqual(st4['pending_requests'], [])
+
+    def test_dead_attempt_requests_rejected_never_replayed_by_new_writer(self):
+        s_old = self.new_session(attempt='att-old')
+        self.assertEqual(s_old.state, 'running')
+        self.put('save', 'old-accepted', attempt='att-old')
+        s_old.poll_requests()
+        self.assertEqual(self.ack('old-accepted')['status'], 'accepted')
+        self.put('stop', 'old-unread', attempt='att-old')
+        self.assertIsNone(self.ack('old-unread'))
+        # Old attempt is dead; a fresh attempt takes ownership of the run.
+        s_new = sm.ManagedSession(self.rdir, self.rid, 'att-new', 'pretrain')
+        s_new.begin_training(2, 4, 0, 0, processed_total=0)
+        s_new.poll_requests()
+        for rid in ('old-accepted', 'old-unread'):
+            ack = self.ack(rid)
+            self.assertEqual(ack['status'], 'rejected', (rid, ack))
+            self.assertIn('stale', ack['reason'])
+        self.assertEqual(s_new._pending, {})
+        st = sm.read_json(os.path.join(self.rdir, 'status.json'))
+        self.assertEqual(st['attempt_id'], 'att-new')
+        self.assertEqual(st['pending_requests'], [])
+        with self.assertRaises(sm.SessionError) as cm:
+            sm.create_request(self.rdir, self.rid, 'save', 'att-new', request_id='old-unread')
+        self.assertEqual(cm.exception.code, 2)
+        self.put('save', 'new-save', attempt='att-new')
+        s_new.poll_requests()
+        self.assertEqual(self.ack('new-save')['status'], 'accepted')
+        self.assertEqual([r['request_id'] for r in s_new._pending.values()], ['new-save'])
 
     def test_first_ctrl_c_maps_to_cooperative_stop_request(self):
         s = self.new_session()

@@ -527,6 +527,8 @@ class P4SessionTests(unittest.TestCase):
         paused_batch = status['batch']
         paused_global = status['global_completed_batches']
         paused_attempts = status['optimizer_attempts']
+        paused_gid = status['last_verified_save']['gid']
+        self.assertTrue(paused_gid)
         self.assertEqual(status['last_verified_save']['epoch'], paused['epoch'])
         self.assertEqual(status['last_verified_save']['batch'], paused['batch'])
         self.assertFalse(sm.lock_probe(os.path.join(rdir, 'writer.lock')))
@@ -585,6 +587,27 @@ class P4SessionTests(unittest.TestCase):
         self.assertEqual(ref['position']['epoch'], stopped['epoch'])
         self.assertEqual(ref['position']['step'], stopped['batch'])
         self.assertEqual(ref['gid'], final_status['last_verified_save']['gid'])
+        # Status, stop acknowledgement, checkpoint identity and optimizer progress agree.
+        self.assertEqual(stopped['epoch'], ref['position']['epoch'])
+        self.assertEqual(stopped['batch'], ref['position']['step'])
+        self.assertEqual(final_status['last_verified_save']['epoch'], ref['position']['epoch'])
+        self.assertEqual(final_status['last_verified_save']['batch'], ref['position']['step'])
+        last_save = final_status['last_save']
+        self.assertEqual(last_save['gid'], paused_gid)
+        self.assertEqual(last_save['save']['epoch'], status['last_verified_save']['epoch'])
+        self.assertEqual(last_save['save']['batch'], paused_batch)
+        self.assertIn('req-save-paused', last_save['request_ids'])
+        transition = final_status['last_transition']
+        self.assertEqual(transition['command'], 'stop')
+        self.assertIn('req-stop-1', transition['request_ids'])
+        self.assertEqual(transition['attempt_id'], attempt)
+        self.assertEqual(transition['gid'], ref['gid'])
+        self.assertEqual(transition['epoch'], ref['position']['epoch'])
+        self.assertEqual(transition['batch'], ref['position']['step'])
+        self.assertGreater(final_status['optimizer_attempts'], paused_attempts)
+        self.assertGreater(final_status['successful_updates'], 0)
+        self.assertLessEqual(final_status['successful_updates'],
+                             final_status['optimizer_attempts'])
         self.assertTrue(os.path.isfile(w_act) and os.path.isfile(r_act))
         self.assertEqual(sha256(run_json_path), run_json_sha)
         with open(os.path.join(rdir, 'logs', 'trainer.log'), encoding='utf-8', errors='replace') as fh:
@@ -646,6 +669,15 @@ class P4SessionTests(unittest.TestCase):
         self.assertEqual(out['status'], 'applied')
         self.assertEqual(out['save'], {'epoch': 0, 'batch': 2})
 
+        # Result also works for a queued request with no acknowledgement yet.
+        sm.create_request(rdir, rid, 'save', att, request_id='req-queued')
+        p = self.cli('result', rid, 'req-queued', '--runs-root', self.runs,
+                     '--timeout', '0.25', timeout=30)
+        self.assertEqual(p.returncode, 13, p.stdout)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['ack_status'], 'pending')
+        self.assertEqual(out['request_id'], 'req-queued')
+
         # Duplicate id stays idempotent even after the run stopped; conflict is refused.
         stopped = sm.load_status(self.runs, rid)
         stopped['state'] = 'stopped'
@@ -659,15 +691,11 @@ class P4SessionTests(unittest.TestCase):
         p = self.cli('stop', rid, '--runs-root', self.runs, '--request-id', 'req-to',
                      '--timeout', '5', timeout=30)
         self.assertEqual(p.returncode, 2, p.stdout)
-
-        # Result also works for a queued request with no acknowledgement yet.
-        sm.create_request(rdir, rid, 'save', att, request_id='req-queued')
-        p = self.cli('result', rid, 'req-queued', '--runs-root', self.runs,
-                     '--timeout', '0.25', timeout=30)
-        self.assertEqual(p.returncode, 13, p.stdout)
-        out = json.loads(p.stdout)
-        self.assertEqual(out['ack_status'], 'pending')
-        self.assertEqual(out['request_id'], 'req-queued')
+        # A brand-new request after a terminal state is refused explicitly.
+        p = self.cli('save', rid, '--runs-root', self.runs, '--request-id', 'req-after-stop',
+                     '--timeout', '5', timeout=30)
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertEqual([n for n in os.listdir(req_dir) if n.startswith('req-after-stop')], [])
         p = self.cli('result', rid, 'no-such', '--runs-root', self.runs,
                      '--timeout', '1', timeout=30)
         self.assertEqual(p.returncode, 2, p.stdout)

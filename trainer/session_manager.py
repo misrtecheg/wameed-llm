@@ -17,6 +17,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -37,6 +38,16 @@ ACTIVE_STATES = ('starting', 'running', 'stopping', 'paused')
 TERMINAL_STATES = ('completed', 'stopped', 'failed', 'interrupted')
 TERMINAL_ACK_STATUSES = ('applied', 'rejected', 'error')
 UNRESOLVED_EXIT = 13
+# Control-channel retention and admission policy:
+# - At most MAX_OUTSTANDING_NONSTOP requests without a terminal acknowledgement are
+#   admitted; stop requests are always admissible so an operator can always stop.
+# - Only settled history (a request paired with a terminal acknowledgement) beyond the
+#   newest CONTROL_HISTORY_RETAIN pairs is pruned, oldest first. Unread requests,
+#   unresolved (accepted/pending) acknowledgements and in-flight .tmp writes are never
+#   pruned. Evicted settled ids are no longer replayable; retained duplicate ids return
+#   the stored request/ack while stale-attempt requests are always rejected, never replayed.
+CONTROL_HISTORY_RETAIN = 128
+MAX_OUTSTANDING_NONSTOP = 64
 PORTABLE_TOKEN = ''
 
 
@@ -104,11 +115,24 @@ def atomic_write_json(path, payload):
 
 
 def read_json(path, default=None):
-    try:
-        with open(path, 'r', encoding='utf-8') as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return default
+    """Read JSON tolerating transient Windows sharing locks during atomic replace.
+
+    Only transient access/sharing errors are retried briefly; missing files and invalid
+    JSON still fall back to the default immediately. / قراءة JSON مع تحمّل أقفال ويندوز المؤقتة
+    """
+    for attempt in range(50):
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                return json.load(fh)
+        except ValueError:
+            return default
+        except OSError as exc:
+            transient = os.name == 'nt' and (
+                isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33))
+            if not transient:
+                return default
+            time.sleep(min(0.005 * (attempt + 1), 0.05))
+    return default
 
 
 def sha256_file(path, chunk=1 << 20):
@@ -390,17 +414,143 @@ def list_runs(runs_root=None):
 # ---------------------------------------------------------------------------
 # Bounded local file control channel
 # ---------------------------------------------------------------------------
-def _prune_dir(path, keep=64):
+_CONTROL_LOCKS = {}
+_CONTROL_LOCKS_GUARD = threading.Lock()
+_CONTROL_LOCAL = threading.local()
+
+
+def _thread_control_rlock(path):
+    with _CONTROL_LOCKS_GUARD:
+        lock = _CONTROL_LOCKS.get(path)
+        if lock is None:
+            lock = threading.RLock()
+            _CONTROL_LOCKS[path] = lock
+        return lock
+
+
+class _ControlLock:
+    """Reentrant (same thread) + inter-process lock serialising control admission."""
+
+    def __init__(self, run_dir):
+        self.path = os.path.abspath(run_dir)
+        self.file = os.path.join(run_layout(self.path)['control_dir'], 'control.lock')
+        self.rlock = _thread_control_rlock(self.path)
+        self.os_lock = None
+        self.acquired_os = False
+        self.acquired_thread = False
+
+    def __enter__(self):
+        self.rlock.acquire()
+        self.acquired_thread = True
+        counts = getattr(_CONTROL_LOCAL, 'depths', None)
+        if counts is None:
+            counts = {}
+            _CONTROL_LOCAL.depths = counts
+        depth = counts.get(self.path, 0)
+        if depth == 0:
+            os.makedirs(os.path.dirname(self.file), exist_ok=True)
+            lock = RunLock(self.file)
+            deadline = time.monotonic() + 10.0
+            while not lock.acquire():
+                if time.monotonic() >= deadline:
+                    self.rlock.release()
+                    self.acquired_thread = False
+                    raise SessionError('control channel lock timed out / انتهت مهلة قفل التحكم', 12)
+                time.sleep(0.01)
+            self.os_lock = lock
+            self.acquired_os = True
+        counts[self.path] = depth + 1
+        return self
+
+    def __exit__(self, *exc):
+        counts = getattr(_CONTROL_LOCAL, 'depths', {})
+        depth = counts.get(self.path, 1) - 1
+        if depth <= 0:
+            counts.pop(self.path, None)
+            if self.acquired_os:
+                self.os_lock.release()
+                self.acquired_os = False
+        else:
+            counts[self.path] = depth
+        if self.acquired_thread:
+            self.rlock.release()
+            self.acquired_thread = False
+        return False
+
+
+def _ack_is_terminal(ack):
+    return isinstance(ack, dict) and ack.get('status') in TERMINAL_ACK_STATUSES
+
+
+def _prune_control_history_locked(run_dir, retain=CONTROL_HISTORY_RETAIN):
+    """Remove only oldest settled (request + terminal ack) pairs beyond retention.
+
+    Unread requests, unresolved acknowledgements and temporary atomic-write files are
+    deliberately ignored so pressure can never silently discard operator work.
+    """
+    layout = run_layout(run_dir)
+    requests, acks = layout['requests_dir'], layout['acks_dir']
     try:
-        entries = sorted(((os.path.getmtime(os.path.join(path, n)), n)
-                          for n in os.listdir(path)), reverse=True)
+        names = os.listdir(requests)
     except OSError:
-        return
-    for _mtime, name in entries[keep:]:
+        return []
+    settled = []
+    for name in names:
+        if not name.endswith('.json') or name.endswith('.tmp'):
+            continue
+        rid = name[:-5]
+        if not REQ_ID_RE.match(rid):
+            continue
+        req_path = os.path.join(requests, name)
+        ack_path = os.path.join(acks, name)
+        ack = read_json(ack_path)
+        if not _ack_is_terminal(ack):
+            continue
         try:
-            os.remove(os.path.join(path, name))
+            mtime = os.stat(req_path).st_mtime_ns
+        except OSError:
+            continue
+        settled.append((mtime, rid))
+    settled.sort(reverse=True)
+    removed = []
+    for _mtime, rid in settled[max(0, int(retain)):]:
+        req_path = os.path.join(requests, rid + '.json')
+        ack_path = os.path.join(acks, rid + '.json')
+        try:
+            os.remove(req_path)
+        except OSError:
+            continue
+        try:
+            os.remove(ack_path)
         except OSError:
             pass
+        removed.append(rid)
+    return removed
+
+
+def _outstanding_nonstop_locked(run_dir):
+    layout = run_layout(run_dir)
+    requests, acks = layout['requests_dir'], layout['acks_dir']
+    try:
+        names = os.listdir(requests)
+    except OSError:
+        return 0
+    count = 0
+    for name in names:
+        if not name.endswith('.json') or name.endswith('.tmp'):
+            continue
+        stem = name[:-5]
+        if not REQ_ID_RE.match(stem):
+            count += 1
+            continue
+        ack = read_json(os.path.join(acks, name))
+        if _ack_is_terminal(ack):
+            continue
+        req = read_json(os.path.join(requests, name))
+        if isinstance(req, dict) and req.get('command') == 'stop':
+            continue
+        count += 1
+    return count
 
 
 def create_request(run_dir, run_id, command, target_attempt, request_id=None, extra=None):
@@ -418,32 +568,54 @@ def create_request(run_dir, run_id, command, target_attempt, request_id=None, ex
     if extra:
         req.update(extra)
     path = os.path.join(requests, req_id + '.json')
-    if os.path.exists(path):
-        existing = read_json(path)
-        if isinstance(existing, dict) and existing.get('request_id') == req_id:
-            same = (existing.get('command') == command and existing.get('run_id') == run_id
-                    and existing.get('target_attempt') == target_attempt)
-            if same:
-                return existing
-            raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
-        raise SessionError('request id collision / تعارض معرف الطلب', 2)
-    atomic_write_json(path, req)
-    _prune_dir(requests, keep=64)
-    return req
+    with _ControlLock(run_dir):
+        if os.path.exists(path):
+            existing = read_json(path)
+            if isinstance(existing, dict) and existing.get('request_id') == req_id:
+                same = (existing.get('command') == command and existing.get('run_id') == run_id
+                        and existing.get('target_attempt') == target_attempt)
+                if same:
+                    return existing
+                raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
+            raise SessionError('request id collision / تعارض معرف الطلب', 2)
+        existing_ack = read_json(os.path.join(layout['acks_dir'], req_id + '.json'))
+        if isinstance(existing_ack, dict):
+            same = (existing_ack.get('command') == command
+                    and existing_ack.get('target_attempt') == target_attempt)
+            if not same:
+                raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
+            # A settled request without its request file must never replay its action.
+            replay = dict(req)
+            replay['requested_at'] = existing_ack.get('acknowledged_at') or req['requested_at']
+            replay['replayed_ack_status'] = existing_ack.get('status')
+            return replay
+        status = read_json(layout['status_json'])
+        if isinstance(status, dict) and status.get('state') in TERMINAL_STATES:
+            raise SessionError('run %s is %s; control requests are closed / التشغيل منتهٍ'
+                               % (run_id, status.get('state')), 2)
+        if command != 'stop' and _outstanding_nonstop_locked(run_dir) >= MAX_OUTSTANDING_NONSTOP:
+            raise SessionError(
+                'control admission limit reached (%d outstanding non-stop requests); '
+                'stop is always accepted / حد قناة التحكم ممتلئ والإيقاف مقبول دائمًا'
+                % MAX_OUTSTANDING_NONSTOP, 2)
+        atomic_write_json(path, req)
+        _prune_control_history_locked(run_dir)
+        return req
 
 
 def write_ack(run_dir, request_id, command, target_attempt, status, reason='', **fields):
     layout = run_layout(run_dir)
-    os.makedirs(layout['acks_dir'], exist_ok=True)
-    ack = {
-        'schema': ACK_SCHEMA, 'request_id': request_id, 'command': command,
-        'target_attempt': target_attempt, 'status': status, 'reason': reason,
-        'acknowledged_at': utc_now_iso(),
-    }
-    ack.update(fields)
-    atomic_write_json(os.path.join(layout['acks_dir'], request_id + '.json'), ack)
-    _prune_dir(layout['acks_dir'], keep=128)
-    return ack
+    with _ControlLock(run_dir):
+        os.makedirs(layout['acks_dir'], exist_ok=True)
+        ack = {
+            'schema': ACK_SCHEMA, 'request_id': request_id, 'command': command,
+            'target_attempt': target_attempt, 'status': status, 'reason': reason,
+            'acknowledged_at': utc_now_iso(),
+        }
+        ack.update(fields)
+        atomic_write_json(os.path.join(layout['acks_dir'], request_id + '.json'), ack)
+        _prune_control_history_locked(run_dir)
+        return ack
 
 
 def read_ack(run_dir, request_id):
@@ -1034,11 +1206,40 @@ class ManagedSession:
         })
         self._set_transition('fail', [rid for rid, _r in pending],
                              epoch=epoch, batch=step, error=reason)
-        self._flush(force=True, derived=True)
+        with _ControlLock(self.run_dir):
+            self._flush(force=True, derived=True)
+            self._settle_unread_requests_locked(
+                'attempt failed before request was processed: %s' % reason, status='error')
         for req_id, req in pending:
             write_ack(self.run_dir, req_id, req['command'], self.attempt_id,
                       'error', reason)
         return reason
+
+    def _settle_unread_requests_locked(self, reason, status='rejected'):
+        """Give every never-acknowledged request a terminal outcome at shutdown.
+
+        Must be called while holding the control lock and after terminal status is
+        persisted, so concurrent admission cannot slip a new request past the scan.
+        """
+        layout = self.layout
+        try:
+            names = sorted(os.listdir(layout['requests_dir']))
+        except OSError:
+            return []
+        settled = []
+        acks = layout['acks_dir']
+        for name in names:
+            if not name.endswith('.json') or name.endswith('.tmp'):
+                continue
+            stem = name[:-5]
+            if os.path.exists(os.path.join(acks, name)):
+                continue
+            req = read_json(os.path.join(layout['requests_dir'], name))
+            cmd = req.get('command') if isinstance(req, dict) and isinstance(req.get('command'), str) else 'unknown'
+            target = req.get('target_attempt') if isinstance(req, dict) else None
+            write_ack(self.run_dir, stem, cmd, target or self.attempt_id, status, reason)
+            settled.append(stem)
+        return settled
 
     def _reject(self, req, reason):
         write_ack(self.run_dir, req['request_id'], req['command'], self.attempt_id,
@@ -1082,7 +1283,18 @@ class ManagedSession:
                 continue
             stem = name[:-5]
             acks = self.layout['acks_dir']
-            if os.path.exists(os.path.join(acks, stem + '.json')):
+            ack_path = os.path.join(acks, stem + '.json')
+            if os.path.exists(ack_path):
+                existing_ack = read_json(ack_path)
+                # An old attempt's unresolved acknowledgement must be settled, never
+                # replayed against this writer and never left pending forever.
+                if isinstance(existing_ack, dict) \
+                        and not _ack_is_terminal(existing_ack) \
+                        and existing_ack.get('target_attempt') != self.attempt_id:
+                    write_ack(self.run_dir, stem,
+                              existing_ack.get('command') or 'unknown',
+                              existing_ack.get('target_attempt'), 'rejected',
+                              'stale command for another attempt')
                 continue
             req = read_json(os.path.join(req_dir, name))
             if not isinstance(req, dict) or req.get('schema') != REQUEST_SCHEMA:
@@ -1321,7 +1533,10 @@ class ManagedSession:
         self._set_transition('complete', [rid for rid, _req in pending],
                              gid=self._verified_gid())
         self.append_metric({'event': 'completed'})
-        self._flush(force=True, derived=True)
+        with _ControlLock(self.run_dir):
+            self._flush(force=True, derived=True)
+            self._settle_unread_requests_locked(
+                'plan completed before request was processed')
         self.release()
         for req in saves:
             write_ack(self.run_dir, req['request_id'], 'save', self.attempt_id, 'applied', '')
@@ -1338,7 +1553,10 @@ class ManagedSession:
         last_transition = self.status.get('last_transition')
         if not isinstance(last_transition, dict) or last_transition.get('attempt_id') != self.attempt_id:
             self._set_transition('stop', gid=self._verified_gid())
-        self._flush(force=True, derived=True)
+        with _ControlLock(self.run_dir):
+            self._flush(force=True, derived=True)
+            self._settle_unread_requests_locked(
+                'run stopped before request was processed')
         self.release()
         self._write_deferred_stop_acks()
 
@@ -1360,7 +1578,10 @@ class ManagedSession:
                             'pending_request': None, 'pending_requests': [],
                             'failed_at': utc_now_iso()})
         self._set_transition('fail', [rid for rid, _req in pending], error=reason)
-        self._flush(force=True, derived=True)
+        with _ControlLock(self.run_dir):
+            self._flush(force=True, derived=True)
+            self._settle_unread_requests_locked(
+                'attempt failed before request was processed: %s' % reason, status='error')
         self.release()
         for req_id, req in pending:
             write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'error', reason)
