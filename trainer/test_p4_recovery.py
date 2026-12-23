@@ -345,6 +345,10 @@ class SaveScheduleTests(unittest.TestCase):
                 pass
 
         class StubScaler:
+            def is_enabled(self):
+                return False
+            def get_scale(self):
+                return 1.0
             def scale(self, loss):
                 return SimpleNamespace(backward=lambda: None)
             def unscale_(self, opt):
