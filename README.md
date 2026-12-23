@@ -282,15 +282,21 @@ Greedy sampling (`--temperature 0 --stop_at_sentence 1`) of the three test promp
 | `الذكاء الاصطناعي` | 27 | 6 |
 | `وميض` | 7 | 13 |
 
-Three conclusions, in order of confidence.
+What the table records is two different completions of the same Cairo prompt at two checkpoints; it is not a measure of model quality or evidence of generalisation.
 
-* **The old answer was memorisation, the new one is not.** `dataset/pretrain_t2t_mini.jsonl` contains the literal lines `القاهرة هي عاصمة مصر.` and `يذكر أن القاهرة هي عاصمة مصر.`, so the earlier model's instant answer was recall, not knowledge. The real corpus never contains that phrase, yet the epoch-2 model still completed the prompt with `مصر` — that has to come from generalising over real articles about capitals and cities.
-* **The generalisation is genuine but not yet stable.** By the end of epoch 3 the same prompt answers `في سوريا…` instead. Lower training loss did not automatically consolidate the correct completion: with 3.1 M tokens a single fact is a thin signal, and greedy decoding makes it brittle. The useful next step is more real text, not more epochs over the same 20 000 paragraphs.
-* **`وميض` lost its footing, which is the intended consequence of the switch.** The brand facts existed only in the synthetic file. In the real corpus the word survives in seven paragraphs, all of them phone-repair guides where `وميض` means *flashing* a ROM (`طريق وميض ROM جديد`), so the answer is now fluent boilerplate about biology rather than a recited product line.
+* **The two Cairo completions are observations, not a generalisation result.** `dataset/pretrain_t2t_mini.jsonl` contains the literal lines `القاهرة هي عاصمة مصر.` and `يذكر أن القاهرة هي عاصمة مصر.`, while the real corpus never contains that phrase (table above). The epoch-2 greedy completion begins `مصر …` and the epoch-3 greedy completion begins `في سوريا …`; these are two recorded samples from one small CPU model and do not establish whether the model generalises or memorises.
+* **Nothing in this table establishes model quality.** Lower training loss did not keep the same completion, and a single greedy completion can be brittle in a small model. Treat the table as diagnostic observations, not a benchmark or validation score; the next experiment is more real text, not a quality claim.
+* **`وميض` changed with the corpus switch.** The brand facts existed only in the synthetic file. In the real corpus the word survives in seven paragraphs, all of them phone-repair guides where `وميض` means *flashing* a ROM (`طريق وميض ROM جديد`), so the observed completion is fluent boilerplate about biology; this describes the corpus change, not a model-quality result.
 
-Repetition loops such as `والحيوانات، والحيوانات` and the `لا يمكن أن يكون هذا النوع…` cycle are what a 14 M model on this much data still does; they shrink as the epochs continue. Weights go to `out/pretrain_real_384.pth` at every `--save_interval 250` steps.
+Repetition loops such as `والحيوانات، والحيوانات` and the `لا يمكن أن يكون هذا النوع…` cycle are observed in these greedy completions; no claim is made here about how they change with further training. Each save writes a verified generation pair to `out/pretrain_real_384.pth` and `checkpoints/pretrain_real_384_resume.pth` at every `--save_interval 250` steps (see Pause & resume).
 
-أُعيد التدريب من الصفر على المتن الحقيقي: 14.21 مليون مُعامل، 384×6 طبقات، معجم 8192، نافذة 340، حزمة 16، وAdamW بمعدل 5e-4 مع تضاؤل جيب التمام على ست جولات. تنخفض الخسارة من 9.01 (التوزيع المنتظم على 8192 رمزًا) إلى 5.82 في الجولة الأولى، ثم 5.20 في الثانية، ثم 4.78 في الثالثة، وتستغرق الجولة نحو ساعتين ونصف على المعالج، لأن كل عيّنة تُحشو إلى 340 رمزًا بينما متوسط الفقرة 154 رمزًا. أهم دليل في الجدولين: عبارة «القاهرة هي عاصمة» لا ترد في المتن الحقيقي إطلاقًا (صفر من 20000 فقرة)، بينما ترد حرفيًّا ثلاث مرات في المتن الصناعي القديم («القاهرة هي عاصمة مصر.»)، فكانت إجابة النموذج القديم استرجاعًا لا معرفة. لذلك فإن إجابة «مصر» عند نهاية الجولة الثانية استنتاجٌ من مقالات حقيقية عن العواصم لا ترديدٌ لقالب، لكنها لم تستقر، ففي نهاية الجولة الثالثة يجيب النموذج «في سوريا» بدلًا منها، والعلاج متن أوسع لا جولات أكثر على العشرين ألف فقرة. أما «وميض» فقد زال سندها: الكلمة موجودة في سبع فقرات فقط وكلها شروحات لهواتف تعني وميض النظام أي إعادة برمجته، لا اسم منتج، فجاء الجواب سليمًا نحوًا وبلا معنى. ويظل التكرار مثل «والحيوانات، والحيوانات» سمة نموذج حجمه أربعة عشر مليون مُعامل دُرب على هذا القدر من البيانات، وهو يتناقص مع استمرار الجولات.
+ما يسجّله الجدول هو إكمالان مختلفان للسؤال نفسه عن القاهرة عند نقطتي توقف، وليس مقياسًا لجودة النموذج ولا دليلًا على التعميم.
+
+* **إكمالا القاهرة ملاحظتان لا نتيجة تعميم.** يحتوي `dataset/pretrain_t2t_mini.jsonl` على السطرين الحرفيين `القاهرة هي عاصمة مصر.` و`يذكر أن القاهرة هي عاصمة مصر.` بينما لا ترد العبارة في المتن الحقيقي إطلاقًا (الجدول أعلاه). يبدأ الإكمال الجشع عند نهاية الجولة الثانية بـ«مصر …» وعند نهاية الجولة الثالثة بـ«في سوريا …»؛ وهما عيّنتان مسجَّلتان من نموذج صغير واحد على المعالج ولا تثبتان التعميم ولا نفي الحفظ.
+* **لا يثبت هذا الجدول جودة النموذج.** انخفاض الخسارة لم يحافظ على الإكمال نفسه، والإكمال الجشع المفرد قد يكون هشًّا في نموذج صغير. تعامل مع الجدول كملاحظات تشخيصية لا كمعيار أو درجة تحقق، والتجربة التالية هي مزيد من النص الحقيقي لا ادعاء جودة.
+* **تغيّر «وميض» مع تبديل المتن.** حقائق العلامة كانت في المتن الصناعي فقط، وفي المتن الحقيقي تبقى الكلمة في سبع فقرات كلها شروحات هواتف تعني وميض النظام (`طريق وميض ROM جديد`)، فجاء الإكمال المرصود نصًّا سليمًا عن الأحياء؛ هذا وصف لتغيّر المتن لا نتيجة عن جودة النموذج.
+
+يُلاحظ التكرار مثل «والحيوانات، والحيوانات» ودورة «لا يمكن أن يكون هذا النوع…» في هذه الإكمالات الجشعة، ولا يُقدَّم هنا ادعاء عن كيفية تغيّره مع مزيد من التدريب. وتحفظ كل عملية حفظ زوج جيل موثّق في `out/pretrain_real_384.pth` و`checkpoints/pretrain_real_384_resume.pth` عند كل `--save_interval 250` خطوة (راجع الإيقاف والاستئناف).
 
 ---
 
@@ -300,21 +306,27 @@ Repetition loops such as `والحيوانات، والحيوانات` and the `
 
 ### 1' Weights / الأوزان
 
-Training scripts write their checkpoints to `./out/` using the `--save_weight` prefix and the model dimension (the documented dense run writes `pretrain_real_384.pth`). No trained weight is shipped with the repository, so run the trainers first before any inference step below. To use the model with `transformers` or a third-party engine, export a Transformers-format folder first / سكريبتات التدريب تحفظ الأوزان في ./out/ باسم البادئة --save_weight مع بُعد النموذج (الجولة الكثيفة الموثّقة تكتب pretrain_real_384.pth). ولا تُرفَق أي أوزان مدرَّبة مع المستودع، لذا نفّذ السكربتات أولًا قبل أي خطوة استدلال أدناه؛ وللاستخدام مع transformers أو محركات خارجية صدّر مجلدًا بصيغة Transformers:
+Training scripts write their weights to `./out/` using the `--save_weight` prefix and the model dimension (the documented dense run writes `pretrain_real_384.pth`), and resume states to `./checkpoints/` (`<weight>_<dim>_resume.pth`). No trained weight is shipped with the repository, so run the trainers first before any inference step below. To use the model with `transformers` or a third-party engine, export a Transformers-format folder first; native conversion resolves one certified generation through the strict CPU loader and refuses inconsistent dimensions or unverified chat weights / سكريبتات التدريب تحفظ الأوزان في ./out/ باسم البادئة --save_weight مع بُعد النموذج (الجولة الكثيفة الموثّقة تكتب pretrain_real_384.pth)، وحالات الاستئناف في ./checkpoints/ باسم وزن_بُعد_resume.pth. ولا تُرفَق أي أوزان مدرَّبة مع المستودع، لذا نفّذ السكربتات أولًا قبل أي خطوة استدلال أدناه؛ وللاستخدام مع transformers أو محركات خارجية صدّر مجلدًا بصيغة Transformers عبر مسار التحويل الموثّق الذي يرفض الأبعاد المتعارضة وأوزان المحادثة غير الموثّقة:
 
 ```bash
-# Edit the paths at the bottom of scripts/convert_model.py, then / عدّل المسارات أسفل scripts/convert_model.py ثم:
-cd scripts && python convert_model.py
+# Run from the repository root (or scripts/); paths are resolved independently of cwd / نفّذ من جذر المستودع أو scripts/ فالمسارات مستقلة عن مجلد العمل
+python scripts/convert_model.py --save_dir ./out --weight full_sft --task_mode chat --output_dir ./wameed-3
 ```
 
 ### 2' CLI inference / الاستدلال عبر سطر الأوامر
 
 ```bash
-# Method 1: use a Transformers-format folder you exported (replace <dir> with your path) / الطريقة الأولى: استخدام مجلد بصيغة Transformers صدّرته (استبدل <dir> بمسارك)
-python eval_llm.py --load_from ./<dir> --hidden_size 384 --num_hidden_layers 6
-# Method 2: use the PyTorch model (a weight must already exist under ./out, e.g. pretrain_real_384.pth) / الطريقة الثانية: استخدام نموذج PyTorch (يجب أن يوجد وزن في ./out مثل pretrain_real_384.pth)
-python eval_llm.py --load_from ./model --weight pretrain_real --hidden_size 384 --num_hidden_layers 6
+# Method 1: exported Transformers folder (dimensions come from its config) / الطريقة الأولى: مجلد بصيغة Transformers صدّرته (الأبعاد من إعداده)
+python eval_llm.py --load_from ./<dir>
+# Method 2: certified native generation under ./out; omitted dimensions are discovered from its record / الطريقة الثانية: جيل أصلي موثّق في ./out وتُكتشف الأبعاد المحذوفة من سجله
+python eval_llm.py --load_from ./model --save_dir ./out --weight full_sft --task_mode chat
+# Raw/pretraining continuation is an explicit task mode / الاستمرار الخام أو التدريب المسبق وضع مهمة صريح
+python eval_llm.py --load_from ./model --save_dir ./out --weight pretrain_real --task_mode pretrain
 ```
+
+> Omitting `--hidden_size`, `--num_hidden_layers` and `--use_moe` discovers the single certified generation from its record (for example the documented 384×6 `full_sft` fixture); explicit values must agree with the record or the load is refused. Ordinary chat modes require a certified `full_sft` record; unverified chat files are rejected. Historical unrecorded raw weights require `--allow_legacy 1`, an independently supplied `--expected_legacy_sha256`, and `--task_mode pretrain` (or `raw`). Runtime entry points share one SFT-aligned prompt formatter and stop at the first real end token (`<|endoftext|>` id 0 or `<|im_end|>` id 2); intentional thinking and tools remain opt-in.
+>
+> حذف `--hidden_size` و`--num_hidden_layers` و`--use_moe` يكتشف الجيل الموثّق الوحيد من سجله (مثل عيّنة 384×6 الموثّقة لـ `full_sft`)؛ ويجب أن توافق القيم الصريحة السجل وإلا يُرفض التحميل. أوضاع المحادثة العادية تتطلب سجل `full_sft` موثّقًا وترفض ملفات المحادثة غير الموثّقة. الأوزان الخام التاريخية غير المسجّلة تتطلب `--allow_legacy 1` وبصمة `--expected_legacy_sha256` مستقلة و`--task_mode pretrain` أو `raw`. تشترك مداخل التشغيل في منسّق مطالبات واحد مطابق لـ SFT وتتوقف عند أول رمز نهاية حقيقي (`<|endoftext|>` بالمعرّف 0 أو `<|im_end|>` بالمعرّف 2)، ويبقى التفكير والأدوات اختياريين صراحةً.
 
 ### 3' (optional) WebUI / واجهة ويب اختيارية
 
@@ -323,6 +335,8 @@ python eval_llm.py --load_from ./model --weight pretrain_real --hidden_size 384 
 # ⚠️ Copy an exported transformers-format model folder into ./scripts/ first (e.g. cp -r <dir> ./scripts/<dir>); web_demo scans that folder for sub-folders containing weights and errors out if none exists / يجب أولًا نسخ مجلد نموذج transformers مُصدَّر إلى scripts/، فسكريبت web_demo يفحص هذا المجلد بحثًا عن مجلدات فرعية تحوي الأوزان ويخطئ إن لم توجد
 cd scripts && streamlit run web_demo.py
 ```
+
+> The WebUI uses the same shared prompt formatter and real end-token stopping as the CLI and API server. / تستخدم واجهة الويب منسّق المطالبات المشترك والتوقف عند رمز النهاية الحقيقي كما في سطر الأوامر وخادم API.
 
 ### 4' (optional) Third-party inference frameworks / أطر استدلال خارجية اختيارية
 
@@ -361,19 +375,19 @@ Place the JSONL files you need in the `./dataset` directory; the expected format
 <details>
 <summary>💡 Pause & resume with checkpoints / الإيقاف والاستئناف بنقاط التوقف</summary>
 
-Every training script supports checkpointing; adding `--from_resume 1` makes it detect and restore the progress automatically:  
-جميع سكريبتات التدريب تدعم حفظ نقاط التوقف، وإضافة المعامل --from_resume 1 تجعلها تكتشف الحالة وتستأنف تلقائيًا:
+The dense pretrain and full-SFT trainers save checkpoints; adding `--from_resume 1` detects and restores the saved state:
+يحفظ مدربا التدريب المسبق وضبط التعليمات الكثيفان نقاط التوقف، وإضافة المعامل --from_resume 1 تجعلها تكتشف الحالة وتحاول استئنافها:
 
 ```bash
 python train_pretrain.py --from_resume 1
 python train_full_sft.py --from_resume 1
-# ...
 ```
 
 **Notes on resuming / ملاحظات حول الاستئناف:**
-- Training automatically saves a full checkpoint (model, optimizer, progress…) under `./checkpoints/` / يحفظ التدريب تلقائيًا نقطة توقف كاملة (النموذج والمُحسِّن والتقدّم) في مجلد checkpoints
-- Checkpoint file name: `<weight>_<dim>_resume.pth` (e.g. `full_sft_512_resume.pth`) / اسم ملف نقطة التوقف: وزن_بُعد_resume.pth
-- Resuming across a different GPU count is supported (the step is adjusted automatically) / يدعم الاستئناف بعدد مختلف من البطاقات (تُضبط الخطوات تلقائيًا)
+- Each save stages a uniquely named `(weight, resume)` generation pair, switches one reference atomically, and certifies completed final outputs with a record binding both files, hashes, generation, target, stage, session, configuration and tokenizer identity. The save path never deletes foreign files, other targets or the certified previous pair; an interrupted save leaves the preceding verified pair authoritative. General retention/cleanup is deferred and not implemented here. / تحفظ كل عملية حفظ زوج جيل موسومًا باسم فريد وتُبدّل مرجعًا واحدًا ذريًا، وتوثّق المخرجات النهائية المكتملة بسجل يربط الملفين والبصمات والجيل والهدف والمرحلة والجلسة والإعداد وهوية المجزّئ. لا يحذف مسار الحفظ ملفات غريبة ولا أهدافًا أخرى ولا الزوج الموثّق السابق، ويُبقي الحفظ المتقطع الزوج السابق موثّقًا. سياسة التنظيف العامة مؤجلة وغير منفّذة هنا.
+- Resume validates saved session identity, SFT base provenance/digest, data identity, schedule/warmup/clipping, world size, accumulation boundary, model/optimizer tensor shapes and finite values, AdamW moments (with nonnegative second moments), counters and applicable scaler state before mutating anything. A refusal exits nonzero and leaves prior outputs unchanged with zero updates; resuming across a different GPU count/world size is refused. An intermediate checkpoint can resume its own session but cannot certify a completed base. / يتحقق الاستئناف من هوية الجلسة وأصل قاعدة SFT وبصمتها وهوية البيانات والجدول والـwarmup والقص والحجم العالمي وحدود التجميع وأشكال موترات النموذج والمُحسِّن وقيمها المنتهية وعزوم AdamW (مع عزم ثانٍ غير سالب) والعدادات وحالة المُقايِس عند وجوده قبل أي تعديل. الرفض يخرج برمز غير صفري ويترك المخرجات السابقة دون تغيير وبصفر تحديثات، ويُرفض الاستئناف بعدد بطاقات/حجم عالمي مختلف. تستطيع نقطة التوقف المتوسطة استئناف جلستها لكنها لا توثّق قاعدة مكتملة.
+- Writers targeting the same pair are serialized by an ownership lock tied to the session; a live owner keeps its lock, only the owner may release it, and a second session cannot interleave writes or publish over it. Keep canonical outputs, versioned `.gen.<gid>.pth` generation files, reference files and completion records together when relocating a bundle. / يُسلسَل الكتّاب على الزوج نفسه بقفل ملكية مرتبط بالجلسة؛ يحتفظ المالك الحيّ بقفله ولا يحرّره إلا هو، ولا تستطيع جلسة ثانية التداخل في الكتابة أو النشر فوقه. أبقِ المخرجات القانونية وملفات الأجيال `.gen.<gid>.pth` والمراجع وسجلات الاكتمال معًا عند نقل الحزمة.
+- Tokenizer identity is computed from the loaded tokenizer, including its canonical backend serialization (normalization, pre-tokenizer, vocabulary/merges and post-processor). Older v1 fingerprints are treated as mismatches and refused at resume, SFT base and runtime; they are never migrated, reinterpreted or reconstructed from today's checkout, and this checkout claims no verified historical tokenizer. / تُحسب هوية المجزّئ من المجزّئ المحمّل مع تسلسل خلفيته القياسي (التطبيع والتقسيم المسبق والمفردات والدمج والمعالج اللاحق). تُعدّ بصمات v1 القديمة غير مطابقة وتُرفض عند الاستئناف وقاعدة SFT والتشغيل، ولا تُهاجَر ولا تُعاد تفسيرها ولا تُستنتج من مستودع اليوم، ولا تدّعي هذه النسخة التحقق من مجزّئ تاريخي.
 - Continuous wandb logging is supported (the same run is resumed automatically) / يدعم استمرارية سجل wandb باستئناف نفس التشغيل تلقائيًا
 
 > Handy for long or unstable runs — an interruption will not lose your progress / مفيد للتدريب الطويل أو غير المستقر، فلا يضيع التقدم عند الانقطاع
@@ -433,18 +447,23 @@ Direct WandB access is often unreliable, so Wameed-LLM defaults to [SwanLab](htt
 # Back to the project root / عُد إلى جذر المشروع
 cd ..
 
-# Quick sanity check of a trained weight / فحص سريع لوزن مدرّب
-python eval_llm.py --weight pretrain --hidden_size 768
+# Certified native chat weight; omitted dimensions are discovered from its record / وزن حوار أصلي موثّق وتُكتشف الأبعاد المحذوفة من سجله
+python eval_llm.py --weight full_sft
+
+# Pretraining/raw continuation uses an explicit task mode / الاستمرار الخام أو التدريب المسبق بوضع مهمة صريح
+python eval_llm.py --weight pretrain_real --task_mode pretrain
 
 # Longer context without re-training (YaRN extrapolation) / سياق أطول دون إعادة تدريب (استقراء YaRN)
-python eval_llm.py --weight full_sft --hidden_size 768 --inference_rope_scaling
+python eval_llm.py --weight full_sft --inference_rope_scaling
 
 # Local web chat interface / واجهة حوار ويب محلية
 streamlit run .\scripts\web_demo.py
 
-# OpenAI-compatible API server / خادم واجهة متوافقة مع OpenAI
+# OpenAI-compatible API server (discovers the certified full_sft record; chat-only) / خادم واجهة متوافقة مع OpenAI (يكتشف سجل full_sft الموثّق وللمحادثة فقط)
 python .\scripts\serve_openai_api.py
 ```
+
+> The CLI, OpenAI server, tool evaluator, understanding evaluator and WebUI discover one certified generation from its record instead of assuming 768, reject unverified chat models, and use the shared SFT-aligned prompt formatter with first-real-stop termination. `eval_understanding.py --score-only` remains model-free. / تكتشف الواجهات والخادم والمقيّمان سجلًا موثّقًا واحدًا بدل افتراض 768، وترفض نماذج المحادثة غير الموثّقة، وتستخدم منسّق المطالبات المشترك مع التوقف عند أول رمز نهاية حقيقي؛ ويبقى `eval_understanding.py --score-only` بلا نموذج.
 
 ---
 
@@ -480,14 +499,18 @@ Although `wameed_tokenizer` has only `8192` entries and encodes less efficiently
 
 رغم أن wameed_tokenizer يملك 8192 مدخلًا فقط وأن كفاءته في الترميز أقل من المرمّزات متعددة اللغات الكبيرة مثل qwen2 وglm، فإنه يقلّص بشدة طبقتي التضمين والإخراج بما يناسب حجم نماذج Wameed-LLM الصغيرة. وعمليًا لم تُسبّب هذه المفردات فشلًا ملحوظًا في فك الكلمات النادرة وما زالت مستقرة، لذا يواصل الخط الرئيسي استخدام مفردات واحدة بدل فروع متعددة.
 
+**Effective tokenizer identity.** Identity is computed from the loaded tokenizer, not from a filename or today's checkout: it includes the effective token/id mapping, added tokens, special ids, chat template and a deterministic canonical serialization of the backend (normalization, pre-tokenizer, vocabulary/merges and post-processor). Two tokenizers with identical vocabularies and ids but different merges or normalization therefore have different identities. Older v1 fingerprints are treated as identity mismatches and refused at resume, SFT base loading and runtime; they are never migrated, reinterpreted or inferred, and this checkout does not claim a verified historical tokenizer.<br>
+**هوية المجزّئ الفعلي.** تُحسب الهوية من المجزّئ المحمّل لا من اسم ملف أو من مستودع اليوم، وتشمل خريطة الرموز والمعرّفات والرموز المضافة والمعرّفات الخاصة وقالب الحوار وتسلسلًا قياسيًا للخلفية (التطبيع والتقسيم المسبق والمفردات والدمج والمعالج اللاحق). لذلك يختلف مجزّئان لهما المفردات والمعرّفات نفسها لكن بدمج أو تطبيع مختلف. تُعدّ بصمات v1 القديمة غير مطابقة وتُرفض عند الاستئناف وتحميل قاعدة SFT والتشغيل، ولا تُهاجَر ولا تُعاد تفسيرها ولا تُستنتج، ولا تدّعي هذه النسخة التحقق من مجزّئ تاريخي.
+
 </details>
 
 ## Ⅱ Pretrain data / بيانات التدريب المسبق
 
-The current mainline pretraining data of `Wameed-3` is `pretrain_t2t.jsonl` / `pretrain_t2t_mini.jsonl`.  
-بيانات التدريب المسبق الحالية للخط الرئيسي Wameed-3 هي pretrain_t2t.jsonl وpretrain_t2t_mini.jsonl.
-Both files are already prepared in a unified `text -> next token prediction` format, aiming to balance the following on modest compute:  
-الملفان جاهزان بتنسيق موحّد «نص ← توقع الرمز التالي» ليساويا بين ما يلي بقدرة حوسبة محدودة:
+**Current corpus default.** The pretraining corpus used by the documented dense run and by `trainer/train_pretrain.py` is `dataset/pretrain_real_arabic.jsonl` (20 000 real Arabic paragraphs; see Project Structure). **Historical template files.** `pretrain_t2t.jsonl` and `pretrain_t2t_mini.jsonl` belong to the earlier Wameed-3 template plan: `pretrain_t2t_mini.jsonl` ships here for reference only and is not trained on, while `pretrain_t2t.jsonl` is not bundled.
+**المتن الافتراضي الحالي.** متن التدريب المسبق المستخدم في الجولة الكثيفة الموثّقة وفي `trainer/train_pretrain.py` هو `dataset/pretrain_real_arabic.jsonl` (20000 فقرة عربية حقيقية؛ راجع هيكل المشروع). **ملفات القوالب التاريخية.** ينتمي `pretrain_t2t.jsonl` و`pretrain_t2t_mini.jsonl` إلى خطة Wameed-3 القالبية السابقة: يُرفَق `pretrain_t2t_mini.jsonl` هنا للمرجع فقط ولا يُدرَّب عليه، بينما `pretrain_t2t.jsonl` غير مضمّن.
+
+The corpus uses the unified `text -> next token prediction` format, aiming to balance the following on modest compute:
+يستخدم المتن تنسيق «نص ← توقع الرمز التالي» الموحّد ليساوي بين ما يلي بقدرة حوسبة محدودة:
 
 - Text quality. / جودة النص.
 - Length distribution. / توزيع الأطوال.
@@ -500,8 +523,9 @@ Sources include, but are not limited to, general text corpora, cleaned dialogue 
 
 Where:
 
-- `pretrain_t2t_mini.jsonl` is better suited for a quick reproduction; / مجموعة pretrain_t2t_mini.jsonl أنسب لإعادة الإنتاج السريع.
-- `pretrain_t2t.jsonl` is better suited for full training of the `Wameed-3` mainline model. / مجموعة pretrain_t2t.jsonl أنسب للتدريب الكامل للنموذج الرئيسي.
+- `pretrain_real_arabic.jsonl` is the current default real corpus used by the documented dense run. / مجموعة `pretrain_real_arabic.jsonl` هي المتن الحقيقي الافتراضي الحالي للجولة الكثيفة الموثّقة.
+- `pretrain_t2t_mini.jsonl` is the historical template-built file kept for reference only; `train_pretrain.py` does not train on it. / مجموعة `pretrain_t2t_mini.jsonl` ملف قوالب تاريخي للمرجع فقط ولا يتدرب عليه `train_pretrain.py`.
+- `pretrain_t2t.jsonl` is the historical template file named by the larger pipeline and is not bundled here. / مجموعة `pretrain_t2t.jsonl` ملف القوالب التاريخي للخط الأكبر وغير مضمّن هنا.
 
 The file format is / صيغة الملف هي
 
@@ -513,9 +537,11 @@ The file format is / صيغة الملف هي
 
 ## Ⅲ SFT data / بيانات الضبط الخاضع للإشراف
 
-The mainline SFT data of `Wameed-3` is `sft_t2t.jsonl` / `sft_t2t_mini.jsonl`, and it stresses:
+**Current SFT corpus default in this checkout.** The shipped real Arabic SFT files are `sft_real_arabic.jsonl`, `sft_wameed_brand.jsonl` and `sft_weather_qa.jsonl` (with their provenance files). No SFT run or chat checkpoint has been produced here, so the shipped data and trainer code are not SFT results. **Historical template files.** `sft_t2t.jsonl` and `sft_t2t_mini.jsonl` belong to the earlier Wameed-3 template plan; they are not bundled and are not the current corpus defaults.
 
-البيانات المستخدمة لمرحلة SFT في Wameed-3 هي sft_t2t.jsonl وsft_t2t_mini.jsonl، وهي تؤكّد على:
+**الافتراضي الحالي لبيانات SFT في هذه النسخة.** ملفات SFT العربية الحقيقية المضمَّنة هي `sft_real_arabic.jsonl` و`sft_wameed_brand.jsonl` و`sft_weather_qa.jsonl` مع ملفات مصدرها. لم تُنفَّذ هنا جولة ضبط ولا أُنتج وزن حوار، فوجود البيانات والشيفرة ليس نتيجة SFT. **ملفات القوالب التاريخية.** ينتمي `sft_t2t.jsonl` و`sft_t2t_mini.jsonl` إلى خطة Wameed-3 القالبية السابقة، وهما غير مضمّنين وليسا الافتراضي الحالي للمتن.
+
+The earlier template plan stressed: / خطة القوالب السابقة كانت تؤكّد على:
 
 - One shared template; / قالب موحّد.
 - Mixed training that fits dialogue + thinking tags + Tool Calling; / تدريب مشترك يناسب الحوار ووسوم التفكير واستدعاء الأدوات.
@@ -527,8 +553,10 @@ Its sources include, but are not limited to, high-quality instruction-following 
 
 Where:
 
-- `sft_t2t_mini.jsonl`: good for quickly training the chat model; / مناسبة لتدريب نموذج الحوار بسرعة.
-- `sft_t2t.jsonl`: good for fully reproducing the mainline model; / مناسبة لإعادة إنتاج النموذج الرئيسي بالكامل.
+- `sft_real_arabic.jsonl`: shipped real Arabic SFT data; suited to the SFT stage, with its own `.provenance.jsonl`. / بيانات SFT العربية الحقيقية المضمَّنة ومناسبة لمرحلة الضبط مع ملف مصدرها.
+- `sft_wameed_brand.jsonl` and `sft_weather_qa.jsonl`: shipped small SFT sets (the weather set includes tool-call samples), each with provenance rows. / مجموعتا SFT صغيرتان مضمَّنتان (وتحوي مجموعة الطقس عيّنات استدعاء أدوات) ولكل منهما صفوف مصدر.
+- `sft_t2t_mini.jsonl`: historical template SFT file (with some Tool Call samples) for the earlier plan, not bundled. / ملف SFT قوالب تاريخي (فيه عيّنات Tool Call) للخطة السابقة وغير مضمّن.
+- `sft_t2t.jsonl`: historical template SFT file for full reproduction of the template plan, not bundled. / ملف SFT قوالب تاريخي لإعادة إنتاج خطة القوالب كاملة وغير مضمّن.
 - `toolcall` ability is already merged into the mainline SFT data. / قدرة استدعاء الأدوات مدمجة بالفعل في بيانات SFT الرئيسية.
 
 All SFT files use the same format (covering dialogue data and Tool Use data) / جميع ملفات SFT بنفس الصيغة (وتشمل بيانات الحوار واستخدام الأدوات)
@@ -1631,6 +1659,8 @@ For this kind of benchmark the bottleneck of a small model is not necessarily kn
 
 * [./scripts/convert_model.py](./scripts/convert_model.py) can convert between the `torch` and `transformers` model formats in both directions.
 * [./scripts/convert_model.py](./scripts/convert_model.py) يُستخدم للتحويل في الاتجاهين بين صيغة `torch` وصيغة `transformers`.
+* Native Wameed conversion is driven from the CLI and routes through the verified strict CPU loader: it resolves the single certified generation, validates dimensions and stage, never mutates the source artifacts, and refuses unverified chat weights. Historical unrecorded raw weights require `--task_mode pretrain --allow_legacy 1 --expected_legacy_sha256 <sha256>`. Example: `python scripts/convert_model.py --save_dir ./out --weight full_sft --task_mode chat --output_dir ./wameed-3`.
+* التحويل الأصلي لـ Wameed يُنفَّذ من سطر الأوامر عبر المُحمِّل الصارم الموثّق: يختار الجيل الموثّق الوحيد ويتحقق من الأبعاد والمرحلة ولا يغيّر ملفات المصدر ويرفض أوزان المحادثة غير الموثّقة. الأوزان الخام التاريخية غير المسجّلة تتطلب `--task_mode pretrain --allow_legacy 1 --expected_legacy_sha256 <sha256>`. مثال: `python scripts/convert_model.py --save_dir ./out --weight full_sft --task_mode chat --output_dir ./wameed-3`.
 * Unless stated otherwise, the models on the `Wameed-LLM` mainline are usually provided in `Transformers` format; if you use native `torch` weights, run the `torch2transformers` conversion first.
 * ما لم يُذكر خلاف ذلك، نماذج خط Wameed-LLM الرئيسي تُوفَّر عادةً بصيغة Transformers؛ وإذا استخدمت أوزان torch الأصلية فنفّذ تحويل torch2transformers أولًا.
 
@@ -1640,6 +1670,8 @@ For this kind of benchmark the bottleneck of a small model is not necessarily kn
 * [./scripts/serve_openai_api.py](./scripts/serve_openai_api.py) يوفّر خدمة دردشة خفيفة متوافقة مع OpenAI API، ليسهل ربط نموذجك بواجهات خارجية مثل FastGPT وOpenWebUI وDify.
 * The current interface additionally supports fields such as `reasoning_content`, `tool_calls` and `open_thinking`, which fits Tool Calling / Thinking scenarios directly.
 * تدعم الواجهة الحالية أيضًا حقولًا مثل `reasoning_content` و`tool_calls` و`open_thinking`، وهي مناسبة مباشرة لسيناريوهات Tool Calling / Thinking.
+* The server is chat-only and discovers the single certified `full_sft` generation when dimensions are omitted (no hardcoded 768), rejects unverified chat models, and uses the shared SFT-aligned prompt formatter plus first-real-stop termination in both streamed and non-streamed responses. Client overrides and API endpoint behavior are preserved.
+* الخادم للمحادثة فقط ويكتشف جيل `full_sft` الموثّق الوحيد عند حذف الأبعاد (بلا افتراض 768)، ويرفض نماذج المحادثة غير الموثّقة، ويستخدم منسّق المطالبات المشترك مع التوقف عند أول رمز نهاية حقيقي في الاستجابات المبثوثة وغير المبثوثة مع الحفاظ على تخطيات العميل وسلوك نقطة API.
 
 * A typical directory layout of the weights looks like this:
 * يكون هيكل المجلدات للأوزان كما في المثال:
@@ -1807,7 +1839,8 @@ Or download the APP to test / أو تنزيل التطبيق لإجراء الا
 | `.\venv\Scripts\Activate.ps1` is blocked / منع تفعيل البيئة الافتراضية | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` / طبّق سياسة التنفيذ للمستخدم الحالي |
 | CUDA out of memory during RL / امتلاء ذاكرة CUDA أثناء التدريب المعزز | Reduce `--batch_size`, set `--use_compile 0`, or pick the `torch` rollout engine / قلّل حجم الدفعة أو عطّل torch.compile أو اختر محرك rollout الخاص بـ torch |
 | The WebUI lists no model / لا تعرض واجهة الويب أي نموذج | Copy the Transformers-format folder into `./scripts/`; `web_demo.py` only scans that directory / انسخ مجلد نموذج Transformers إلى scripts/ لأن web_demo يفحص هذا المجلد فقط |
-| Training restarts from the beginning / يعيد التدريب البدء من الصفر | Add `--from_resume 1`; the saved state lives in `./checkpoints/` / أضف --from_resume 1 فالحالة محفوظة في مجلد checkpoints |
+| Training restarts from the beginning / يعيد التدريب البدء من الصفر | Add `--from_resume 1` (pretrain/full_sft); a refused resume exits nonzero and leaves prior outputs unchanged; the saved state lives in `./checkpoints/` / أضف --from_resume 1 (للتدريب المسبق وضبط التعليمات)؛ الاستئناف المرفوض يخرج برمز غير صفري ويترك المخرجات السابقة دون تغيير، والحالة في مجلد checkpoints |
+| Loading a model fails with a dimension, stage or legacy error / فشل تحميل النموذج بخطأ أبعاد أو مرحلة أو وزن قديم | Omit `--hidden_size/--num_hidden_layers/--use_moe` to discover the single certified generation; use `--task_mode pretrain` for raw weights; historical raw needs `--allow_legacy 1` and `--expected_legacy_sha256`; unverified chat weights are refused / احذف أبعاد النموذج لاكتشاف الجيل الموثّق الوحيد، واستخدم `--task_mode pretrain` للأوزان الخام، والأوزان الخام التاريخية تحتاج `--allow_legacy 1` وبصمة متوقعة، وتُرفض أوزان المحادثة غير الموثّقة |
 | Tool-call test reports an unknown timezone / أبلغ اختبار الأدوات عن منطقة زمنية مجهولة | Use one of the zones listed in `trainer/train_agent.py` (for example `Asia/Riyadh`) / استخدم إحدى المناطق المدرجة في train_agent.py مثل Asia/Riyadh |
 
 ## Ⅱ FAQ / أسئلة شائعة
