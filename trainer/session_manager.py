@@ -670,6 +670,15 @@ def create_request(run_dir, run_id, command, target_attempt, request_id=None, ex
                     'stop is always accepted / حد قناة التحكم ممتلئ والإيقاف مقبول دائمًا'
                     % MAX_OUTSTANDING_NONSTOP, 2)
             os.makedirs(layout['requests_dir'], exist_ok=True)
+            if deadline is not None and time.monotonic() >= deadline:
+                # Admission point is the first irreversible publication below. Slow status
+                # reads, outstanding scans or directory preparation may have consumed the
+                # remaining budget; resolve a prior admission for this ID if one exists.
+                existing = _existing_admission(layout, req, command, run_id, target_attempt, req_id)
+                if existing is not None:
+                    return existing
+                raise AdmissionExpired(run_id=run_id, command=command, request_id=request_id,
+                                       target_attempt=target_attempt)
             atomic_write_json(path, req)
             _prune_control_history_locked(run_dir)
             return req
@@ -726,6 +735,8 @@ def reserve_restart_request(run_dir, run_id, request_id, target_attempt,
     req_path = os.path.join(layout['requests_dir'], req_id + '.json')
     ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
     if deadline is not None and time.monotonic() >= deadline:
+        if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
+            raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا' % req_id, 2)
         raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
                                target_attempt=target_attempt)
     try:
@@ -748,11 +759,22 @@ def reserve_restart_request(run_dir, run_id, request_id, target_attempt,
             }
             os.makedirs(layout['requests_dir'], exist_ok=True)
             os.makedirs(layout['acks_dir'], exist_ok=True)
+            if deadline is not None and time.monotonic() >= deadline:
+                # Admission point is the first durable write below; a slow status read or
+                # directory preparation must not publish a late reservation (and once the
+                # request is published both records are written without a late 14).
+                if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
+                    raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا'
+                                       % req_id, 2)
+                raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
+                                       target_attempt=target_attempt)
             atomic_write_json(req_path, req)
             atomic_write_json(ack_path, ack)
             _prune_control_history_locked(run_dir)
             return req, ack
     except _ControlLockDeadline:
+        if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
+            raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا' % req_id, 2)
         raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
                                target_attempt=target_attempt)
 
