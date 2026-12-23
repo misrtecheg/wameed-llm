@@ -1829,7 +1829,8 @@ def check_destination_targets(weight_path, resume_path, allow_legacy_uncommitted
     return {'binding_state': bstate, 'binding': bind, 'ref_state': rstate, 'ref': ref}
 
 
-def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None):
+def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None,
+                       session_counters=None):
     """Build the FP16 export and the FP32 resume payload from ONE state_dict snapshot, with
     the optimizer update count, session id and a parameter trace that distinguishes
     updated, genuinely inactive/stateless, tied and frozen parameters, so the two files are
@@ -1894,6 +1895,13 @@ def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=No
         'run_meta': run_meta,
         'rng_state': capture_rng_state(),
     }
+    if isinstance(session_counters, dict):
+        # Durable session counters travel with the committed generation so a crash cannot
+        # leave abandoned optimizer attempts counted as applied after resume.
+        resume_data['session_counters'] = {
+            'optimizer_attempts': int(session_counters.get('optimizer_attempts') or 0),
+            'successful_updates': int(session_counters.get('successful_updates') or 0),
+        }
     wandb_id = None
     if wandb:
         run = getattr(wandb, 'get_run', lambda: None)()

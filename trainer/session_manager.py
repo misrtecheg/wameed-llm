@@ -11,6 +11,7 @@ lock, durable control requests/acknowledgements, persistent status/metrics and p
 import atexit
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -589,6 +590,44 @@ class PausedResume(Exception):
     """Internal marker (not raised out of session)."""
 
 
+def counters_from_checkpoint(payload):
+    """Durable session counters from the committed resume payload.
+
+    New payloads carry session_counters written with the generation. Legacy payloads
+    without them fall back to the saved optimizer step count (successful updates) so a
+    stale status.json counter is never trusted as durable progress.
+    """
+    raw = payload.get('session_counters') if isinstance(payload, dict) else None
+    if isinstance(raw, dict):
+        out = {}
+        for key in ('optimizer_attempts', 'successful_updates'):
+            val = raw.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                out[key] = val
+        if len(out) == 2:
+            return out
+    best = None
+    try:
+        opt = payload.get('optimizer') if isinstance(payload, dict) else None
+        state = opt.get('state') if isinstance(opt, dict) else None
+        if isinstance(state, dict):
+            for entry in state.values():
+                if not isinstance(entry, dict) or 'step' not in entry:
+                    continue
+                val = entry['step']
+                if hasattr(val, 'item'):
+                    val = val.item()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) \
+                        and math.isfinite(float(val)) and float(val).is_integer() and val >= 0:
+                    iv = int(val)
+                    best = iv if best is None else max(best, iv)
+    except Exception:
+        best = None
+    if best is None:
+        return None
+    return {'optimizer_attempts': best, 'successful_updates': best}
+
+
 class ManagedSession:
     FULL_HEARTBEAT_INTERVAL = 0.5
     STATUS_FLUSH_INTERVAL = 0.2
@@ -628,6 +667,7 @@ class ManagedSession:
         self._start_step = 0
         self._start_global = 0
         self._closed = False
+        self._acquired = False
         self._signal_installed = False
 
     # ---- construction / environment ----
@@ -663,6 +703,7 @@ class ManagedSession:
         if not self.lock.acquire():
             raise SessionError('another live writer already owns run %s / كاتب حي آخر يملك التشغيل'
                                % self.run_id, 12)
+        self._acquired = True
         self.status = dict(old_status) if isinstance(old_status, dict) else {}
         self.status.update({
             'schema': STATUS_SCHEMA, 'run_id': self.run_id, 'stage': self.stage,
@@ -748,8 +789,15 @@ class ManagedSession:
         }
 
     # ---- lifecycle ----
+    def counters_snapshot(self):
+        """Return durable attempt/update counters stored with a committed generation."""
+        return {
+            'optimizer_attempts': int(self.status.get('optimizer_attempts') or 0),
+            'successful_updates': int(self.status.get('successful_updates') or 0),
+        }
+
     def begin_training(self, epochs, iters, start_epoch, start_step, resume_position=None,
-                       resume_gid=None, processed_total=None):
+                       resume_gid=None, processed_total=None, counters=None):
         """Initialise confirmed running state. resume_position is the durable saved position."""
         self._plan_epochs, self._plan_iters = int(epochs), int(iters)
         total = self._plan_epochs * self._plan_iters
@@ -758,6 +806,16 @@ class ManagedSession:
         self._last_save_pos = (int(durable_epoch), int(durable_step)) if resume_position else None
         self._last_save_global = int(durable_epoch) * self._plan_iters + int(durable_step)
         initial_global = int(start_epoch) * self._plan_iters + int(start_step)
+        attempts = int(self.status.get('optimizer_attempts') or 0)
+        updates = int(self.status.get('successful_updates') or 0)
+        if isinstance(counters, dict):
+            for key in ('optimizer_attempts', 'successful_updates'):
+                val = counters.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    if key == 'optimizer_attempts':
+                        attempts = val
+                    else:
+                        updates = val
         self.state = 'running'
         self._active_started = time.monotonic()
         self.status.update({
@@ -766,8 +824,8 @@ class ManagedSession:
             'global_completed_batches': initial_global,
             'durable_completed_batches': self._last_save_global,
             'remaining_batches': max(total - initial_global, 0),
-            'optimizer_attempts': int(self.status.get('optimizer_attempts') or 0),
-            'successful_updates': int(self.status.get('successful_updates') or 0),
+            'optimizer_attempts': attempts,
+            'successful_updates': updates,
             'published_completion': False,
             'validation_loss': None,
             'validation_status': self._validation_status,
@@ -1150,6 +1208,10 @@ class ManagedSession:
         self.release()
 
     def record_failure(self, exc):
+        if not self._acquired and self.state == 'starting' and self.lock.fd is None:
+            # Refused before owning the run (for example a managed multi-rank run):
+            # write nothing into the run directory.
+            return
         reason = '%s: %s' % (type(exc).__name__, exc)
         if self.state == 'failed' and self.status.get('error'):
             # Preserve the original failure (e.g. the underlying save error) instead of

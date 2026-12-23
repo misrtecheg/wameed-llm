@@ -108,7 +108,8 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
                     else:
                         model.eval()
                         assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
-                        weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb)
+                        weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb,
+                                                                    session_counters=session.counters_snapshot())
                         new_gid, _new_ref = commit_generation(
                             weight_path, resume_path, weight_obj, resume_data,
                             allow_new_session=COMMIT_CTX['allow_new'],
@@ -342,6 +343,7 @@ if __name__ == "__main__":
             session_id = stored_sid
             run_meta['session_id'] = stored_sid
             resume_rng_state = ckp.get('rng_state')
+            resume_counters = sm.counters_from_checkpoint(ckp)
             start_epoch = int(ckp['epoch']); start_step = int(ckp['step'])
             resume_durable = (start_epoch, start_step)
             resume_gid = _ref.get('gid') if isinstance(_ref, dict) else None
@@ -353,7 +355,8 @@ if __name__ == "__main__":
                         raise ResumeError(10, f'[RESUME] plan complete but publication is missing/invalid ({done_reason}) / النشر غير مكتمل')
                     session.begin_training(args.epochs, iters, start_epoch, start_step,
                                            resume_position=resume_durable, resume_gid=resume_gid,
-                                           processed_total=start_epoch * iters + start_step)
+                                           processed_total=start_epoch * iters + start_step,
+                                           counters=resume_counters)
                     session.finish_completed({'weight_path': weight_path, 'already_complete': True})
                 Logger('[RESUME] plan already complete: no update, no rewrite / الخطة مكتملة')
                 raise SystemExit(0)
@@ -364,7 +367,8 @@ if __name__ == "__main__":
                     if session is not None:
                         session.begin_training(args.epochs, iters, start_epoch, start_step,
                                                resume_position=resume_durable, resume_gid=resume_gid,
-                                               processed_total=start_epoch * iters + start_step)
+                                               processed_total=start_epoch * iters + start_step,
+                                               counters=resume_counters)
                         session.finish_completed({'weight_path': weight_path, 'already_complete': True})
                     Logger('[RESUME] terminal position with a valid final record: no update, no rewrite / مكتمل وموثّق')
                     raise SystemExit(0)
@@ -378,7 +382,8 @@ if __name__ == "__main__":
             if args.from_resume == 1:
                 session.begin_training(args.epochs, iters, start_epoch, start_step,
                                        resume_position=resume_durable, resume_gid=resume_gid,
-                                       processed_total=resume_durable[0] * iters + resume_durable[1])
+                                       processed_total=resume_durable[0] * iters + resume_durable[1],
+                                       counters=resume_counters)
             else:
                 session.begin_training(args.epochs, iters, 0, 0, resume_position=None,
                                        resume_gid=None, processed_total=0)

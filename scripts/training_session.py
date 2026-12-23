@@ -531,6 +531,9 @@ def cmd_control(args, command):
 
 def cmd_resume(args):
     runs_root = _resolve_runs_root(args)
+    if int(os.environ.get('WORLD_SIZE') or 1) > 1:
+        raise sm.SessionError('managed runs reject multi-rank distributed resume before writing / '
+                              'الاستئناف الموزّع غير مدعوم في الجلسات المُدارة', 2)
     run = sm.load_run(runs_root, args.run_id)
     rdir = sm.run_path(runs_root, args.run_id)
     # Serialise spawn decisions with a short-lived spawn lock.
@@ -541,8 +544,8 @@ def cmd_resume(args):
     try:
         writer_lock = sm.RunLock(os.path.join(rdir, 'writer.lock'))
         live = not writer_lock.acquire()
-        if live:
-            writer_lock.release()
+        # Probe only: release immediately so a spawned resume process can take ownership.
+        writer_lock.release()
         status = sm.load_status(runs_root, args.run_id)
         state = status.get('state')
         if state == 'completed':
