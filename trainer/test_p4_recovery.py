@@ -324,7 +324,8 @@ class SaveScheduleTests(unittest.TestCase):
     def _run_stub(self, mod, start_step, iters, accum, interval):
         positions = []
         mod.args = SimpleNamespace(save_interval=interval, accumulation_steps=accum,
-                                   log_interval=10 ** 9, learning_rate=0.001, epochs=2,
+                                   eval_interval=0, log_interval=10 ** 9,
+                                   learning_rate=0.001, epochs=2,
                                    warmup_ratio=0.0, grad_clip=1.0, device='cpu')
         mod.autocast_ctx = nullcontext()
 
