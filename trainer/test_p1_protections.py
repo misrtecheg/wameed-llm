@@ -143,9 +143,23 @@ def _meta(**over):
     m = {'stage': 'pretrain', 'save_weight': 't', 'hidden_size': 384, 'num_hidden_layers': 1,
          'use_moe': False, 'vocab_size': 8192, 'num_attention_heads': 8, 'num_key_value_heads': 4,
          'max_seq_len': 16, 'epochs': 1, 'batch_size': 2, 'accumulation_steps': 1,
-         'learning_rate': 0.0005, 'seed': 42, 'save_interval': 1, 'iters_per_epoch': 3, 'total_steps': 3}
+         'learning_rate': 0.0005, 'seed': 42, 'save_interval': 1, 'iters_per_epoch': 3, 'total_steps': 3,
+         'session_id': 's1'}
     m.update(over)
     return m
+
+
+def _sync_ref_resume_meta(weight_path):
+    """P4.0 fixture migration: modern references carry mandatory full digest/size, so a
+    test that intentionally mutates a generation payload updates the reference metadata to
+    keep exercising the deeper payload validation path instead of byte-integrity refusal."""
+    rp = tu._ref_path(weight_path)
+    ref = json.load(open(rp, encoding='utf-8'))
+    base = os.path.dirname(os.path.abspath(rp))
+    gr = os.path.normpath(os.path.join(base, ref['resume']['relpath']))
+    ref['resume']['sha256'] = sha(gr)
+    ref['resume']['bytes'] = os.path.getsize(gr)
+    tu.write_atomic_text(rp, json.dumps(ref, ensure_ascii=False, indent=2))
 
 
 def make_swapped_tokenizer_dir(dst):
@@ -612,6 +626,7 @@ class PretrainIntegration(unittest.TestCase):
         _wa, ra, _ref = tu.resolve_committed(wpath(d, 't'), rpath(d, 't'))
         with open(ra, 'wb') as f:
             f.write(b'garbage bytes not a checkpoint')
+        _sync_ref_resume_meta(wpath(d, 't'))
         rc, out = run_trainer(PRETRAIN, d, build_args(os.path.join(d, 'out'), None, os.path.join(d, 'ckp'), self.data, PRE_DEFAULTS, from_resume=1))
         self.assertEqual(rc, 4)
         self.assertIn('corrupt', out.lower())
@@ -631,6 +646,7 @@ class PretrainIntegration(unittest.TestCase):
         ckp = torch.load(ra, map_location='cpu', weights_only=True)
         ckp['step'] = 99  # out of range for B=3 -> bounds reject (code 5) before anything applies
         torch.save(ckp, ra)
+        _sync_ref_resume_meta(wpath(d, 't'))
         wbefore = sha(wpath(d, 't'))
         rc, out = run_trainer(PRETRAIN, d, build_args(os.path.join(d, 'out'), None, os.path.join(d, 'ckp'), self.data, PRE_DEFAULTS, from_resume=1))
         self.assertEqual(rc, 5)
@@ -785,9 +801,9 @@ class SftIntegration(unittest.TestCase):
         # build a minimal certified pair via publish then flip stage to full_sft
         ckp = {'model': {'w': torch.ones(4)}, 'optimizer': {'state': {'0': {'step': torch.tensor(3)}}, 'param_groups': [{'lr': 1.0}]},
                'epoch': 0, 'step': 3, 'world_size': 1, 'scaler': None,
-               'run_meta': _meta(epochs=1, iters_per_epoch=3, stage='full_sft')}
+               'run_meta': _meta(epochs=1, iters_per_epoch=3, stage='full_sft', session_id='x1')}
         torch.save(ckp, rp)
-        tu.publish_final_output(bp, rp, _meta(stage='full_sft'), stage='full_sft', session_id='x1',
+        tu.publish_final_output(bp, rp, _meta(stage='full_sft', session_id='x1'), stage='full_sft', session_id='x1',
                                 allow_legacy_uncommitted=True)
         rc, out = run_trainer(SFT, bd, self._args(os.path.join(bd, 'out'), bd, os.path.join(bd, 'ckp'), self.data, from_weight='pretrain_real'))
         self.assertEqual(rc, 8)

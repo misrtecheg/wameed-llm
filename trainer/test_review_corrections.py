@@ -1440,6 +1440,17 @@ class Item3ResumeStateTests(unittest.TestCase):
         try:
             for name, ck in mutations:
                 torch.save(ck, ra)
+                # P4.0 fixture migration: modern generation references carry mandatory
+                # digests/sizes. Re-sign the intentionally mutated payload so this test keeps
+                # exercising the deeper resume validation (code 5) instead of byte integrity.
+                rp = tu._ref_path(wpath)
+                ref = json.load(open(rp, encoding='utf-8'))
+                gr = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(rp)),
+                                                   ref['resume']['relpath']))
+                ref['resume']['sha256'] = sha(gr)
+                ref['resume']['bytes'] = os.path.getsize(gr)
+                tu.write_atomic_text(rp, json.dumps(ref, ensure_ascii=False, indent=2))
+                ref_before = open(rp, 'rb').read()
                 ev = os.path.join(self.tmp, 'tamper_ev.jsonl')
                 rc, out = self._run(work, self._pre_args(work, self.data, from_resume=1),
                                     events=ev)

@@ -787,6 +787,14 @@ def expected_update_attempts(epoch, iters, accum, step):
     return int(epoch) * per_epoch + math.ceil(step / accum)
 
 
+def next_epoch_save_step(start_step, save_interval):
+    """Epoch-local periodic save schedule: the next multiple of save_interval strictly
+    after the already-processed start_step. A resume at 250 with interval 250 is due at
+    500, never immediately at 251. / موعد الحفظ الدوري التالي ضمن الجولة الحالية."""
+    interval = int(save_interval)
+    return ((int(start_step) // interval) + 1) * interval
+
+
 # run-scoped / record fields are intentionally NOT part of the resume identity check
 _RESUME_SKIP_KEYS = {'session_id', 'plan_complete', 'final_position'}
 
@@ -1107,19 +1115,24 @@ def _validate_optimizer_group_settings(opt, optimizer, is_new_format):
 
 
 def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scaler=False,
-                       model=None, optimizer=None, require_session=False):
+                       model=None, optimizer=None, require_session=False, payload_bytes=None):
     """Hardened explicit resume (W02/R1-C). Refuses absence, corruption, missing fields, a
     non-dict run_meta, missing session identity, a base/data/warmup/clipping/schedule
     mismatch, out-of-range or non-boundary counters, model shape/mapping mismatches,
     optimizer parameter mapping/shape errors, missing or negative/non-finite moments,
     malformed scaler state and inconsistent update counters BEFORE anything is applied.
+    When payload_bytes is provided (the exact bytes verified against the committed
+    reference), deserialization uses those bytes rather than re-reading the path.
     Never returns None, so a failed resume cannot start a fresh run.
     يرفض الحالة غير الصالحة قبل أي تطبيق أو كتابة."""
     ensure_utf8_console()
-    if not os.path.exists(resume_path):
+    if payload_bytes is None and not os.path.exists(resume_path):
         raise ResumeError(3, f'[RESUME] requested resume file not found: {resume_path} / ملف الاستئناف المطلوب غير موجود')
     try:
-        ckp = torch.load(resume_path, map_location='cpu', weights_only=True)
+        if payload_bytes is not None:
+            ckp = torch.load(io.BytesIO(payload_bytes), map_location='cpu', weights_only=True)
+        else:
+            ckp = torch.load(resume_path, map_location='cpu', weights_only=True)
     except Exception as exc:
         raise ResumeError(4, f'[RESUME] resume unreadable/corrupt with weights_only=True: {type(exc).__name__}: {exc} / تعذّر قراءة نقطة الاستئناف أو تلفها')
     if not isinstance(ckp, dict):
@@ -1488,10 +1501,86 @@ def _owner_path(weight_path):
     return os.path.splitext(weight_path)[0] + '.owner.json'
 
 
+_GID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _valid_gid(v):
+    return isinstance(v, str) and bool(_GID_RE.match(v))
+
+
+def _valid_sha256(v):
+    return isinstance(v, str) and bool(_SHA256_RE.match(v))
+
+
+def _valid_size(v):
+    return _is_int(v) and v > 0
+
+
+def _valid_ref_relpath(v):
+    if not isinstance(v, str) or not v or '\x00' in v or os.path.isabs(v):
+        return False
+    if re.match(r'^[A-Za-z]:', v):
+        return False
+    return True
+
+
+def _valid_ref_position(pos):
+    if not isinstance(pos, dict) or set(pos.keys()) != {'epoch', 'step'}:
+        return False
+    return _is_int(pos.get('epoch')) and _is_int(pos.get('step')) \
+        and pos['epoch'] >= 0 and pos['step'] >= 0
+
+
+def _valid_string_list(vals):
+    return isinstance(vals, list) and all(isinstance(v, str) and bool(v) for v in vals)
+
+
+def _valid_genref_v2(obj):
+    """A modern generation reference is coherent only when every field that pins
+    ownership, position, generation, destinations and artifact bytes is present and typed.
+    A missing digest/size or an optional owner/position is a corrupt reference, never a
+    legacy fallback. / مرجع الجيل الحديث يجب أن يكون مكتمل الحقول والأنواع."""
+    if not isinstance(obj, dict) or obj.get('schema') != GENREF_SCHEMA:
+        return False
+    gid = obj.get('gid')
+    if not _valid_gid(gid):
+        return False
+    root = obj.get('artifacts_root')
+    if not isinstance(root, str) or not root or '\x00' in root:
+        return False
+    for key in ('weight', 'resume'):
+        ent = obj.get(key)
+        if not isinstance(ent, dict):
+            return False
+        if not _valid_ref_relpath(ent.get('relpath')):
+            return False
+        if not _valid_sha256(ent.get('sha256')):
+            return False
+        if not _valid_size(ent.get('bytes')):
+            return False
+    tgt = obj.get('target')
+    if not isinstance(tgt, dict):
+        return False
+    if not _valid_ref_relpath(tgt.get('weight')) or not _valid_ref_relpath(tgt.get('resume')):
+        return False
+    owner = obj.get('owner_session')
+    if not isinstance(owner, str) or not owner.strip():
+        return False
+    if not _valid_ref_position(obj.get('position')):
+        return False
+    if not _valid_string_list(obj.get('replaced_sessions')):
+        return False
+    owned = obj.get('owned_gids')
+    if not _valid_string_list(owned) or gid not in owned:
+        return False
+    return True
+
+
 def _load_ref_readonly(weight_path):
     """Read the committed generation reference without mutating anything. Returns
-    (state, ref) where state is 'absent', 'invalid' or 'ok'. A corrupt reference is
-    never silently ignored."""
+    (state, ref) where state is 'absent', 'invalid' or 'ok'. A corrupt modern reference is
+    never silently ignored or downgraded to an older/legacy/raw state."""
     rp = _ref_path(weight_path)
     if not os.path.exists(rp):
         return 'absent', None
@@ -1500,11 +1589,18 @@ def _load_ref_readonly(weight_path):
             obj = json.loads(fh.read())
     except Exception:
         return 'invalid', None
-    if not isinstance(obj, dict) or obj.get('schema') not in (GENREF_SCHEMA, GENREF_LEGACY_SCHEMA):
+    if not isinstance(obj, dict):
         return 'invalid', None
-    if not isinstance(obj.get('gid'), str) or not obj.get('gid'):
-        return 'invalid', None
-    return 'ok', obj
+    schema = obj.get('schema')
+    if schema == GENREF_SCHEMA:
+        if not _valid_genref_v2(obj):
+            return 'invalid', None
+        return 'ok', obj
+    if schema == GENREF_LEGACY_SCHEMA:
+        if not isinstance(obj.get('gid'), str) or not obj.get('gid'):
+            return 'invalid', None
+        return 'ok', obj
+    return 'invalid', None
 
 
 def _read_owner_legacy_only(weight_path):
@@ -1694,8 +1790,12 @@ def check_destination_targets(weight_path, resume_path, allow_legacy_uncommitted
         raise ResumeError(10, f'[SAVE] committed generation reference has an unknown schema: {_ref_path(weight_path)} / مخطط مرجع غير معروف')
     base = os.path.dirname(os.path.abspath(_ref_path(weight_path)))
     tgt = ref.get('target')
-    strict_v2 = schema == GENREF_SCHEMA and not allow_legacy_uncommitted
+    strict_v2 = schema == GENREF_SCHEMA
     if strict_v2:
+        if not _valid_genref_v2(ref):
+            raise ResumeError(10, f'[SAVE] committed generation reference is malformed or incomplete: {_ref_path(weight_path)} / مرجع الجيل تالف أو ناقص')
+        if bstate != 'ok':
+            raise ResumeError(10, f'[SAVE] committed generation reference has no valid destination binding: {_binding_path(resume_path)} / ربط الوجهة مفقود')
         if not isinstance(tgt, dict) or not isinstance(tgt.get('weight'), str) or not tgt.get('weight') \
                 or not isinstance(tgt.get('resume'), str) or not tgt.get('resume'):
             raise ResumeError(10, f'[SAVE] committed generation reference lacks target binding: {_ref_path(weight_path)} / مرجع بلا ربط هدف')
@@ -1703,6 +1803,8 @@ def check_destination_targets(weight_path, resume_path, allow_legacy_uncommitted
         tw, tr = tgt.get('weight'), tgt.get('resume')
         if not isinstance(tw, str) or not tw or not isinstance(tr, str) or not tr:
             raise ResumeError(10, f'[SAVE] committed generation target binding is malformed: {_ref_path(weight_path)} / ربط الهدف تالف')
+        if os.path.isabs(tw) or os.path.isabs(tr):
+            raise ResumeError(10, f'[SAVE] committed generation target binding must be relative: {_ref_path(weight_path)} / ربط الهدف تالف')
         if not paths_same(os.path.normpath(os.path.join(base, tw)), weight_path) or \
                 not paths_same(os.path.normpath(os.path.join(base, tr)), resume_path):
             raise ResumeError(10, f'[SAVE] requested destinations ({weight_path}, {resume_path}) do not match the committed target of {_ref_path(weight_path)} / الوجهتان لا تطابقان الهدف الملتزم')
@@ -1810,8 +1912,12 @@ def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifac
     root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
     run_meta = resume_data.get('run_meta') if isinstance(resume_data, dict) else None
     session_id = run_meta.get('session_id') if isinstance(run_meta, dict) else None
-    if not isinstance(session_id, str) or not session_id:
-        session_id = None
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ResumeError(10, '[SAVE] generation commit requires a nonempty session owner in run_meta / لا يمكن نشر جيل بلا مالك جلسة')
+    if not isinstance(resume_data, dict) or not _is_int(resume_data.get('epoch')) \
+            or not _is_int(resume_data.get('step')) \
+            or resume_data['epoch'] < 0 or resume_data['step'] < 0:
+        raise ResumeError(10, '[SAVE] generation commit requires typed epoch/step counters / موضع الجيل غير صالح')
     # Read-only pre-check so an obvious foreign writer or cross-target destination is
     # refused promptly without touching any file; the authoritative decision is made
     # under BOTH destination locks below.
@@ -1915,9 +2021,7 @@ def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifac
             new_owned = list(owned)
             if gid not in new_owned:
                 new_owned.append(gid)
-        pos_dict = None
-        if isinstance(resume_data, dict) and _is_int(resume_data.get('epoch')) and _is_int(resume_data.get('step')):
-            pos_dict = {'epoch': int(resume_data['epoch']), 'step': int(resume_data['step'])}
+        pos_dict = {'epoch': int(resume_data['epoch']), 'step': int(resume_data['step'])}
         ref = {
             'schema': GENREF_SCHEMA, 'gid': gid, 'artifacts_root': root,
             'weight': {'relpath': os.path.relpath(os.path.abspath(gw), root),
@@ -2016,6 +2120,26 @@ def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=(), owned_g
 
 
 
+def read_verified_member_bytes(path, ent, key='artifact'):
+    """Read an artifact once and prove its size and full SHA-256 against the mandatory
+    reference metadata. Returns the verified bytes so deserialization never re-reads a
+    mutable file. / قراءة وحدة التحقق مرة واحدة وإعادة البايتات الموثقة."""
+    if not isinstance(ent, dict) or not _valid_sha256(ent.get('sha256')) or not _valid_size(ent.get('bytes')):
+        raise ResumeError(10, f'[SAVE] committed reference {key} entry lacks a valid full digest/size / مرجع بلا بصمة أو حجم صالح')
+    if not os.path.exists(path):
+        raise ResumeError(10, f'[SAVE] committed {key} member is missing: {path} / عضو مرجع مفقود')
+    try:
+        with open(path, 'rb') as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise ResumeError(10, f'[SAVE] committed {key} member cannot be read: {path}: {exc} / تعذّر قراءة عضو المرجع')
+    if len(data) != ent['bytes']:
+        raise ResumeError(10, f'[SAVE] committed {key} bytes changed versus committed generation (size mismatch) / تغيّر حجم الجيل')
+    if hashlib.sha256(data).hexdigest() != ent['sha256']:
+        raise ResumeError(10, f'[SAVE] committed {key} bytes changed versus committed generation (sha256 mismatch) / تغيّرت بايتات الجيل')
+    return data
+
+
 def resolve_committed(weight_path, resume_path, allow_legacy_uncommitted=False):
     """Return the authoritative committed (weight, resume) paths. The destination binding
     and generation reference are authoritative: a malformed binding/reference, a target
@@ -2056,6 +2180,9 @@ def resolve_committed(weight_path, resume_path, allow_legacy_uncommitted=False):
         raise ResumeError(10, f'[SAVE] committed generation members do not match generation id {gid} and requested destinations: {w} / {r} / أعضاء الجيل لا تطابق المعرّف والوجهة')
     if schema == GENREF_SCHEMA and not allow_legacy_uncommitted and bstate != 'ok':
         raise ResumeError(10, f'[SAVE] committed generation reference has no valid destination binding: {_binding_path(resume_path)} / ربط الوجهة مفقود')
+    if schema == GENREF_SCHEMA:
+        read_verified_member_bytes(w, ref['weight'], 'weight')
+        read_verified_member_bytes(r, ref['resume'], 'resume')
     return w, r, ref
 
 
@@ -2076,11 +2203,14 @@ def validate_committed_loaded(ref, canonical_weight, canonical_resume, w_act, r_
     if not isinstance(ref, dict):
         raise ResumeError(10, '[RESUME] committed generation reference is invalid / مرجع الجيل غير صالح')
     schema = ref.get('schema')
+    strict_v2 = schema == GENREF_SCHEMA
     if schema == GENREF_LEGACY_SCHEMA:
         if not allow_legacy:
             raise ResumeError(10, '[RESUME] legacy v1 generation reference requires the explicit legacy path / مرجع قديم يحتاج مسارًا صريحًا')
     elif schema != GENREF_SCHEMA:
         raise ResumeError(10, '[RESUME] unknown committed generation reference schema / مخطط مرجع غير معروف')
+    if strict_v2 and not _valid_genref_v2(ref):
+        raise ResumeError(10, '[RESUME] committed generation reference is malformed or incomplete / مرجع الجيل تالف أو ناقص')
     gid = ref.get('gid')
     if not isinstance(gid, str) or not gid:
         raise ResumeError(10, '[RESUME] committed generation reference has no generation id / مرجع بلا معرّف جيل')
@@ -2098,11 +2228,14 @@ def validate_committed_loaded(ref, canonical_weight, canonical_resume, w_act, r_
             raise ResumeError(10, f'[RESUME] selected {key} file does not match generation id {gid} / ملف الجيل لا يطابق المعرّف')
         if not os.path.exists(act):
             raise ResumeError(10, f'[RESUME] selected {key} file is missing: {act} / ملف مفقود')
-        if ent.get('sha256') is not None and sha256_file(act) != ent.get('sha256'):
-            raise ResumeError(10, f'[RESUME] selected {key} bytes changed versus committed generation (sha256 mismatch) / تغيّرت بايتات الجيل')
-        if ent.get('bytes') is not None and os.path.getsize(act) != ent.get('bytes'):
-            raise ResumeError(10, f'[RESUME] selected {key} size changed versus committed generation / تغيّر حجم الجيل')
-    require_pb = schema == GENREF_SCHEMA and not allow_legacy
+        if strict_v2:
+            read_verified_member_bytes(act, ent, key)
+        else:
+            if ent.get('sha256') is not None and sha256_file(act) != ent.get('sha256'):
+                raise ResumeError(10, f'[RESUME] selected {key} bytes changed versus committed generation (sha256 mismatch) / تغيّرت بايتات الجيل')
+            if ent.get('bytes') is not None and os.path.getsize(act) != ent.get('bytes'):
+                raise ResumeError(10, f'[RESUME] selected {key} size changed versus committed generation / تغيّر حجم الجيل')
+    require_pb = strict_v2 and not allow_legacy
     if require_pb:
         try:
             check_destination_targets(canonical_weight, canonical_resume)
@@ -2130,17 +2263,32 @@ def validate_committed_loaded(ref, canonical_weight, canonical_resume, w_act, r_
             raise ResumeError(10, '[RESUME] payload is bound to different output destinations / حمولة الجيل مرتبطة بوجهة أخرى')
         rmeta = ckp.get('run_meta') if isinstance(ckp.get('run_meta'), dict) else {}
         sess = pb.get('session_id')
+        if require_pb and (not isinstance(sess, str) or not sess.strip()):
+            raise ResumeError(10, '[RESUME] payload binding lacks a nonempty session owner / جلسة ربط الحمولة مفقودة')
         if sess is not None and rmeta.get('session_id') is not None and sess != rmeta.get('session_id'):
             raise ResumeError(10, '[RESUME] payload binding session does not match checkpoint session / جلسة ربط الحمولة لا تطابق')
     elif require_pb:
         raise ResumeError(10, '[RESUME] committed generation payload lacks its binding record / الحمولة تفتقد ربط الجيل')
     owner = ref.get('owner_session')
     rmeta = ckp.get('run_meta') if isinstance(ckp.get('run_meta'), dict) else {}
-    if isinstance(owner, str) and owner and rmeta.get('session_id') is not None \
+    if strict_v2:
+        saved_session = rmeta.get('session_id')
+        if not isinstance(saved_session, str) or not saved_session.strip():
+            raise ResumeError(10, '[RESUME] saved checkpoint lacks a nonempty session owner / جلسة الحمولة مفقودة')
+        if owner != saved_session:
+            raise ResumeError(10, f'[RESUME] committed owner {owner!r} != saved session {saved_session!r} / مالك الجيل لا يطابق الجلسة')
+    elif isinstance(owner, str) and owner and rmeta.get('session_id') is not None \
             and owner != rmeta.get('session_id'):
         raise ResumeError(10, f'[RESUME] committed owner {owner!r} != saved session {rmeta.get("session_id")!r} / مالك الجيل لا يطابق الجلسة')
     pos = ref.get('position')
-    if isinstance(pos, dict) and _is_int(pos.get('epoch')) and _is_int(pos.get('step')) \
+    if strict_v2:
+        if not _valid_ref_position(pos):
+            raise ResumeError(10, '[RESUME] committed generation reference lacks a typed position / موضع الجيل غير صالح')
+        if not _is_int(ckp.get('epoch')) or not _is_int(ckp.get('step')):
+            raise ResumeError(10, '[RESUME] checkpoint counters are not typed ints / عدّادات الحمولة غير صالحة')
+        if (pos['epoch'], pos['step']) != (int(ckp['epoch']), int(ckp['step'])):
+            raise ResumeError(10, f'[RESUME] committed position {pos} does not match checkpoint counters / موضع الجيل لا يطابق')
+    elif isinstance(pos, dict) and _is_int(pos.get('epoch')) and _is_int(pos.get('step')) \
             and _is_int(ckp.get('epoch')) and _is_int(ckp.get('step')):
         if (int(pos['epoch']), int(pos['step'])) != (int(ckp['epoch']), int(ckp['step'])):
             raise ResumeError(10, f'[RESUME] committed position {pos} does not match checkpoint counters / موضع الجيل لا يطابق')

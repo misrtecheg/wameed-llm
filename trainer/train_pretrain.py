@@ -24,7 +24,8 @@ from trainer.trainer_utils import (
     build_run_meta, atomic_torch_save, publish_final_output, verify_final_output,
     assert_within_sandbox, new_session_id, make_pair_payloads, commit_generation,
     resolve_committed, restore_rng_state, read_committed_state,
-    check_destination_targets, validate_committed_loaded,
+    check_destination_targets, validate_committed_loaded, read_verified_member_bytes,
+    next_epoch_save_step,
 )
 
 warnings.filterwarnings('ignore')
@@ -38,7 +39,7 @@ COMMIT_CTX = {'expected_gid': None, 'expected_owner': None, 'allow_new': False}
 def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_step=0, wandb=None):
     global DID_WORK
     start_time = time.time()
-    next_save = args.save_interval
+    next_save = next_epoch_save_step(start_step, args.save_interval)
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
@@ -205,8 +206,11 @@ if __name__ == "__main__":
                 expected_gid=_ref.get('gid') if isinstance(_ref, dict) else None,
                 expected_owner=_ref.get('owner_session') if isinstance(_ref, dict) and _ref.get('schema') == 'wameed.genref.v2' else None,
                 allow_new=False)
+            verified_payload = read_verified_member_bytes(r_act, _ref['resume'], 'resume') \
+                if isinstance(_ref, dict) and _ref.get('schema') == 'wameed.genref.v2' else None
             ckp = load_resume_strict(r_act, run_meta, require_scaler=scaler.is_enabled(),
-                                     model=model, optimizer=optimizer, require_session=True)
+                                     model=model, optimizer=optimizer, require_session=True,
+                                     payload_bytes=verified_payload)
             stored_sid = (ckp.get('run_meta') or {}).get('session_id')
             if not isinstance(stored_sid, str) or not stored_sid.strip():
                 raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
