@@ -197,6 +197,14 @@ if __name__ == "__main__":
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="Use torch.compile for speedup (0=no, 1=yes) / استخدام torch.compile للتسريع")
     args = parser.parse_args()
 
+    # Positive training controls must be validated before any output or work starts:
+    # a zero/negative save_interval makes the next_save loop non-advancing.
+    for _name in ('save_interval', 'log_interval', 'batch_size', 'accumulation_steps'):
+        _val = getattr(args, _name)
+        if not isinstance(_val, int) or isinstance(_val, bool) or _val <= 0:
+            Logger(f'[STOP] --{_name} must be a positive integer, got {_val!r} / يجب أن تكون القيمة عددًا صحيحًا موجبًا')
+            sys.exit(5)
+
     local_rank = init_distributed_mode()
     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
     setup_seed(args.seed + (dist.get_rank() if dist.is_initialized() else 0))

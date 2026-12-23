@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 from model.model_wameed import WameedConfig
 from dataset.lm_dataset import PretrainDataset
 from trainer.trainer_utils import (
-    get_lr, Logger, is_main_process, init_distributed_mode, setup_seed, init_model,
+    get_lr, Logger, is_main_process, init_distributed_mode, setup_seed, init_model_protected,
     SkipBatchSampler, resolve_dtype, load_tokenizer_vocab_size, ensure_utf8_console,
     ResumeError, resolve_weight_path, resolve_resume_path, save_resume, load_resume_strict,
     build_run_meta, atomic_torch_save, publish_final_output, verify_final_output,
@@ -119,6 +119,8 @@ if __name__ == "__main__":
     parser.add_argument("--tokenizer_json", type=str, default="../dataset/wameed_tokenizer.json", help="Tokenizer file that sets the vocabulary size / ملف المجزّئ الذي يحدد حجم المفردات")
     parser.add_argument("--tokenizer_path", type=str, default="../model", help="Runtime tokenizer dir used to build the model / مجلد المجزّئ الفعلي المستخدم للبناء")
     parser.add_argument('--from_weight', default='none', type=str, help="Weight to train from; none starts from scratch / الوزن الذي يُبدأ منه التدريب، none يبدأ من الصفر")
+    parser.add_argument('--allow_legacy_base', default=0, type=int, choices=[0, 1], help="Import a documented raw warm-start weight that predates completion records, original unchanged / استيراد وزن قديم موثّق دون تعديل الأصل")
+    parser.add_argument('--legacy_base_sha256', default='', type=str, help="Independent operator-supplied full SHA-256 of the approved legacy warm-start weight (required with --allow_legacy_base 1); never derived from the candidate / بصمة مشغّل مستقلة للوزن القديم")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="Explicit full-state resume (0=no, 1=yes) / استئناف الحالة الكاملة (0=لا، 1=نعم)")
     parser.add_argument('--resume_dir', default='../checkpoints', type=str, help="Resume checkpoint directory / مجلد نقاط الاستئناف")
     parser.add_argument('--overwrite', default=0, type=int, choices=[0, 1], help="Allow overwriting an existing/completed session (0=no, 1=yes) / السماح بالكتابة فوق جلسة موجودة")
@@ -126,6 +128,14 @@ if __name__ == "__main__":
     parser.add_argument("--wandb_project", type=str, default="Wameed-Pretrain", help="wandb project name / اسم مشروع wandb")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="Use torch.compile for speedup (0=no, 1=yes) / استخدام torch.compile للتسريع")
     args = parser.parse_args()
+
+    # Positive training controls must be validated before any output or work starts:
+    # a zero/negative save_interval makes the next_save loop non-advancing.
+    for _name in ('save_interval', 'log_interval', 'batch_size', 'accumulation_steps'):
+        _val = getattr(args, _name)
+        if not isinstance(_val, int) or isinstance(_val, bool) or _val <= 0:
+            Logger(f'[STOP] --{_name} must be a positive integer, got {_val!r} / يجب أن تكون القيمة عددًا صحيحًا موجبًا')
+            sys.exit(5)
 
     local_rank = init_distributed_mode()
     if dist.is_initialized(): args.device = f"cuda:{local_rank}"
@@ -145,6 +155,9 @@ if __name__ == "__main__":
     resume_path = resolve_resume_path(args.resume_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
 
     try:
+        # Full resume and warm start are separate modes: never combine them.
+        if args.from_resume == 1 and args.from_weight != 'none':
+            raise ResumeError(5, f'[STOP] full resume cannot be combined with --from_weight {args.from_weight} warm start; use --from_resume 1 with --from_weight none / لا تجمع بين الاستئناف والبداية الدافئة')
         # Destination binding check is read-only and runs before creating directories,
         # loading data or applying any optimizer update.
         check_destination_targets(weight_path, resume_path)
@@ -164,7 +177,10 @@ if __name__ == "__main__":
 
         # ===== Build model + tokenizer + data (needed to fingerprint the plan) =====
         session_id = new_session_id()
-        model, tokenizer = init_model(lm_config, args.from_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir, device=args.device)
+        model, tokenizer = init_model_protected(
+            lm_config, args.from_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir,
+            device=args.device, allow_legacy_base=(args.allow_legacy_base == 1),
+            legacy_base_sha256=args.legacy_base_sha256)
         train_ds = PretrainDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
         train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
         scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))

@@ -199,6 +199,75 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
     return model.to(device), tokenizer
 
 
+def init_model_protected(lm_config, from_weight='none', tokenizer_path='../model', save_dir='../out',
+                         device='cuda', allow_legacy_base=False, legacy_base_sha256=None):
+    """Protected pretrain warm-start entry point (C11). Scratch, certified warm start and
+    read-only legacy import stay separate. A raw historical weight without any record or
+    generation reference is loaded only with explicit legacy opt-in, an independently
+    supplied SHA-256 digest and finite, strictly compatible tensors. No completion record
+    or generation reference is ever created for it and no tokenizer identity is inferred
+    from it. / نقطة بداية محمية للتدريب المسبق تفصل البدء من الصفر والوزن الموثّق والاستيراد القديم."""
+    ensure_utf8_console()
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    if len(tokenizer) != lm_config.vocab_size:
+        Logger(f'Adjusting vocab_size {lm_config.vocab_size} -> {len(tokenizer)} from {tokenizer_path}')
+        lm_config.vocab_size = len(tokenizer)
+    if from_weight == 'none':
+        Logger('[INIT] explicit from-scratch pretrain: no base weight / بدء صريح من الصفر')
+        model = WameedForCausalLM(lm_config)
+    else:
+        moe_suffix = '_moe' if lm_config.use_moe else ''
+        weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+        rr = inspect_completion_record(weight_path)
+        if rr.state == 'valid':
+            sel = rr.selection
+            _check_selection_config(sel, lm_config, tokenizer_identity(tokenizer), len(tokenizer),
+                                    expected_stage='pretrain')
+            weights = sel.load_weight()
+            model = WameedForCausalLM(lm_config)
+            model.load_state_dict(weights, strict=True)
+            del weights
+            Logger(f'[BASE] certified pretrain warm start verified via completion record: {weight_path}')
+        elif rr.state == 'absent':
+            if os.path.exists(_ref_path(weight_path)):
+                raise ResumeError(8, f'[BASE] {weight_path} has a committed generation reference but no completion record; an intermediate or unpublished output cannot seed training / مخرج أساس غير مكتمل')
+            if not allow_legacy_base:
+                raise ResumeError(8, f'[STOP] {weight_path} has no completion record; raw legacy warm start is disabled. Pass --allow_legacy_base 1 WITH --legacy_base_sha256 to import a documented legacy weight READ-ONLY / الأساس غير موثّق')
+            supplied = (legacy_base_sha256 or '').strip().lower()
+            if not supplied:
+                raise ResumeError(8, '[STOP] legacy warm start requires independent operator evidence --legacy_base_sha256 identifying the approved weight; never derived from the candidate / دليل المشغّل مفقود')
+            weights, actual_sha = _load_legacy_pinned(weight_path, supplied, 'warm-start weight')
+            model = WameedForCausalLM(lm_config)
+            if not isinstance(weights, dict) or not weights:
+                raise ResumeError(8, f'[STOP] legacy warm-start weight {weight_path} payload is not a non-empty state dict / حمولة الوزن القديم غير صالحة')
+            expected = model.state_dict()
+            missing = sorted(set(expected) - set(weights))
+            extra = sorted(set(weights) - set(expected))
+            if missing or extra:
+                detail = []
+                if missing:
+                    detail.append(f'missing={missing[:5]}')
+                if extra:
+                    detail.append(f'extra={extra[:5]}')
+                raise ResumeError(8, f'[STOP] legacy warm-start weight {weight_path} is not strictly compatible with the model: {", ".join(detail)} / وزن قديم غير مطابق')
+            for k in sorted(expected):
+                v = weights[k]
+                if not isinstance(v, torch.Tensor):
+                    raise ResumeError(8, f'[STOP] legacy warm-start weight {weight_path} entry {k!r} is not a tensor / قيمة غير موتر')
+                if tuple(v.shape) != tuple(expected[k].shape):
+                    raise ResumeError(8, f'[STOP] legacy warm-start weight {weight_path} entry {k!r} shape {tuple(v.shape)} != expected {tuple(expected[k].shape)} / شكل غير مطابق')
+                if v.is_complex() or not bool(torch.isfinite(v).all()):
+                    raise ResumeError(8, f'[STOP] legacy warm-start weight {weight_path} entry {k!r} has non-finite values / قيم غير منتهية')
+            model.load_state_dict(weights, strict=True)
+            del weights
+            Logger(f'[LEGACY] warm-start weight {weight_path} has NO completion record; importing documented legacy weight READ-ONLY against operator evidence, bytes={os.path.getsize(weight_path)}, sha256={actual_sha}. No certificate is issued for it and no tokenizer identity is inferred / استيراد قراءة فقط دون شهادة')
+        else:
+            raise ResumeError(8, f'[BASE] {weight_path} has a present but INVALID completion record ({rr.state}: {rr.reason}); refusing / سجل الأساس تالف')
+    get_model_params(model, lm_config)
+    Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
+    return model.to(device), tokenizer
+
+
 # ======== Skip-batch sampler / عيّن تخطي الدفعات ========
 class SkipBatchSampler(Sampler):
     def __init__(self, sampler, batch_size, skip_batches=0):
