@@ -31,6 +31,7 @@ STATUS_SCHEMA = 'wameed.status.v1'
 REQUEST_SCHEMA = 'wameed.request.v1'
 ACK_SCHEMA = 'wameed.ack.v1'
 METRIC_SCHEMA = 'wameed.metric.v1'
+RESTART_OPERATION = 'resume_restart'
 RUN_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
 REQ_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,96}$')
 COMMANDS = ('save', 'pause', 'resume', 'stop')
@@ -614,6 +615,98 @@ def write_ack(run_dir, request_id, command, target_attempt, status, reason='', *
         }
         ack.update(fields)
         atomic_write_json(os.path.join(layout['acks_dir'], request_id + '.json'), ack)
+        _prune_control_history_locked(run_dir)
+        return ack
+
+
+def reserve_restart_request(run_dir, run_id, request_id, target_attempt,
+                            previous_attempt=None, extra=None):
+    """Durably reserve a fresh restart operation for an explicit request id.
+
+    The reservation binds the run, the resume command and the replacement attempt,
+    and writes a non-terminal acknowledgement so the replacement writer never treats
+    the start record as an actionable control request.  It is serialised by the
+    control lock and returns before any process spawn or wait. / حجز عملية إعادة
+    تشغيل صريحة قبل بدء العملية الجديدة
+    """
+    validate_run_id(run_id)
+    req_id = validate_request_id(request_id)
+    if not isinstance(target_attempt, str) or not target_attempt:
+        raise SessionError('restart reservation requires a target attempt / محاولة مستهدفة مفقودة', 2)
+    layout = run_layout(run_dir)
+    req = {
+        'schema': REQUEST_SCHEMA, 'request_id': req_id, 'run_id': run_id,
+        'command': 'resume', 'target_attempt': target_attempt,
+        'operation': RESTART_OPERATION,
+        'requested_at': utc_now_iso(), 'requested_wall_time': time.time(),
+    }
+    if previous_attempt:
+        req['previous_attempt'] = previous_attempt
+    if extra:
+        req.update(extra)
+    with _ControlLock(run_dir):
+        os.makedirs(layout['requests_dir'], exist_ok=True)
+        os.makedirs(layout['acks_dir'], exist_ok=True)
+        req_path = os.path.join(layout['requests_dir'], req_id + '.json')
+        ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
+        if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
+            raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا' % req_id, 2)
+        status = read_json(layout['status_json'])
+        if isinstance(status, dict) and status.get('state') == 'completed':
+            raise SessionError('run %s is already completed; resume is refused / التشغيل مكتمل'
+                               % run_id, 2)
+        ack = {
+            'schema': ACK_SCHEMA, 'request_id': req_id, 'run_id': run_id,
+            'command': 'resume', 'target_attempt': target_attempt,
+            'attempt_id': target_attempt, 'operation': RESTART_OPERATION,
+            'status': 'accepted', 'reason': '', 'ready': False, 'outcome': 'starting',
+            'acknowledged_at': utc_now_iso(),
+        }
+        atomic_write_json(req_path, req)
+        atomic_write_json(ack_path, ack)
+        _prune_control_history_locked(run_dir)
+        return req, ack
+
+
+def settle_restart_request(run_dir, request_id, target_attempt, status, reason='', **fields):
+    """Settle a reserved restart operation once; a late settle never overwrites evidence.
+
+    Only the original binding (target attempt) can settle a pending reservation, and a
+    terminal acknowledgement is returned unchanged. / تسوية إعادة التشغيل مرة واحدة
+    """
+    req_id = validate_request_id(request_id)
+    if status not in TERMINAL_ACK_STATUSES:
+        raise SessionError('restart settlement requires a terminal status / حالة تسوية غير نهائية', 2)
+    layout = run_layout(run_dir)
+    with _ControlLock(run_dir):
+        ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
+        req_path = os.path.join(layout['requests_dir'], req_id + '.json')
+        existing = read_json(ack_path)
+        req = read_json(req_path)
+        if not isinstance(existing, dict) and not isinstance(req, dict):
+            return None
+        if isinstance(existing, dict):
+            if existing.get('status') in TERMINAL_ACK_STATUSES:
+                return existing
+            if existing.get('target_attempt') != target_attempt:
+                return existing
+        if isinstance(req, dict) and req.get('target_attempt') != target_attempt:
+            return existing if isinstance(existing, dict) else None
+        ack = {
+            'schema': ACK_SCHEMA, 'request_id': req_id, 'command': 'resume',
+            'target_attempt': target_attempt, 'attempt_id': target_attempt,
+            'operation': RESTART_OPERATION, 'status': status, 'reason': reason,
+            'acknowledged_at': utc_now_iso(),
+        }
+        if isinstance(req, dict) and req.get('run_id'):
+            ack['run_id'] = req['run_id']
+        if isinstance(existing, dict):
+            for key in ('run_id', 'requested_at'):
+                if key in existing and key not in ack:
+                    ack[key] = existing[key]
+        ack.update(fields)
+        os.makedirs(layout['acks_dir'], exist_ok=True)
+        atomic_write_json(ack_path, ack)
         _prune_control_history_locked(run_dir)
         return ack
 

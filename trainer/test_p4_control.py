@@ -511,6 +511,61 @@ class P4ControlTests(unittest.TestCase):
         self.assertEqual(stored['run_id'], self.rid)
         self.assertEqual(stored['target_attempt'], self.att)
 
+    def test_restart_reservation_is_durable_ignored_by_worker_and_settles_once(self):
+        sm.write_status(self.runs, self.rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': self.rid, 'stage': 'pretrain',
+            'state': 'stopped', 'attempt_id': self.att, 'published_completion': False})
+        req, ack = sm.reserve_restart_request(
+            self.rdir, self.rid, 'restart-R', 'att-N', previous_attempt=self.att)
+        self.assertEqual(req['command'], 'resume')
+        self.assertEqual(req['run_id'], self.rid)
+        self.assertEqual(req['target_attempt'], 'att-N')
+        self.assertEqual(req['operation'], sm.RESTART_OPERATION)
+        self.assertEqual(ack['status'], 'accepted')
+        self.assertEqual(ack['target_attempt'], 'att-N')
+        self.assertEqual(ack['attempt_id'], 'att-N')
+        with self.assertRaises(sm.SessionError) as cm:
+            sm.reserve_restart_request(self.rdir, self.rid, 'restart-R', 'att-other')
+        self.assertEqual(cm.exception.code, 2)
+        # The replacement writer never consumes the reservation as an actionable command.
+        s = self.new_session(attempt='att-N')
+        s.poll_requests()
+        self.assertEqual(self.ack('restart-R')['status'], 'accepted')
+        self.assertEqual(s._pending, {})
+
+        # Ready evidence settles applied, bound to the original replacement attempt.
+        settled = sm.settle_restart_request(
+            self.rdir, 'restart-R', 'att-N', 'applied', '', ready=True,
+            outcome='ready', state='running', attempt_id='att-N')
+        self.assertEqual(settled['status'], 'applied')
+        self.assertEqual(settled['target_attempt'], 'att-N')
+        self.assertTrue(settled['ready'])
+        # Late/stale settlements and another binding never overwrite the terminal outcome.
+        stale = sm.settle_restart_request(
+            self.rdir, 'restart-R', 'att-N', 'error', 'late failure')
+        self.assertEqual(stale['status'], 'applied')
+        wrong = sm.settle_restart_request(
+            self.rdir, 'restart-R', 'att-OTHER', 'error', 'wrong binding')
+        self.assertEqual(wrong['status'], 'applied')
+        stored = self.ack('restart-R')
+        self.assertEqual(stored['status'], 'applied')
+        self.assertEqual(stored['target_attempt'], 'att-N')
+        self.assertEqual(stored['state'], 'running')
+        with self.assertRaises(sm.SessionError) as cm:
+            sm.reserve_restart_request(self.rdir, self.rid, 'restart-R', 'att-N')
+        self.assertEqual(cm.exception.code, 2)
+
+        # A completed run refuses a fresh reservation without writing control records.
+        sm.write_status(self.runs, self.rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': self.rid, 'stage': 'pretrain',
+            'attempt_id': 'att-C', 'state': 'completed', 'published_completion': True})
+        with self.assertRaises(sm.SessionError) as cm:
+            sm.reserve_restart_request(self.rdir, self.rid, 'restart-done', 'att-D')
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIsNone(self.ack('restart-done'))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.rdir, 'control', 'requests', 'restart-done.json')))
+
     def test_paused_save_resume_stop_before_one_poll_stop_wins_all_orderings(self):
         for idx, order in enumerate(itertools.permutations(('save', 'resume', 'stop'))):
             runs = os.path.join(self.tmp, 'perm%d' % idx)
