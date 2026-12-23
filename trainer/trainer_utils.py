@@ -747,6 +747,15 @@ def build_run_meta(lm_config, args, stage, iters, tokenizer=None, tokenizer_json
         # identity of the tokenizer ACTUALLY loaded from tokenizer_path (R1-D): catches a
         # same-vocab-size remap that the file digest and length alone cannot see.
         meta['tokenizer_identity_sha256'] = tokenizer_identity(tokenizer)
+    val_path = getattr(args, 'val_data_path', None) or ''
+    if val_path and os.path.exists(val_path):
+        meta['validation_data_sha256'] = sha256_file(val_path)
+        try:
+            with open(val_path, encoding='utf-8') as f:
+                meta['validation_data_lines'] = sum(1 for l in f if l.strip())
+        except Exception:
+            pass
+        meta['eval_interval'] = int(getattr(args, 'eval_interval', 0) or 0)
     return meta
 
 

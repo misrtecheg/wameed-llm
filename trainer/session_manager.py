@@ -1,0 +1,1382 @@
+"""Shared managed-training session state, control channel and progress reporting.
+
+Shared by trainer/train_pretrain.py and trainer/train_full_sft.py.  This module is
+import-safe: it only imports the standard library, so importing it never loads torch,
+datasets or any checkpoint backend.  Checkpoint integrity and generation verification stay
+in trainer/trainer_utils.py; this module only manages session identity, the live-writer
+lock, durable control requests/acknowledgements, persistent status/metrics and progress.
+مدير الجلسات المشترك للتدريب المُدار: هوية التشغيل، قفل الكاتب الواحد، قناة التحكم،
+والحالة والتقدم. لا يحتوي منطق سلامة نقاط الاستئناف.
+"""
+import atexit
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(REPO_ROOT, 'scripts')
+DEFAULT_RUNS_ROOT = os.path.join(REPO_ROOT, 'runs')
+
+RUN_SCHEMA = 'wameed.run.v1'
+STATUS_SCHEMA = 'wameed.status.v1'
+REQUEST_SCHEMA = 'wameed.request.v1'
+ACK_SCHEMA = 'wameed.ack.v1'
+METRIC_SCHEMA = 'wameed.metric.v1'
+RUN_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
+REQ_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,96}$')
+COMMANDS = ('save', 'pause', 'resume', 'stop')
+ACTIVE_STATES = ('starting', 'running', 'stopping', 'paused')
+TERMINAL_STATES = ('completed', 'stopped', 'failed', 'interrupted')
+PORTABLE_TOKEN = ''
+
+
+class SessionError(RuntimeError):
+    """Concise managed-session error carrying a non-zero process exit code."""
+    def __init__(self, message, code=12):
+        super().__init__(message)
+        self.code = int(code)
+        self.msg = message
+
+
+def utc_now_iso():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _fsync_file(fh):
+    try:
+        fh.flush()
+        os.fsync(fh.fileno())
+    except OSError:
+        pass
+
+
+def atomic_replace(tmp, path):
+    """os.replace with bounded retries for transient Windows sharing violations.
+
+    On Windows a concurrent status/watch reader can briefly hold the destination open;
+    MoveFileEx then fails with access/sharing errors even though the rename is valid.
+    Retrying the same replace keeps the write atomic and prevents a transient reader from
+    failing the training loop. / إعادة محاولة الاستبدال الذري عند تعارض قفل ويندوز المؤقت
+    """
+    last = None
+    for attempt in range(50):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            transient = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32)
+            if not transient:
+                raise
+            last = exc
+            time.sleep(min(0.005 * (attempt + 1), 0.05))
+    raise last
+
+
+def atomic_write_json(path, payload):
+    """Write JSON atomically in the same directory (tmp + fsync + replace)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = '%s.%s.%s.tmp' % (path, os.getpid(), uuid.uuid4().hex[:8])
+    data = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
+    try:
+        with open(tmp, 'wb') as fh:
+            fh.write(data)
+            _fsync_file(fh)
+        atomic_replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return path
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for block in iter(lambda: fh.read(chunk), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def file_identity(path):
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        return None
+    return {'path': path, 'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
+
+
+def directory_identity(path, names=None):
+    path = os.path.abspath(path)
+    if not os.path.isdir(path):
+        return None
+    files = []
+    if names is None:
+        for name in sorted(os.listdir(path)):
+            full = os.path.join(path, name)
+            if os.path.isfile(full):
+                files.append(file_identity(full))
+    else:
+        for name in names:
+            full = os.path.join(path, name)
+            if os.path.isfile(full):
+                files.append(file_identity(full))
+    blob = json.dumps([{'sha256': f['sha256'], 'bytes': f['bytes'],
+                        'name': os.path.basename(f['path'])} for f in files],
+                      sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return {'path': path, 'files': files,
+            'sha256': hashlib.sha256(blob.encode('utf-8')).hexdigest()}
+
+
+def count_data_rows(path):
+    n = 0
+    with open(path, 'r', encoding='utf-8') as fh:
+        for line in fh:
+            if line.strip():
+                n += 1
+    return n
+
+
+def canonical_path(value, must_exist=False, repo_root=None):
+    """Resolve a user path consistently from repo root, scripts/ and cwd."""
+    if value is None:
+        return None
+    root = os.path.abspath(repo_root or REPO_ROOT)
+    raw = os.path.expanduser(str(value))
+    if os.path.isabs(raw):
+        resolved = os.path.normpath(raw)
+    else:
+        candidates = [os.path.join(root, raw),
+                      os.path.join(root, 'scripts', raw),
+                      os.path.abspath(raw)]
+        resolved = None
+        for cand in candidates:
+            if os.path.exists(cand):
+                resolved = os.path.normpath(cand)
+                break
+        if resolved is None:
+            resolved = os.path.normpath(os.path.join(root, raw))
+    resolved = os.path.abspath(resolved)
+    if must_exist and not os.path.exists(resolved):
+        raise SessionError('path does not exist: %s / المسار غير موجود' % resolved, 2)
+    return resolved
+
+
+def validate_run_id(run_id):
+    if not isinstance(run_id, str) or not RUN_ID_RE.match(run_id) or '..' in run_id:
+        raise SessionError('invalid run id %r / معرّف تشغيل غير صالح' % (run_id,), 2)
+    return run_id
+
+
+def validate_request_id(request_id):
+    if not isinstance(request_id, str) or not REQ_ID_RE.match(request_id):
+        raise SessionError('invalid request id / معرّف طلب غير صالح', 2)
+    return request_id
+
+
+def runs_root_path(runs_root=None):
+    root = runs_root or os.environ.get('WAMEED_RUNS_ROOT') or DEFAULT_RUNS_ROOT
+    return os.path.abspath(root)
+
+
+def run_path(runs_root, run_id):
+    validate_run_id(run_id)
+    root = os.path.abspath(runs_root_path(runs_root))
+    cand = os.path.abspath(os.path.join(root, run_id))
+    if os.path.dirname(cand) != root or not cand.startswith(root + os.sep):
+        raise SessionError('run path escapes the runs root / مسار التشغيل خارج جذر التشغيل', 2)
+    return cand
+
+
+def new_run_id():
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
+    return 'run-%s-%s' % (stamp, uuid.uuid4().hex[:8])
+
+
+def new_attempt_id():
+    return 'att-%s-%s' % (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S'), uuid.uuid4().hex[:10])
+
+
+class RunLock:
+    """One live writer lock held for the entire managed run lifetime, including pauses.
+
+    Uses a real OS byte-range/file lock.  A PID or a status file is never treated as
+    ownership evidence: only holding this lock authorizes a live writer.  If the process
+    dies the OS releases the lock, so stale attempts are detected safely without killing
+    any unrelated process.  قفل كاتب حي واحد يُحتجز طول عمر التشغيل بما فيه التوقف المؤقت.
+    """
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.fd = None
+
+    def acquire(self):
+        if self.fd is not None:
+            return True
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b'\0')
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.fd = fd
+            return True
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return False
+
+    def release(self):
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+def lock_probe(path):
+    """Return True when no writer currently holds the lock (probe then release)."""
+    lock = RunLock(path)
+    ok = lock.acquire()
+    if ok:
+        lock.release()
+    return ok
+
+
+def run_layout(run_dir):
+    return {
+        'run_dir': run_dir,
+        'run_json': os.path.join(run_dir, 'run.json'),
+        'status_json': os.path.join(run_dir, 'status.json'),
+        'metrics_jsonl': os.path.join(run_dir, 'metrics.jsonl'),
+        'logs_dir': os.path.join(run_dir, 'logs'),
+        'checkpoints_dir': os.path.join(run_dir, 'checkpoints'),
+        'exports_dir': os.path.join(run_dir, 'exports'),
+        'control_dir': os.path.join(run_dir, 'control'),
+        'requests_dir': os.path.join(run_dir, 'control', 'requests'),
+        'acks_dir': os.path.join(run_dir, 'control', 'acks'),
+        'writer_lock': os.path.join(run_dir, 'writer.lock'),
+        'writer_json': os.path.join(run_dir, 'writer.json'),
+    }
+
+
+def create_run(runs_root, run_payload, run_id=None):
+    """Create runs/<run_id>/ with immutable run.json and required subdirectories."""
+    root = os.path.abspath(runs_root_path(runs_root))
+    os.makedirs(root, exist_ok=True)
+    run_id = validate_run_id(run_id or new_run_id())
+    rdir = run_path(root, run_id)
+    try:
+        os.mkdir(rdir)
+    except FileExistsError:
+        raise SessionError('run id already exists: %s / معرّف التشغيل موجود' % run_id, 2)
+    layout = run_layout(rdir)
+    for key in ('logs_dir', 'checkpoints_dir', 'exports_dir', 'requests_dir', 'acks_dir'):
+        os.makedirs(layout[key], exist_ok=True)
+    payload = dict(run_payload)
+    payload.update({'schema': RUN_SCHEMA, 'run_id': run_id, 'session_id': run_id,
+                    'created_at': utc_now_iso()})
+    atomic_write_json(layout['run_json'], payload)
+    with open(layout['metrics_jsonl'], 'a', encoding='utf-8'):
+        pass
+    return run_id, rdir, payload
+
+
+def load_run(runs_root, run_id):
+    rdir = run_path(runs_root, run_id)
+    run = read_json(os.path.join(rdir, 'run.json'))
+    if not isinstance(run, dict) or run.get('schema') != RUN_SCHEMA:
+        raise SessionError('run %s has no valid immutable run.json / ملف التشغيل غير صالح' % run_id, 2)
+    if run.get('run_id') != run_id or run.get('session_id') != run_id:
+        raise SessionError('run identity mismatch for %s / هوية التشغيل غير متطابقة' % run_id, 2)
+    return run
+
+
+def load_status(runs_root, run_id):
+    rdir = run_path(runs_root, run_id)
+    status = read_json(os.path.join(rdir, 'status.json'))
+    if not isinstance(status, dict):
+        status = {'schema': STATUS_SCHEMA, 'run_id': run_id, 'state': 'unknown',
+                  'attempt_id': None, 'last_status_update': None}
+    return status
+
+
+def write_status(runs_root, run_id, status):
+    rdir = run_path(runs_root, run_id)
+    payload = dict(status)
+    payload['schema'] = STATUS_SCHEMA
+    payload['run_id'] = run_id
+    atomic_write_json(os.path.join(rdir, 'status.json'), payload)
+    return payload
+
+
+def list_runs(runs_root=None):
+    root = os.path.abspath(runs_root_path(runs_root))
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        if not RUN_ID_RE.match(name):
+            continue
+        rdir = os.path.join(root, name)
+        if not os.path.isdir(rdir):
+            continue
+        run = read_json(os.path.join(rdir, 'run.json'))
+        status = read_json(os.path.join(rdir, 'status.json'), {}) or {}
+        if not isinstance(run, dict):
+            continue
+        out.append({
+            'run_id': name, 'stage': run.get('stage'),
+            'state': status.get('state', 'starting'),
+            'attempt_id': status.get('attempt_id'),
+            'epoch': status.get('epoch'), 'batch': status.get('batch'),
+            'global_completed_batches': status.get('global_completed_batches'),
+            'remaining_batches': status.get('remaining_batches'),
+            'last_verified_save': status.get('last_verified_save'),
+            'last_status_update': status.get('last_status_update'),
+            'published_completion': bool(status.get('published_completion')),
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Bounded local file control channel
+# ---------------------------------------------------------------------------
+def _prune_dir(path, keep=64):
+    try:
+        entries = sorted(((os.path.getmtime(os.path.join(path, n)), n)
+                          for n in os.listdir(path)), reverse=True)
+    except OSError:
+        return
+    for _mtime, name in entries[keep:]:
+        try:
+            os.remove(os.path.join(path, name))
+        except OSError:
+            pass
+
+
+def create_request(run_dir, run_id, command, target_attempt, request_id=None, extra=None):
+    if command not in COMMANDS:
+        raise SessionError('unknown control command %r / أمر تحكم غير معروف' % (command,), 2)
+    req_id = validate_request_id(request_id or uuid.uuid4().hex)
+    layout = run_layout(run_dir)
+    requests = layout['requests_dir']
+    os.makedirs(requests, exist_ok=True)
+    req = {
+        'schema': REQUEST_SCHEMA, 'request_id': req_id, 'run_id': run_id,
+        'command': command, 'target_attempt': target_attempt,
+        'requested_at': utc_now_iso(), 'requested_wall_time': time.time(),
+    }
+    if extra:
+        req.update(extra)
+    path = os.path.join(requests, req_id + '.json')
+    if os.path.exists(path):
+        existing = read_json(path)
+        if isinstance(existing, dict) and existing.get('request_id') == req_id:
+            same = (existing.get('command') == command and existing.get('run_id') == run_id
+                    and existing.get('target_attempt') == target_attempt)
+            if same:
+                return existing
+            raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
+        raise SessionError('request id collision / تعارض معرف الطلب', 2)
+    atomic_write_json(path, req)
+    _prune_dir(requests, keep=64)
+    return req
+
+
+def write_ack(run_dir, request_id, command, target_attempt, status, reason='', **fields):
+    layout = run_layout(run_dir)
+    os.makedirs(layout['acks_dir'], exist_ok=True)
+    ack = {
+        'schema': ACK_SCHEMA, 'request_id': request_id, 'command': command,
+        'target_attempt': target_attempt, 'status': status, 'reason': reason,
+        'acknowledged_at': utc_now_iso(),
+    }
+    ack.update(fields)
+    atomic_write_json(os.path.join(layout['acks_dir'], request_id + '.json'), ack)
+    _prune_dir(layout['acks_dir'], keep=128)
+    return ack
+
+
+def read_ack(run_dir, request_id):
+    validate_request_id(request_id)
+    return read_json(os.path.join(run_layout(run_dir)['acks_dir'], request_id + '.json'))
+
+
+def wait_for_ack(run_dir, request_id, timeout=120.0, poll=0.05):
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        ack = read_ack(run_dir, request_id)
+        if isinstance(ack, dict):
+            return ack
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(poll)
+
+
+def submit_command(runs_root, run_id, command, target_attempt=None, request_id=None,
+                   timeout=120.0):
+    """Write one unique request and wait for its durable acknowledgement."""
+    run = load_run(runs_root, run_id)
+    rdir = run_path(runs_root, run_id)
+    status = load_status(runs_root, run_id)
+    if target_attempt is None:
+        target_attempt = status.get('attempt_id')
+    if not isinstance(target_attempt, str) or not target_attempt:
+        raise SessionError('run %s has no live attempt to target / لا توجد محاولة حية' % run_id, 2)
+    if request_id:
+        validate_request_id(request_id)
+        existing_ack = read_ack(rdir, request_id)
+        if isinstance(existing_ack, dict):
+            if existing_ack.get('command') != command or existing_ack.get('target_attempt') != target_attempt:
+                raise SessionError('request id was already used for another command/target / معرف الطلب مستخدم سابقًا', 2)
+            return existing_ack
+    req = create_request(rdir, run_id, command, target_attempt, request_id=request_id)
+    ack = wait_for_ack(rdir, req['request_id'], timeout=timeout)
+    if ack is None:
+        return {'schema': ACK_SCHEMA, 'request_id': req['request_id'], 'command': command,
+                'target_attempt': target_attempt, 'status': 'pending',
+                'reason': 'no acknowledgement yet / لم يصل إقرار بعد',
+                'request': req}
+    return ack
+
+
+# ---------------------------------------------------------------------------
+# Managed session used by both trainers
+# ---------------------------------------------------------------------------
+ENV_RUN_DIR = 'WAMEED_MANAGED_RUN_DIR'
+ENV_RUN_ID = 'WAMEED_RUN_ID'
+ENV_ATTEMPT_ID = 'WAMEED_ATTEMPT_ID'
+ENV_RUNS_ROOT = 'WAMEED_RUNS_ROOT'
+ENV_STAGE = 'WAMEED_SESSION_STAGE'
+
+_PATH_KEYS = {'data_path', 'val_data_path', 'tokenizer_json', 'tokenizer_path',
+              'save_dir', 'resume_dir', 'base_dir'}
+_INT_KEYS = {'epochs', 'batch_size', 'num_workers', 'accumulation_steps', 'log_interval',
+             'save_interval', 'hidden_size', 'num_hidden_layers', 'max_seq_len', 'seed',
+             'use_moe', 'use_compile', 'allow_legacy_base', 'eval_interval'}
+_FLOAT_KEYS = {'learning_rate', 'warmup_ratio', 'grad_clip'}
+_BOOL_KEYS = {'use_wandb'}
+
+
+def _norm_option(key, value):
+    if key in _PATH_KEYS and value not in (None, ''):
+        return os.path.normcase(os.path.abspath(str(value)))
+    if key in _INT_KEYS:
+        return int(value) if value is not None else None
+    if key in _FLOAT_KEYS:
+        return float(value) if value is not None else None
+    if key in _BOOL_KEYS:
+        return bool(value)
+    if key == 'legacy_base_sha256':
+        return (str(value or '')).strip().lower()
+    return value
+
+
+def validate_frozen_identities(run, args):
+    """Reject training if data/tokenizer/validation content no longer matches run.json."""
+    ids = run.get('identities') or {}
+    data_id = ids.get('data') or {}
+    if isinstance(data_id, dict) and data_id.get('sha256'):
+        dp = getattr(args, 'data_path', None)
+        if not dp or not os.path.isfile(dp):
+            raise SessionError('training data path is missing for frozen run / بيانات التدريب مفقودة', 5)
+        if os.path.getsize(dp) != data_id.get('bytes') or sha256_file(dp) != data_id['sha256']:
+            raise SessionError('training data changed versus frozen run identity / تغيّرت بيانات التدريب', 5)
+    tok = ids.get('tokenizer') or {}
+    if isinstance(tok, dict):
+        tj = tok.get('tokenizer_json')
+        tjp = getattr(args, 'tokenizer_json', None)
+        if isinstance(tj, dict) and tj.get('sha256'):
+            if not tjp or not os.path.isfile(tjp) or os.path.getsize(tjp) != tj.get('bytes') \
+                    or sha256_file(tjp) != tj['sha256']:
+                raise SessionError('tokenizer json changed versus frozen run identity / تغيّر ملف المجزّئ', 5)
+        td = tok.get('tokenizer_path')
+        tdp = getattr(args, 'tokenizer_path', None)
+        if isinstance(td, dict) and td.get('sha256'):
+            cur = directory_identity(tdp) if tdp else None
+            if not cur or cur.get('sha256') != td['sha256']:
+                raise SessionError('tokenizer directory changed versus frozen run identity / تغيّر مجلد المجزّئ', 5)
+    val = ids.get('validation')
+    if isinstance(val, dict) and val.get('sha256'):
+        vp = getattr(args, 'val_data_path', None)
+        if not vp or not os.path.isfile(vp) or os.path.getsize(vp) != val.get('bytes') \
+                or sha256_file(vp) != val['sha256']:
+            raise SessionError('validation data changed versus frozen run identity / تغيّرت بيانات التحقق', 5)
+    return True
+
+
+def validate_args_against_run(run, args, stage):
+    """Reject any conflicting override against the frozen run.json settings."""
+    if run.get('stage') != stage:
+        raise SessionError('managed run stage %r does not match trainer stage %r / مرحلة غير مطابقة'
+                           % (run.get('stage'), stage), 2)
+    frozen = run.get('trainer_options') or {}
+    for key, expected in frozen.items():
+        if key in ('from_resume', 'overwrite'):
+            continue
+        actual = getattr(args, key, None)
+        if _norm_option(key, actual) != _norm_option(key, expected):
+            raise SessionError('frozen setting mismatch for %s: run=%r now=%r / إعداد مجمّد غير مطابق'
+                               % (key, expected, actual), 5)
+    validate_frozen_identities(run, args)
+    # Every output destination is contained in the managed run directory.
+    rdir = os.path.abspath(run.get('paths', {}).get('run_dir', ''))
+    for key in ('save_dir', 'resume_dir'):
+        val = getattr(args, key, None)
+        if val is None:
+            raise SessionError('managed trainer requires --%s / مجلد مخرجات مفقود' % key, 2)
+        cand = os.path.abspath(str(val))
+        if not cand.startswith(rdir + os.sep):
+            raise SessionError('managed --%s %s is outside the run directory / مجلد خارج التشغيل'
+                               % (key, cand), 2)
+    return True
+
+
+class StopTraining(Exception):
+    """Raised at a safe boundary after a cooperative stop was verified and acknowledged."""
+    def __init__(self, reason='stop'):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class PausedResume(Exception):
+    """Internal marker (not raised out of session)."""
+
+
+class ManagedSession:
+    FULL_HEARTBEAT_INTERVAL = 0.5
+    STATUS_FLUSH_INTERVAL = 0.2
+    STALE_THRESHOLD = 15.0
+
+    def __init__(self, run_dir, run_id, attempt_id, stage):
+        self.run_dir = os.path.abspath(run_dir)
+        self.layout = run_layout(self.run_dir)
+        self.run_id = validate_run_id(run_id)
+        self.attempt_id = attempt_id
+        self.stage = stage
+        self.run = None
+        self.lock = RunLock(self.layout['writer_lock'])
+        self.signaled = 0
+        self._signal_flag = False
+        self.state = 'starting'
+        self.args = None
+        self.status = {'schema': STATUS_SCHEMA, 'run_id': self.run_id, 'state': 'starting',
+                       'attempt_id': self.attempt_id, 'stage': self.stage}
+        self._pending = {}          # request_id -> request dict
+        self._seen = set()
+        self._last_flush = 0.0
+        self._last_heartbeat = 0.0
+        self._active_offset = 0.0
+        self._active_started = None
+        self._paused_at = None
+        self._last_save_pos = None
+        self._last_save_global = 0
+        self._plan_epochs = 0
+        self._plan_iters = 0
+        self._loss = None
+        self._aux_loss = None
+        self._lr = None
+        self._last_val = None
+        self._validation_status = 'unavailable (no validation file)'
+        self._start_epoch = 0
+        self._start_step = 0
+        self._start_global = 0
+        self._closed = False
+        self._signal_installed = False
+
+    # ---- construction / environment ----
+    @classmethod
+    def from_env(cls, stage):
+        rdir = os.environ.get(ENV_RUN_DIR)
+        if not rdir:
+            return None
+        run_id = os.environ.get(ENV_RUN_ID)
+        attempt_id = os.environ.get(ENV_ATTEMPT_ID)
+        if not run_id or not attempt_id:
+            raise SessionError('managed session environment is incomplete / بيئة الجلسة ناقصة', 2)
+        env_stage = os.environ.get(ENV_STAGE)
+        if env_stage and env_stage != stage:
+            raise SessionError('managed session stage mismatch / مرحلة الجلسة غير مطابقة', 2)
+        return cls(rdir, run_id, attempt_id, stage)
+
+    def acquire(self, args):
+        """Validate frozen run.json and acquire the single live-writer lock."""
+        if os.environ.get('WORLD_SIZE') and int(os.environ.get('WORLD_SIZE', '1')) > 1:
+            raise SessionError('managed runs reject multi-rank distributed training before writing / '
+                               'التدريب الموزع غير مدعوم في الجلسات المُدارة', 2)
+        self.args = args
+        layout = self.layout
+        run = read_json(layout['run_json'])
+        if not isinstance(run, dict) or run.get('schema') != RUN_SCHEMA:
+            raise SessionError('managed run has no valid immutable run.json / ملف التشغيل غير صالح', 2)
+        if run.get('run_id') != self.run_id or run.get('session_id') != self.run_id:
+            raise SessionError('managed run identity mismatch / هوية التشغيل غير متطابقة', 2)
+        self.run = run
+        validate_args_against_run(run, args, self.stage)
+        old_status = read_json(layout['status_json'], {}) or {}
+        if not self.lock.acquire():
+            raise SessionError('another live writer already owns run %s / كاتب حي آخر يملك التشغيل'
+                               % self.run_id, 12)
+        self.status = dict(old_status) if isinstance(old_status, dict) else {}
+        self.status.update({
+            'schema': STATUS_SCHEMA, 'run_id': self.run_id, 'stage': self.stage,
+            'attempt_id': self.attempt_id, 'pid': os.getpid(), 'state': 'starting',
+            'previous_attempt_id': old_status.get('attempt_id') if
+            old_status.get('attempt_id') != self.attempt_id else old_status.get('previous_attempt_id'),
+            'started_at': utc_now_iso(), 'last_status_update': utc_now_iso(),
+            'last_status_update_unix': time.time(), 'error': None,
+            'pending_request': None, 'pending_requests': [],
+        })
+        if old_status.get('attempt_id') and old_status.get('attempt_id') != self.attempt_id and \
+                old_status.get('state') in ACTIVE_STATES:
+            self.status['stale_attempt_replaced'] = old_status.get('attempt_id')
+        self._active_offset = float(old_status.get('active_elapsed_seconds') or 0.0)
+        self._active_started = time.monotonic()
+        self._last_save_pos = None
+        if isinstance(old_status.get('last_verified_save'), dict):
+            pos = old_status['last_verified_save']
+            if isinstance(pos.get('epoch'), int) and isinstance(pos.get('batch'), int):
+                self._last_save_pos = (pos['epoch'], pos['batch'])
+                self._last_save_global = pos.get('global_completed_batches', 0) or 0
+        atomic_write_json(layout['writer_json'], {
+            'schema': 'wameed.writer.v1', 'run_id': self.run_id,
+            'attempt_id': self.attempt_id, 'pid': os.getpid(),
+            'started_at': utc_now_iso()})
+        self._install_signal()
+        try:
+            atexit.register(self._atexit_cleanup)
+        except Exception:
+            pass
+        return self
+
+    def _atexit_cleanup(self):
+        if self._closed:
+            return
+        try:
+            if self.state in ACTIVE_STATES:
+                self.record_failure(RuntimeError('process exited before a terminal transition'))
+            else:
+                self.release()
+        except Exception:
+            pass
+
+    def _install_signal(self):
+        if self._signal_installed:
+            return
+        try:
+            def _handler(signum, frame):
+                self.signaled += 1
+                self._signal_flag = True
+            signal.signal(signal.SIGINT, _handler)
+            self._signal_installed = True
+        except Exception:
+            pass
+
+    # ---- time / derived state ----
+    def active_elapsed(self):
+        if self._active_started is None:
+            return self._active_offset
+        if self.state == 'paused' and self._paused_at is not None:
+            return self._active_offset + max(0.0, self._paused_at - self._active_started)
+        return self._active_offset + max(0.0, time.monotonic() - self._active_started)
+
+    def _freeze_active(self):
+        if self._active_started is not None:
+            self._active_offset = self.active_elapsed()
+        self._active_started = time.monotonic() if self.state != 'paused' else None
+
+    @staticmethod
+    def progress_numbers(epoch_index, step, epochs, iters):
+        epochs, iters = int(epochs), int(iters)
+        total = epochs * iters
+        global_completed = int(epoch_index) * iters + int(step)
+        remaining = max(total - global_completed, 0)
+        overall = round(100.0 * global_completed / total, 1) if total else 0.0
+        epoch_pct = round(100.0 * int(step) / iters, 1) if iters else 0.0
+        return {
+            'epoch': int(epoch_index) + 1, 'epochs': epochs,
+            'batch': int(step), 'iters_per_epoch': iters,
+            'total_batches': total, 'global_completed_batches': global_completed,
+            'remaining_batches': remaining,
+            'overall_percent': overall, 'epoch_percent': epoch_pct,
+        }
+
+    # ---- lifecycle ----
+    def begin_training(self, epochs, iters, start_epoch, start_step, resume_position=None,
+                       resume_gid=None, processed_total=None):
+        """Initialise confirmed running state. resume_position is the durable saved position."""
+        self._plan_epochs, self._plan_iters = int(epochs), int(iters)
+        total = self._plan_epochs * self._plan_iters
+        self._start_epoch, self._start_step = int(start_epoch), int(start_step)
+        durable_epoch, durable_step = (resume_position if resume_position else (start_epoch, start_step))
+        self._last_save_pos = (int(durable_epoch), int(durable_step)) if resume_position else None
+        self._last_save_global = int(durable_epoch) * self._plan_iters + int(durable_step)
+        initial_global = int(start_epoch) * self._plan_iters + int(start_step)
+        self.state = 'running'
+        self._active_started = time.monotonic()
+        self.status.update({
+            'state': 'running', 'epochs': self._plan_epochs, 'iters_per_epoch': self._plan_iters,
+            'total_batches': total, 'epoch': int(start_epoch) + 1, 'batch': int(start_step),
+            'global_completed_batches': initial_global,
+            'durable_completed_batches': self._last_save_global,
+            'remaining_batches': max(total - initial_global, 0),
+            'optimizer_attempts': int(self.status.get('optimizer_attempts') or 0),
+            'successful_updates': int(self.status.get('successful_updates') or 0),
+            'published_completion': False,
+            'validation_loss': None,
+            'validation_status': self._validation_status,
+            'error': None,
+        })
+        if resume_position is not None:
+            self.status['last_verified_save'] = {
+                'epoch': int(durable_epoch), 'batch': int(durable_step),
+                'global_completed_batches': self._last_save_global,
+                'time': utc_now_iso(), 'gid': resume_gid,
+            }
+        if processed_total is None:
+            processed_total = int(self.status.get('processed_batches_total') or 0)
+        self.status['processed_batches_total'] = processed_total
+        self.status['processed_batches_this_attempt'] = 0
+        self._seen = set()
+        self._pending = {}
+        self.status['pending_request'] = None
+        self.status['pending_requests'] = []
+        self._flush(force=True, derived=True)
+        return self.status
+
+    def set_validation_status(self, status_text, loss=None):
+        self._validation_status = status_text
+        self._last_val = loss
+        self.status['validation_status'] = status_text
+        if loss is not None:
+            self.status['validation_loss'] = float(loss)
+        self._flush(force=True, derived=True)
+
+    # ---- per-batch progress (cheap in memory, throttled durable writes) ----
+    def on_batch(self, epoch, step, epochs, iters, loss=None, aux_loss=None, lr=None,
+                 optimizer_attempt=None, update_applied=None, boundary=False, log=False):
+        self._plan_epochs, self._plan_iters = int(epochs), int(iters)
+        if loss is not None:
+            self._loss = float(loss)
+        if aux_loss is not None:
+            self._aux_loss = float(aux_loss)
+        if lr is not None:
+            self._lr = float(lr)
+        if optimizer_attempt:
+            self.status['optimizer_attempts'] = int(self.status.get('optimizer_attempts') or 0) + 1
+        if update_applied is True:
+            self.status['successful_updates'] = int(self.status.get('successful_updates') or 0) + 1
+        prog = self.progress_numbers(epoch, step, epochs, iters)
+        self.status.update({
+            'epoch': prog['epoch'], 'epochs': prog['epochs'],
+            'batch': prog['batch'], 'iters_per_epoch': prog['iters_per_epoch'],
+            'total_batches': prog['total_batches'],
+            'global_completed_batches': prog['global_completed_batches'],
+            'remaining_batches': prog['remaining_batches'],
+            'training_loss': self._loss, 'aux_loss': self._aux_loss, 'lr': self._lr,
+            'processed_batches_total': int(self.status.get('processed_batches_total') or 0) + 1,
+            'processed_batches_this_attempt': int(self.status.get('processed_batches_this_attempt') or 0) + 1,
+        })
+        if boundary or log:
+            self.append_metric()
+        self._flush(force=bool(boundary), derived=True)
+
+    def append_metric(self, extra=None):
+        row = {
+            'schema': METRIC_SCHEMA, 'run_id': self.run_id, 'attempt_id': self.attempt_id,
+            'stage': self.stage, 'time': utc_now_iso(),
+            'epoch': self.status.get('epoch'), 'batch': self.status.get('batch'),
+            'global_completed_batches': self.status.get('global_completed_batches'),
+            'durable_completed_batches': self.status.get('durable_completed_batches'),
+            'remaining_batches': self.status.get('remaining_batches'),
+            'optimizer_attempts': self.status.get('optimizer_attempts'),
+            'successful_updates': self.status.get('successful_updates'),
+            'training_loss': self._loss, 'aux_loss': self._aux_loss, 'lr': self._lr,
+            'active_elapsed_seconds': round(self.active_elapsed(), 3),
+        }
+        if self._last_val is not None:
+            row['validation_loss'] = self._last_val
+        if extra:
+            row.update(extra)
+        try:
+            with open(self.layout['metrics_jsonl'], 'a', encoding='utf-8') as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
+                fh.flush()
+        except OSError:
+            pass
+        return row
+
+    # ---- save / transition state ----
+    def mark_verified_save(self, epoch, step, gid, time_text=None):
+        global_pos = int(epoch) * self._plan_iters + int(step)
+        self._last_save_pos = (int(epoch), int(step))
+        self._last_save_global = global_pos
+        self.status.update({
+            'last_verified_save': {
+                'epoch': int(epoch), 'batch': int(step),
+                'global_completed_batches': global_pos,
+                'time': time_text or utc_now_iso(), 'gid': gid,
+            },
+            'durable_completed_batches': global_pos,
+        })
+        self.append_metric({'event': 'verified_save', 'gid': gid})
+        self._flush(force=True, derived=True)
+
+    def has_verified_save_at(self, epoch, step):
+        return self._last_save_pos == (int(epoch), int(step))
+
+    def last_save_position(self):
+        return self._last_save_pos
+
+    def fail_save(self, exc, epoch=None, step=None):
+        reason = '%s: %s' % (type(exc).__name__, exc)
+        for req_id, req in list(self._pending.items()):
+            if req['command'] in ('save', 'pause', 'stop'):
+                write_ack(self.run_dir, req_id, req['command'], self.attempt_id,
+                          'error', reason)
+                self._pending.pop(req_id, None)
+        self.status['error'] = reason
+        self.status['state'] = 'failed'
+        self.status['pending_request'] = None
+        self.status['pending_requests'] = []
+        self._last_val = None
+        self._flush(force=True, derived=True)
+        return reason
+
+    def _reject(self, req, reason):
+        write_ack(self.run_dir, req['request_id'], req['command'], self.attempt_id,
+                  'rejected', reason)
+
+    def _accept(self, req):
+        if req['request_id'] in self._seen:
+            return False
+        self._seen.add(req['request_id'])
+        self._pending[req['request_id']] = req
+        write_ack(self.run_dir, req['request_id'], req['command'], self.attempt_id,
+                  'accepted', '')
+        self._sync_pending_status()
+        return True
+
+    def _sync_pending_status(self):
+        active = [{'request_id': r['request_id'], 'command': r['command']}
+                  for r in self._pending.values()]
+        self.status['pending_requests'] = active
+        self.status['pending_request'] = active[0] if active else None
+        self._flush(force=True, derived=True)
+
+    def poll_requests(self):
+        """Cheaply poll the bounded local control channel every batch.
+
+        Valid requests are acknowledged promptly here; actions are only taken later at a
+        safe accumulation boundary. Invalid/stale/foreign/duplicate requests are durably
+        rejected or ignored without touching training state.
+        """
+        if self._signal_flag:
+            self._signal_flag = False
+            # Map the first Ctrl+C to the same cooperative stop request.
+            req_id = 'signal-' + uuid.uuid4().hex
+            req = create_request(self.run_dir, self.run_id, 'stop', self.attempt_id,
+                                 request_id=req_id, extra={'source': 'signal'})
+            self._accept(req)
+        req_dir = self.layout['requests_dir']
+        try:
+            names = sorted(os.listdir(req_dir))
+        except OSError:
+            names = []
+        for name in names:
+            if not name.endswith('.json'):
+                continue
+            stem = name[:-5]
+            acks = self.layout['acks_dir']
+            if os.path.exists(os.path.join(acks, stem + '.json')):
+                continue
+            req = read_json(os.path.join(req_dir, name))
+            if not isinstance(req, dict) or req.get('schema') != REQUEST_SCHEMA:
+                write_ack(self.run_dir, stem, 'unknown', self.attempt_id, 'rejected',
+                          'malformed control request')
+                continue
+            req_id = req.get('request_id')
+            if req_id != stem or not REQ_ID_RE.match(str(req_id)):
+                write_ack(self.run_dir, stem, str(req.get('command')), self.attempt_id,
+                          'rejected', 'malformed request id')
+                continue
+            cmd = req.get('command')
+            if cmd not in COMMANDS:
+                self._reject(req, 'unknown command')
+                continue
+            if req.get('run_id') != self.run_id:
+                self._reject(req, 'command targets another run')
+                continue
+            if req.get('target_attempt') != self.attempt_id:
+                self._reject(req, 'stale command for another attempt')
+                continue
+            if self.state not in ('running', 'paused'):
+                self._reject(req, 'run is not running or paused')
+                continue
+            if self._signal_flag and cmd == 'stop' and req.get('source') == 'signal':
+                pass
+            if cmd == 'resume' and self.state != 'paused':
+                self._reject(req, 'run is not paused')
+                continue
+            if cmd == 'pause' and self.state == 'paused':
+                self._reject(req, 'run is already paused')
+                continue
+            if cmd == 'pause' and any(r['command'] == 'stop' for r in self._pending.values()):
+                self._reject(req, 'stop takes precedence over pause')
+                continue
+            if cmd == 'stop':
+                # Stop supersedes an as-yet-unapplied pause.
+                for pid, preq in list(self._pending.items()):
+                    if preq['command'] == 'pause':
+                        write_ack(self.run_dir, pid, 'pause', self.attempt_id, 'rejected',
+                                  'stop takes precedence over pause')
+                        self._pending.pop(pid, None)
+            self._accept(req)
+        return list(self._pending.values())
+
+    def has_pending(self, *commands):
+        return [r for r in self._pending.values() if r['command'] in commands]
+
+    def apply_save_requests(self, save_info):
+        for req_id, req in list(self._pending.items()):
+            if req['command'] == 'save':
+                write_ack(self.run_dir, req_id, 'save', self.attempt_id, 'applied', '', save=save_info)
+                self._pending.pop(req_id, None)
+        self._sync_pending_status()
+
+    def _verify_or_fail(self, verify_fn):
+        if verify_fn is None:
+            return True
+        try:
+            ok = verify_fn()
+        except Exception as exc:
+            ok = False
+            self.fail_save(exc)
+        return bool(ok)
+
+    def act_on_boundary(self, epoch, step, epochs, iters, verify_fn=None, terminal=False):
+        """Apply pending pause/stop after the boundary save was verified.
+
+        Raises StopTraining for a cooperative stop.  During pause this blocks with a
+        heartbeat until resume or stop.  At the terminal boundary completion takes
+        precedence so a terminal position is never left without publication by our own
+        stop logic.
+        """
+        # A pause request that was superseded while acting is already rejected.
+        stops = self.has_pending('stop')
+        pauses = self.has_pending('pause')
+        if terminal:
+            # Leave stop/pause requests pending; finish_completed() rejects them
+            # explicitly because the plan reached its terminal boundary first.
+            self.apply_save_requests({'epoch': int(epoch), 'batch': int(step)})
+            return 'complete'
+        if stops:
+            stop_req = stops[0]
+            verified = self._verify_or_fail(verify_fn)
+            if not verified:
+                raise SessionError('cannot confirm stop: save verification failed / فشل التحقق من الحفظ', 10)
+            for req in stops:
+                write_ack(self.run_dir, req['request_id'], 'stop', self.attempt_id,
+                          'applied', '', epoch=int(epoch), batch=int(step))
+                self._pending.pop(req['request_id'], None)
+            for req in pauses:
+                write_ack(self.run_dir, req['request_id'], 'pause', self.attempt_id,
+                          'rejected', 'stop takes precedence over pause')
+                self._pending.pop(req['request_id'], None)
+            self.apply_save_requests({'epoch': int(epoch), 'batch': int(step)})
+            self._freeze_active()
+            self.state = 'stopped'
+            self.status['state'] = 'stopped'
+            self.status['pending_request'] = None
+            self.status['pending_requests'] = []
+            self._flush(force=True, derived=True)
+            raise StopTraining('stop requested')
+        if pauses:
+            verified = self._verify_or_fail(verify_fn)
+            if not verified:
+                raise SessionError('cannot confirm pause: save verification failed / فشل التحقق من الحفظ', 10)
+            self._freeze_pause()
+            for req in pauses:
+                write_ack(self.run_dir, req['request_id'], 'pause', self.attempt_id,
+                          'applied', '', epoch=int(epoch), batch=int(step))
+                self._pending.pop(req['request_id'], None)
+            self.apply_save_requests({'epoch': int(epoch), 'batch': int(step)})
+            self.state = 'paused'
+            self.status['state'] = 'paused'
+            self.status['paused_at'] = utc_now_iso()
+            self._paused_at = time.monotonic()
+            self._flush(force=True, derived=True)
+            self._wait_while_paused(epoch, step, verify_fn)
+        return 'continue'
+
+    def _freeze_pause(self):
+        if self._active_started is not None:
+            self._active_offset += max(0.0, time.monotonic() - self._active_started)
+        self._active_started = None
+        self._paused_at = time.monotonic()
+
+    def _wait_while_paused(self, epoch, step, verify_fn):
+        last_hb = 0.0
+        while True:
+            self.poll_requests()
+            stops = self.has_pending('stop')
+            if stops:
+                if not self._verify_or_fail(verify_fn):
+                    raise SessionError('cannot confirm stop while paused: verification failed', 10)
+                for req in stops:
+                    write_ack(self.run_dir, req['request_id'], 'stop', self.attempt_id,
+                              'applied', '', epoch=int(epoch), batch=int(step),
+                              **{'while': 'paused'})
+                    self._pending.pop(req['request_id'], None)
+                for req_id, req in list(self._pending.items()):
+                    if req['command'] == 'pause':
+                        write_ack(self.run_dir, req_id, 'pause', self.attempt_id, 'rejected',
+                                  'stop takes precedence over pause')
+                        self._pending.pop(req_id, None)
+                self._suspend_paused_clock()
+                self.state = 'stopped'
+                self.status['state'] = 'stopped'
+                self.status['pending_request'] = None
+                self.status['pending_requests'] = []
+                self._flush(force=True, derived=True)
+                raise StopTraining('stop while paused')
+            resumes = self.has_pending('resume')
+            saves = self.has_pending('save')
+            if saves:
+                if not self._verify_or_fail(verify_fn):
+                    raise SessionError('cannot confirm save while paused: verification failed', 10)
+                self.apply_save_requests({'epoch': int(epoch), 'batch': int(step), 'reused': True})
+            if resumes:
+                for req in resumes:
+                    write_ack(self.run_dir, req['request_id'], 'resume', self.attempt_id,
+                              'applied', '', epoch=int(epoch), batch=int(step))
+                    self._pending.pop(req['request_id'], None)
+                self._resume_paused_clock()
+                self.state = 'running'
+                self.status['state'] = 'running'
+                self.status.pop('paused_at', None)
+                self._sync_pending_status()
+                self._flush(force=True, derived=True)
+                return 'resume'
+            now = time.monotonic()
+            if now - last_hb >= self.FULL_HEARTBEAT_INTERVAL:
+                self._flush(force=True, derived=True)
+                last_hb = now
+            time.sleep(0.05)
+
+    def _suspend_paused_clock(self):
+        if self._paused_at is not None:
+            self._paused_at = None
+        self._active_started = None
+
+    def _resume_paused_clock(self):
+        self._paused_at = None
+        self._active_started = time.monotonic()
+
+    def finish_completed(self, publication=None):
+        for req_id, req in list(self._pending.items()):
+            if req['command'] in ('pause', 'stop'):
+                write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'rejected',
+                          'plan completed at terminal boundary before %s took effect' % req['command'])
+                self._pending.pop(req_id, None)
+            elif req['command'] == 'save':
+                write_ack(self.run_dir, req_id, 'save', self.attempt_id, 'applied', '')
+                self._pending.pop(req_id, None)
+        self._freeze_active()
+        self.state = 'completed'
+        self.status.update({
+            'state': 'completed', 'published_completion': True,
+            'publication': publication or {}, 'pending_request': None, 'pending_requests': [],
+            'error': None, 'completed_at': utc_now_iso(),
+        })
+        self.append_metric({'event': 'completed'})
+        self._flush(force=True, derived=True)
+        self.release()
+
+    def finish_stopped(self):
+        self._suspend_paused_clock()
+        self.state = 'stopped'
+        self.status.update({'state': 'stopped', 'published_completion': False,
+                            'pending_request': None, 'pending_requests': [],
+                            'stopped_at': utc_now_iso()})
+        self._flush(force=True, derived=True)
+        self.release()
+
+    def record_failure(self, exc):
+        reason = '%s: %s' % (type(exc).__name__, exc)
+        if self.state == 'failed' and self.status.get('error'):
+            # Preserve the original failure (e.g. the underlying save error) instead of
+            # replacing it with a generic follow-up wrapper.
+            reason = self.status['error']
+        for req_id, req in list(self._pending.items()):
+            write_ack(self.run_dir, req_id, req['command'], self.attempt_id, 'error', reason)
+            self._pending.pop(req_id, None)
+        self._suspend_paused_clock()
+        self.state = 'failed'
+        self.status.update({'state': 'failed', 'error': reason,
+                            'pending_request': None, 'pending_requests': [],
+                            'failed_at': utc_now_iso()})
+        self._flush(force=True, derived=True)
+        self.release()
+
+    def release(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            atomic_write_json(self.layout['writer_json'], {
+                'schema': 'wameed.writer.v1', 'run_id': self.run_id,
+                'attempt_id': self.attempt_id, 'pid': os.getpid(),
+                'released_at': utc_now_iso(), 'released': True})
+        except OSError:
+            pass
+        self.lock.release()
+
+    # ---- status / rendering ----
+    def _derived(self):
+        epochs = self._plan_epochs or int(self.status.get('epochs') or 0)
+        iters = self._plan_iters or int(self.status.get('iters_per_epoch') or 0)
+        epoch_idx = int(self.status.get('epoch') or 1) - 1
+        step = int(self.status.get('batch') or 0)
+        if epochs > 0 and iters > 0:
+            prog = self.progress_numbers(max(epoch_idx, 0), step, epochs, iters)
+        else:
+            prog = {
+                'total_batches': int(self.status.get('total_batches') or 0),
+                'global_completed_batches': int(self.status.get('global_completed_batches') or 0),
+                'remaining_batches': int(self.status.get('remaining_batches') or 0),
+                'overall_percent': 0.0, 'epoch_percent': 0.0,
+            }
+        elapsed = self.active_elapsed()
+        processed_total = int(self.status.get('processed_batches_total') or 0)
+        rate = None
+        if processed_total >= 2 and elapsed >= 0.05:
+            rate = processed_total / elapsed
+        remaining = int(prog.get('remaining_batches') or 0)
+        eta = (remaining / rate) if (rate and rate > 0) else None
+        wall = time.time()
+        return {
+            'overall_percent': prog.get('overall_percent'),
+            'epoch_percent': prog.get('epoch_percent'),
+            'total_batches': prog.get('total_batches'),
+            'global_completed_batches': prog.get('global_completed_batches'),
+            'remaining_batches': remaining,
+            'active_elapsed_seconds': round(elapsed, 3),
+            'throughput_batches_per_sec': round(rate, 4) if rate else None,
+            'eta_seconds': round(eta, 2) if eta is not None else None,
+            'eta_text': ('unknown' if eta is None else '%ds' % int(round(eta))),
+            'last_status_update': self.status.get('last_status_update'),
+            'last_status_update_unix': self.status.get('last_status_update_unix'),
+            'last_status_age_seconds': round(wall - float(self.status.get('last_status_update_unix') or wall), 3),
+            'stale': (self.state in ACTIVE_STATES and
+                      wall - float(self.status.get('last_status_update_unix') or wall) >
+                      self.STALE_THRESHOLD),
+        }
+
+    def _flush(self, force=False, derived=False):
+        now = time.monotonic()
+        if not force and now - self._last_flush < self.STATUS_FLUSH_INTERVAL:
+            return self.status
+        self._last_flush = now
+        self.status['last_status_update'] = utc_now_iso()
+        self.status['last_status_update_unix'] = time.time()
+        if derived:
+            self.status.update(self._derived())
+        payload = dict(self.status)
+        payload['schema'] = STATUS_SCHEMA
+        payload['run_id'] = self.run_id
+        atomic_write_json(self.layout['status_json'], payload)
+        return payload
+
+    @staticmethod
+    def bar(fraction, width=30):
+        fraction = max(0.0, min(1.0, float(fraction)))
+        filled = int(round(fraction * width))
+        return '[' + ('#' * filled) + ('-' * (width - filled)) + ']'
+
+    @classmethod
+    def render_progress(cls, status):
+        """Two progress bars and confirmed state, safe for UTF-8 or redirected output."""
+        def pct(v):
+            return float(v or 0.0)
+        prog = cls.progress_numbers(int(status.get('epoch') or 1) - 1,
+                                    int(status.get('batch') or 0),
+                                    int(status.get('epochs') or 0),
+                                    int(status.get('iters_per_epoch') or 0)) \
+            if status.get('epochs') and status.get('iters_per_epoch') else {}
+        overall_frac = pct(prog.get('overall_percent', status.get('overall_percent'))) / 100.0
+        epoch_frac = pct(prog.get('epoch_percent', status.get('epoch_percent'))) / 100.0
+        save = status.get('last_verified_save') or {}
+        save_pos = '%s/%s @ %s' % (save.get('epoch'), save.get('batch'), save.get('time')) \
+            if save else 'none'
+        val = status.get('validation_loss')
+        val_text = ('%.4f' % val) if isinstance(val, (int, float)) else \
+            ('unavailable' if 'unavailable' in str(status.get('validation_status', '')) else
+             str(status.get('validation_status') or 'unavailable'))
+        lines = [
+            'run %s | stage %s | state %s' % (status.get('run_id'), status.get('stage'),
+                                              status.get('state')),
+            'overall %s %5.1f%%  %s/%s completed  %s remaining' % (
+                cls.bar(overall_frac), pct(prog.get('overall_percent')), prog.get('global_completed_batches'),
+                prog.get('total_batches'), prog.get('remaining_batches')),
+            'epoch   %s %5.1f%%  epoch %s/%s batch %s/%s' % (
+                cls.bar(epoch_frac), pct(prog.get('epoch_percent')), status.get('epoch'),
+                status.get('epochs'), status.get('batch'), status.get('iters_per_epoch')),
+            'attempt %s | optimizer attempts %s | successful updates %s' % (
+                status.get('attempt_id'), status.get('optimizer_attempts'), status.get('successful_updates')),
+            'loss %s | aux_loss %s | lr %s | validation_loss %s' % (
+                status.get('training_loss'), status.get('aux_loss'), status.get('lr'), val_text),
+            'durable save %s | durable completed %s | published_completion %s' % (
+                save_pos, status.get('durable_completed_batches'),
+                bool(status.get('published_completion'))),
+            'last status %s | stale %s | throughput %s | active %ss | ETA %s' % (
+                status.get('last_status_update'), bool(status.get('stale')),
+                status.get('throughput_batches_per_sec'), status.get('active_elapsed_seconds'),
+                status.get('eta_text', 'unknown')),
+        ]
+        if status.get('pending_request'):
+            pr = status['pending_request']
+            lines.append('pending request %s (%s)' % (pr.get('command'), pr.get('request_id')))
+        if status.get('error'):
+            lines.append('error %s' % status['error'])
+        return '\n'.join(lines)
+
+    @staticmethod
+    def safe_print(text, stream=None):
+        stream = stream or sys.stdout
+        try:
+            enc = getattr(stream, 'encoding', None) or 'utf-8'
+            safe = str(text).encode(enc, errors='replace').decode(enc, errors='replace')
+        except Exception:
+            safe = str(text).encode('ascii', errors='replace').decode('ascii')
+        try:
+            print(safe, file=stream, flush=True)
+        except Exception:
+            pass
+
+
+def safe_print(text, stream=None):
+    return ManagedSession.safe_print(text, stream)
+
+
+def spawn_trainer(run, attempt_id, resume=False, extra_env=None):
+    """Launch the actual trainer script for a managed run as a detached child process."""
+    stage = run.get('stage')
+    if stage == 'pretrain':
+        script = os.path.join(REPO_ROOT, 'trainer', 'train_pretrain.py')
+    elif stage == 'full_sft':
+        script = os.path.join(REPO_ROOT, 'trainer', 'train_full_sft.py')
+    else:
+        raise SessionError('unknown run stage %r' % (stage,), 2)
+    options = dict(run.get('trainer_options') or {})
+    options['from_resume'] = 1 if resume else 0
+    if not resume:
+        options.setdefault('overwrite', 0)
+    else:
+        options.pop('overwrite', None)
+    cmd = [sys.executable, '-B', script]
+    for key in sorted(options):
+        val = options[key]
+        if key in _BOOL_KEYS and isinstance(val, bool):
+            if val:
+                cmd.append('--' + key)
+            continue
+        if val is None or val == '':
+            continue
+        cmd += ['--' + key, str(val)]
+    rdir = os.path.abspath(run['paths']['run_dir'])
+    env = dict(os.environ)
+    for k in (ENV_RUN_DIR, ENV_RUN_ID, ENV_ATTEMPT_ID, ENV_STAGE, ENV_RUNS_ROOT):
+        env.pop(k, None)
+    env.update({
+        ENV_RUN_DIR: rdir, ENV_RUN_ID: run['run_id'], ENV_ATTEMPT_ID: attempt_id,
+        ENV_STAGE: stage, ENV_RUNS_ROOT: os.path.dirname(rdir),
+        'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1',
+    })
+    if extra_env:
+        env.update({k: str(v) for k, v in extra_env.items()})
+    log_path = os.path.join(rdir, 'logs', 'trainer.log')
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, 'ab') as logf:
+        logf.write(('\n[SESSION] attempt=%s resume=%s at=%s\n' %
+                    (attempt_id, bool(resume), utc_now_iso())).encode('utf-8'))
+        logf.flush()
+        kwargs = {'cwd': REPO_ROOT, 'env': env, 'stdin': subprocess.DEVNULL,
+                  'stdout': logf, 'stderr': subprocess.STDOUT, 'close_fds': True}
+        if os.name == 'nt':
+            kwargs['creationflags'] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+        else:
+            kwargs['start_new_session'] = True
+        proc = subprocess.Popen(cmd, **kwargs)
+    return proc, log_path, cmd
+
+
+def wait_for_writer_ready(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05):
+    layout = run_layout(run_dir)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        writer = read_json(layout['writer_json'], {}) or {}
+        status = read_json(layout['status_json'], {}) or {}
+        if writer.get('attempt_id') == attempt_id and not writer.get('released') and \
+                status.get('attempt_id') == attempt_id and status.get('state') != 'starting':
+            return True, status
+        if proc is not None and proc.poll() is not None:
+            return False, status
+        time.sleep(poll)
+    return False, read_json(layout['status_json'], {}) or {}
+
+
+def tail_log(run_dir, max_lines=25):
+    path = os.path.join(run_dir, 'logs', 'trainer.log')
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            lines = fh.readlines()
+        return ''.join(lines[-max_lines:])
+    except OSError:
+        return ''

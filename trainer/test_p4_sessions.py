@@ -1,0 +1,691 @@
+"""P4.1 focused tests: shared managed sessions, durable control channel, locking and CLI handoff.
+
+Synthetic CPU fixtures only; all managed runs and artifacts stay in isolated temp roots and
+are removed after each test. تشغيلات CPU صغيرة مؤقتة فقط لاختبار إدارة الجلسات.
+"""
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+for p in (ROOT, HERE):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import trainer.session_manager as sm  # noqa: E402
+import trainer.trainer_utils as tu  # noqa: E402
+
+PY = sys.executable
+CLI = os.path.join(ROOT, 'scripts', 'training_session.py')
+TOK_JSON = os.path.join(ROOT, 'dataset', 'wameed_tokenizer.json')
+TOK_PATH = os.path.join(ROOT, 'model')
+
+
+def write_pretrain_data(path, n=8):
+    with open(path, 'w', encoding='utf-8') as f:
+        for i in range(n):
+            f.write(json.dumps({'text': 'جملة تدريب مُدار فريدة رقم %d لاختبار الجلسات.' % (i + 1)},
+                               ensure_ascii=False) + '\n')
+
+
+def write_val_data(path, n=4):
+    with open(path, 'w', encoding='utf-8') as f:
+        for i in range(n):
+            f.write(json.dumps({'text': 'جملة تحقق مستقلة فريدة رقم %d للجلسات.' % (i + 1)},
+                               ensure_ascii=False) + '\n')
+
+
+def write_sft_data(path):
+    rows = [
+        {'instruction': 'اشرح دورة الماء بإيجاز للجلسات.', 'response': 'تتبخر المياه ثم تتكاثف ثم تهطل.'},
+        {'instruction': 'ما وظيفة القلب في جسم الإنسان؟', 'response': 'يضخ الدم إلى أنحاء الجسم.'},
+        {'instruction': 'What is the capital of Japan?', 'response': 'Tokyo.'},
+    ]
+    with open(path, 'w', encoding='utf-8') as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+class P4SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p4_sessions_')
+        self.runs = os.path.join(self.tmp, 'runs')
+        self.children = []
+
+    def tearDown(self):
+        for pid in list(self.children):
+            self.terminate_tree(pid)
+        time.sleep(0.1)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def terminate_tree(pid):
+        if not pid:
+            return
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+    def env(self, extra=None):
+        env = dict(os.environ)
+        for key in list(env):
+            if key.startswith('WAMEED_MANAGED_') or key in (
+                    'WAMEED_RUN_ID', 'WAMEED_ATTEMPT_ID', 'WAMEED_RUNS_ROOT',
+                    'WAMEED_SESSION_STAGE', 'WORLD_SIZE', 'RANK', 'LOCAL_RANK'):
+                env.pop(key, None)
+        env.update({'WAMEED_P1_SANDBOX': self.tmp, 'PYTHONIOENCODING': 'utf-8'})
+        if extra:
+            env.update({k: str(v) for k, v in extra.items()})
+        return env
+
+    def cli(self, *args, timeout=180, env_extra=None):
+        return subprocess.run([PY, '-B', CLI] + list(args), cwd=ROOT, env=self.env(env_extra),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              encoding='utf-8', errors='replace', timeout=timeout)
+
+    def cli_json(self, *args, timeout=180, env_extra=None, expect=0):
+        p = self.cli(*args, timeout=timeout, env_extra=env_extra)
+        self.assertEqual(p.returncode, expect, p.stdout[-3000:])
+        if expect == 0:
+            return json.loads(p.stdout)
+        return p.stdout
+
+    def read_status(self, run_id):
+        return sm.read_json(os.path.join(self.runs, run_id, 'status.json'), {}) or {}
+
+    def wait_for(self, predicate, timeout=60.0, interval=0.05):
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = predicate()
+            if last:
+                return last
+            time.sleep(interval)
+        return last
+
+    # ------------------------------------------------------------------ unit
+    def test_session_module_is_import_safe_and_runs_dir_ignored(self):
+        code = ("import sys, trainer.session_manager as sm;"
+                "print('TORCH' if 'torch' in sys.modules else 'NOTORCH');"
+                "print(sm.RUN_SCHEMA); print(sm.STATUS_SCHEMA)")
+        p = subprocess.run([PY, '-B', '-c', code], cwd=ROOT, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        lines = p.stdout.strip().splitlines()
+        self.assertEqual(lines[0], 'NOTORCH')
+        self.assertEqual(lines[1], sm.RUN_SCHEMA)
+        with open(os.path.join(ROOT, '.gitignore'), encoding='utf-8') as fh:
+            lines = [l.strip() for l in fh]
+        self.assertIn('/runs/', lines)
+
+    def test_run_ids_containment_and_atomic_json(self):
+        for bad in ('', '.', '..', '../escape', 'a/b', 'a\\b', 'bad id', '-lead', 'x' * 65):
+            with self.assertRaises(sm.SessionError) as cm:
+                sm.validate_run_id(bad)
+            self.assertEqual(cm.exception.code, 2)
+        good = 'run-1_a.b'
+        self.assertEqual(sm.validate_run_id(good), good)
+        rdir = sm.run_path(self.runs, good)
+        self.assertEqual(os.path.dirname(rdir), os.path.abspath(self.runs))
+        with self.assertRaises(sm.SessionError):
+            sm.run_path(self.runs, '../outside')
+
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(os.path.join(repo, 'scripts'))
+        os.makedirs(os.path.join(repo, 'sub'))
+        for rel in ('sub/a.jsonl', 'scripts/b.jsonl'):
+            with open(os.path.join(repo, rel), 'w', encoding='utf-8') as fh:
+                fh.write('{}\n')
+        self.assertEqual(sm.canonical_path('sub/a.jsonl', repo_root=repo),
+                         os.path.normpath(os.path.join(repo, 'sub', 'a.jsonl')))
+        self.assertEqual(sm.canonical_path('scripts/b.jsonl', repo_root=repo),
+                         os.path.normpath(os.path.join(repo, 'scripts', 'b.jsonl')))
+        self.assertEqual(sm.canonical_path('b.jsonl', repo_root=repo),
+                         os.path.normpath(os.path.join(repo, 'scripts', 'b.jsonl')))
+        with self.assertRaises(sm.SessionError):
+            sm.canonical_path('missing.jsonl', must_exist=True, repo_root=repo)
+        self.assertEqual(sm.canonical_path('new/file.jsonl', repo_root=repo),
+                         os.path.normpath(os.path.join(repo, 'new', 'file.jsonl')))
+
+        target = os.path.join(self.tmp, 'state.json')
+        sm.atomic_write_json(target, {'a': 1, 'msg': 'مرحبا'})
+        self.assertEqual(sm.read_json(target), {'a': 1, 'msg': 'مرحبا'})
+        leftovers = [n for n in os.listdir(self.tmp) if n.endswith('.tmp')]
+        self.assertEqual(leftovers, [])
+        with open(target, 'w', encoding='utf-8') as fh:
+            fh.write('{broken')
+        self.assertEqual(sm.read_json(target, {'default': True}), {'default': True})
+
+        rid, run_dir, run = sm.create_run(self.runs, {'stage': 'pretrain', 'seed': 3}, run_id='layout1')
+        self.assertEqual(rid, 'layout1')
+        layout = sm.run_layout(run_dir)
+        for sub in ('logs', 'checkpoints', 'exports', 'control/requests', 'control/acks'):
+            self.assertTrue(os.path.isdir(os.path.join(run_dir, sub)), sub)
+        stored = sm.read_json(layout['run_json'])
+        self.assertEqual(stored['schema'], sm.RUN_SCHEMA)
+        self.assertEqual(stored['run_id'], 'layout1')
+        self.assertEqual(stored['session_id'], 'layout1')
+        self.assertTrue(os.path.isfile(layout['metrics_jsonl']))
+        with self.assertRaises(sm.SessionError):
+            sm.create_run(self.runs, {'stage': 'pretrain'}, run_id='layout1')
+
+    def test_control_channel_durable_ack_rejections_and_pending(self):
+        rid, rdir, _run = sm.create_run(self.runs, {'stage': 'pretrain'}, run_id='ctl1')
+        attempt = 'att-A'
+        sm.write_status(self.runs, rid, {'state': 'running', 'attempt_id': attempt, 'stage': 'pretrain'})
+        # No writer yet: submit returns pending, durably stores the request, writes no ack.
+        pending = sm.submit_command(self.runs, rid, 'save', target_attempt=attempt,
+                                    request_id='req-save', timeout=0.2)
+        self.assertEqual(pending['status'], 'pending')
+        self.assertTrue(os.path.isfile(os.path.join(rdir, 'control', 'requests', 'req-save.json')))
+        self.assertIsNone(sm.read_ack(rdir, 'req-save'))
+
+        sess = sm.ManagedSession(rdir, rid, attempt, 'pretrain')
+        sess.status = sm.load_status(self.runs, rid)
+        sess.status.update({'state': 'running', 'attempt_id': attempt, 'stage': 'pretrain'})
+        sess.state = 'running'
+        sess.poll_requests()
+        ack = sm.read_ack(rdir, 'req-save')
+        self.assertEqual(ack['schema'], sm.ACK_SCHEMA)
+        self.assertEqual(ack['request_id'], 'req-save')
+        self.assertEqual(ack['target_attempt'], attempt)
+        self.assertEqual(ack['status'], 'accepted')
+        self.assertEqual([p['command'] for p in sm.load_status(self.runs, rid)['pending_requests']], ['save'])
+        # Same request id is idempotent for the same command/target, rejected for a conflict.
+        same = sm.submit_command(self.runs, rid, 'save', target_attempt=attempt,
+                                 request_id='req-save', timeout=0.2)
+        self.assertEqual(same['status'], 'accepted')
+        with self.assertRaises(sm.SessionError) as cm:
+            sm.submit_command(self.runs, rid, 'stop', target_attempt=attempt,
+                              request_id='req-save', timeout=0.2)
+        self.assertEqual(cm.exception.code, 2)
+        with self.assertRaises(sm.SessionError):
+            sm.create_request(rdir, rid, 'pause', attempt, request_id='req-save')
+
+        # Stale attempt, wrong run, malformed request/id are rejected without pending state.
+        sm.create_request(rdir, rid, 'pause', 'att-OLD', request_id='stale1')
+        sm.create_request(rdir, 'other-run', 'pause', attempt, request_id='wrongrun')
+        os.makedirs(os.path.join(rdir, 'control', 'requests'), exist_ok=True)
+        badid = os.path.join(rdir, 'control', 'requests', 'badid.json')
+        with open(badid, 'w', encoding='utf-8') as fh:
+            json.dump({'schema': sm.REQUEST_SCHEMA, 'request_id': 'different', 'run_id': rid,
+                       'command': 'pause', 'target_attempt': attempt}, fh)
+        malformed = os.path.join(rdir, 'control', 'requests', 'malformed.json')
+        with open(malformed, 'w', encoding='utf-8') as fh:
+            fh.write('{not-json')
+        sess.poll_requests()
+        self.assertEqual(sm.read_ack(rdir, 'stale1')['status'], 'rejected')
+        self.assertIn('stale', sm.read_ack(rdir, 'stale1')['reason'])
+        self.assertIn('another run', sm.read_ack(rdir, 'wrongrun')['reason'])
+        self.assertEqual(sm.read_ack(rdir, 'badid')['status'], 'rejected')
+        self.assertEqual(sm.read_ack(rdir, 'malformed')['status'], 'rejected')
+
+        # Stop takes precedence over a pending pause.
+        sm.create_request(rdir, rid, 'pause', attempt, request_id='p-first')
+        sm.create_request(rdir, rid, 'stop', attempt, request_id='s-second')
+        sess.poll_requests()
+        self.assertEqual(sm.read_ack(rdir, 's-second')['status'], 'accepted')
+        self.assertEqual(sm.read_ack(rdir, 'p-first')['status'], 'rejected')
+        self.assertIn('stop', sm.read_ack(rdir, 'p-first')['reason'])
+        # Stop also supersedes an already accepted pending pause.
+        self.assertEqual([r['command'] for r in sess.has_pending('save', 'stop')], ['save', 'stop'])
+
+        # Save confirmation only after apply; pending state cleared.
+        sess._pending = {}
+        sm.create_request(rdir, rid, 'save', attempt, request_id='save2')
+        sess.poll_requests()
+        self.assertEqual(sm.read_ack(rdir, 'save2')['status'], 'accepted')
+        sess.apply_save_requests({'epoch': 0, 'batch': 2})
+        ack = sm.read_ack(rdir, 'save2')
+        self.assertEqual(ack['status'], 'applied')
+        self.assertEqual(ack['save'], {'epoch': 0, 'batch': 2})
+        self.assertEqual(sm.load_status(self.runs, rid)['pending_requests'], [])
+
+        # Paused session accepts resume, rejects pause; running session rejects resume.
+        sess.state = 'paused'
+        sm.create_request(rdir, rid, 'resume', attempt, request_id='res1')
+        sm.create_request(rdir, rid, 'pause', attempt, request_id='pause-while-paused')
+        sess.poll_requests()
+        self.assertEqual(sm.read_ack(rdir, 'res1')['status'], 'accepted')
+        self.assertEqual(sm.read_ack(rdir, 'pause-while-paused')['status'], 'rejected')
+        sess.state = 'running'
+        sm.create_request(rdir, rid, 'resume', attempt, request_id='res2')
+        sess.poll_requests()
+        self.assertEqual(sm.read_ack(rdir, 'res2')['status'], 'rejected')
+
+    def test_writer_lock_blocks_second_writer_and_releases_on_death(self):
+        lock_path = os.path.join(self.tmp, 'writer.lock')
+        child = os.path.join(self.tmp, 'locker.py')
+        with open(child, 'w', encoding='utf-8') as fh:
+            fh.write(
+                'import os, sys, time\n'
+                'sys.path.insert(0, os.environ["P4ROOT"])\n'
+                'import trainer.session_manager as sm\n'
+                'lock = sm.RunLock(os.environ["P4LOCK"])\n'
+                'assert lock.acquire()\n'
+                'print("LOCKED", flush=True)\n'
+                'try:\n'
+                '    while sys.stdin.readline().strip() != "release":\n'
+                '        time.sleep(0.05)\n'
+                'finally:\n'
+                '    lock.release()\n')
+        env = self.env({'P4ROOT': ROOT, 'P4LOCK': lock_path})
+        proc = subprocess.Popen([PY, '-B', child], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, env=env)
+        self.children.append(proc.pid)
+        try:
+            line = proc.stdout.readline().strip()
+            self.assertEqual(line, 'LOCKED')
+            second = sm.RunLock(lock_path)
+            self.assertFalse(second.acquire())
+            self.assertFalse(sm.lock_probe(lock_path))
+        finally:
+            proc.kill()
+            proc.wait(timeout=20)
+            try:
+                proc.stdin.close()
+                proc.stdout.close()
+            except Exception:
+                pass
+        self.assertTrue(self.wait_for(lambda: sm.lock_probe(lock_path), timeout=10))
+        third = sm.RunLock(lock_path)
+        self.assertTrue(third.acquire())
+        third.release()
+
+    def test_cli_help_validation_errors_and_explicit_stage(self):
+        p = self.cli('--help', timeout=60)
+        self.assertEqual(p.returncode, 0)
+        for cmd in ('start', 'list', 'status', 'watch', 'save', 'pause', 'resume', 'stop'):
+            self.assertIn(cmd, p.stdout)
+        empty = self.cli_json('list', '--runs-root', self.runs)
+        self.assertEqual(empty, {'runs': []})
+
+        data = os.path.join(self.tmp, 'train.jsonl')
+        write_pretrain_data(data, 4)
+        base_args = ['start', '--runs-root', self.runs, '--stage', 'pretrain',
+                     '--data-path', data, '--tokenizer-json', TOK_JSON,
+                     '--tokenizer-path', TOK_PATH, '--hidden-size', '16',
+                     '--num-hidden-layers', '2', '--max-seq-len', '16',
+                     '--batch-size', '2', '--epochs', '1', '--accumulation-steps', '2',
+                     '--save-interval', '1', '--log-interval', '1', '--device', 'cpu',
+                     '--dtype', 'float32', '--num-workers', '0']
+        # Invalid run id rejected before writing any run directory.
+        out = self.cli(*(base_args + ['--run-id', '../escape']), timeout=60).stdout
+        self.assertIn('ERROR', out)
+        self.assertFalse(os.path.exists(self.runs))
+        # Multi-rank managed runs are rejected before writing.
+        p = self.cli(*(base_args + ['--run-id', 'ddp']), env_extra={'WORLD_SIZE': '2'})
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn('multi-rank', p.stdout)
+        self.assertFalse(os.path.exists(self.runs))
+        # Synthetic pretraining prefix and synthetic data are rejected.
+        p = self.cli(*(base_args + ['--run-id', 'synth', '--save-weight', 'pretrain']))
+        self.assertEqual(p.returncode, 2, p.stdout)
+        t2t = os.path.join(self.tmp, 'pretrain_t2t_mini.jsonl')
+        write_pretrain_data(t2t, 2)
+        p = self.cli('start', '--runs-root', self.runs, '--stage', 'pretrain', '--run-id', 'synth2',
+                     '--data-path', t2t, '--tokenizer-json', TOK_JSON,
+                     '--tokenizer-path', TOK_PATH, '--hidden-size', '16',
+                     '--num-hidden-layers', '2', '--max-seq-len', '16',
+                     '--batch-size', '2', '--epochs', '1', '--accumulation-steps', '2',
+                     '--save-interval', '1', '--log-interval', '1', '--device', 'cpu',
+                     '--dtype', 'float32', '--num-workers', '0')
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertFalse(os.path.exists(self.runs))
+
+        sft = os.path.join(self.tmp, 'sft.jsonl')
+        write_sft_data(sft)
+        sft_args = ['start', '--runs-root', self.runs, '--stage', 'full_sft',
+                    '--run-id', 'sft-no-base', '--data-path', sft,
+                    '--tokenizer-json', TOK_JSON, '--tokenizer-path', TOK_PATH,
+                    '--hidden-size', '16', '--num-hidden-layers', '2',
+                    '--max-seq-len', '16', '--batch-size', '2', '--epochs', '1',
+                    '--accumulation-steps', '2', '--save-interval', '1',
+                    '--log-interval', '1', '--device', 'cpu', '--dtype', 'float32',
+                    '--num-workers', '0']
+        p = self.cli(*sft_args)
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn('requires explicit --base-run or --from-weight', p.stdout)
+        p = self.cli(*(sft_args[:-2] + ['--run-id', 'sft-synth', '--from-weight', 'pretrain_384',
+                                        '--num-workers', '0']))
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn('synthetic', p.stdout)
+        p = self.cli(*(sft_args[:-2] + ['--run-id', 'sft-missing-base', '--base-run', 'no-such-run',
+                                        '--num-workers', '0']))
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertFalse(os.path.exists(self.runs))
+        p = self.cli('status', 'missing-run', '--runs-root', self.runs, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('ERROR', p.stdout)
+
+    # ------------------------------------------------------------ integration
+    def test_managed_pretrain_control_lifecycle(self):
+        data = os.path.join(self.tmp, 'train.jsonl')
+        val = os.path.join(self.tmp, 'val.jsonl')
+        write_pretrain_data(data, 24)
+        write_val_data(val, 4)
+        start_args = [
+            'start', '--runs-root', self.runs, '--stage', 'pretrain', '--run-id', 'pre-ctl',
+            '--data-path', data, '--val-data-path', val, '--eval-interval', '0',
+            '--epochs', '10000', '--batch-size', '2', '--hidden-size', '64',
+            '--num-hidden-layers', '2', '--max-seq-len', '64',
+            '--accumulation-steps', '2', '--save-interval', '4', '--log-interval', '2',
+            '--device', 'cpu', '--dtype', 'float32', '--num-workers', '0', '--seed', '7',
+            '--tokenizer-json', TOK_JSON, '--tokenizer-path', TOK_PATH]
+        started = self.cli_json(*start_args, timeout=120)
+        self.assertTrue(started['ready'], started)
+        self.assertEqual(started['run_id'], 'pre-ctl')
+        self.assertEqual(started['state'], 'running')
+        attempt = started['attempt_id']
+        pid = started['pid']
+        self.children.append(pid)
+        rdir = os.path.join(self.runs, 'pre-ctl')
+        run_json_path = os.path.join(rdir, 'run.json')
+        run_json_sha = sha256(run_json_path)
+        run = sm.read_json(run_json_path)
+        self.assertEqual(run['schema'], sm.RUN_SCHEMA)
+        self.assertEqual(run['run_id'], 'pre-ctl')
+        self.assertEqual(run['session_id'], 'pre-ctl')
+        self.assertEqual(run['stage'], 'pretrain')
+        self.assertEqual(run['seed'], 7)
+        self.assertEqual(run['plan']['epochs'], 10000)
+        self.assertEqual(run['plan']['iters_per_epoch'], 12)
+        self.assertEqual(run['plan']['total_batches'], 120000)
+        self.assertEqual(run['plan']['batch_size'], 2)
+        self.assertEqual(run['plan']['accumulation_steps'], 2)
+        self.assertEqual(run['plan']['save_interval'], 4)
+        self.assertEqual(run['plan']['eval_interval'], 0)
+        self.assertTrue(run['plan']['validation_enabled'])
+        opts = run['trainer_options']
+        self.assertEqual(opts['save_weight'], 'pretrain_real')
+        self.assertEqual(opts['hidden_size'], 64)
+        self.assertEqual(opts['num_hidden_layers'], 2)
+        self.assertEqual(opts['data_path'], os.path.abspath(data))
+        self.assertEqual(opts['val_data_path'], os.path.abspath(val))
+        self.assertEqual(opts['tokenizer_json'], os.path.abspath(TOK_JSON))
+        self.assertEqual(opts['tokenizer_path'], os.path.abspath(TOK_PATH))
+        self.assertEqual(run['paths']['run_dir'], os.path.abspath(rdir))
+        self.assertEqual(run['identities']['data']['sha256'], sha256(data))
+        self.assertEqual(run['identities']['data']['rows'], 24)
+        self.assertEqual(run['identities']['validation']['sha256'], sha256(val))
+        self.assertEqual(run['identities']['validation']['rows'], 4)
+        self.assertEqual(run['identities']['tokenizer']['tokenizer_json']['sha256'], sha256(TOK_JSON))
+        self.assertIsNone(run['base_selection'])
+        self.assertTrue(run.get('code_revision') is None or len(run['code_revision']) == 40)
+        # Inputs and managed outputs are stored separately.
+        self.assertTrue(run['paths']['inputs']['data_path'].startswith(os.path.abspath(self.tmp)))
+        self.assertFalse(run['paths']['inputs']['data_path'].startswith(os.path.abspath(rdir) + os.sep))
+        self.assertTrue(run['paths']['outputs']['exports_dir'].startswith(os.path.abspath(rdir) + os.sep))
+        self.assertTrue(run['paths']['outputs']['checkpoints_dir'].startswith(os.path.abspath(rdir) + os.sep))
+        st = self.cli_json('status', 'pre-ctl', '--runs-root', self.runs, timeout=60)
+        self.assertEqual(st['schema'], sm.STATUS_SCHEMA)
+        self.assertEqual(st['run_id'], 'pre-ctl')
+        self.assertEqual(st['attempt_id'], attempt)
+        self.assertIn(st['state'], ('running', 'paused'))
+        self.assertEqual(st['total_batches'], 120000)
+        self.assertIn('run_json', st)
+        listed = self.cli_json('list', '--runs-root', self.runs, timeout=60)
+        self.assertEqual([r['run_id'] for r in listed['runs']], ['pre-ctl'])
+
+        # Watch emits a machine-readable status line; terminating watch leaves the trainer live.
+        watch = subprocess.Popen([PY, '-B', CLI, 'watch', 'pre-ctl', '--runs-root', self.runs,
+                                  '--interval', '0.1', '--json'], cwd=ROOT, env=self.env(),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 encoding='utf-8', errors='replace')
+        self.children.append(watch.pid)
+        try:
+            line = watch.stdout.readline()
+            self.assertTrue(line.strip().startswith('{'), line[:200])
+            parsed = json.loads(line)
+            self.assertEqual(parsed['run_id'], 'pre-ctl')
+        finally:
+            self.terminate_tree(watch.pid)
+            watch.wait(timeout=15)
+            watch.stdout.close()
+        self.assertFalse(sm.lock_probe(os.path.join(rdir, 'writer.lock')),
+                         'trainer must keep its writer lock after watch closes\n%s\n%s'
+                         % (self.read_status('pre-ctl'), sm.tail_log(rdir)))
+        self.assertIn(self.read_status('pre-ctl').get('state'), ('running', 'paused'))
+
+        # Advance to a safe boundary then request an explicit save.
+        self.assertTrue(self.wait_for(
+            lambda: self.read_status('pre-ctl').get('batch', 0) >= 2 and
+            self.read_status('pre-ctl').get('state') == 'running', timeout=45),
+            self.read_status('pre-ctl'))
+        # A stale-attempt request is rejected durably and does not pause training.
+        sm.create_request(rdir, 'pre-ctl', 'pause', 'att-wrong', request_id='wrong-target')
+        self.assertTrue(self.wait_for(lambda: sm.read_ack(rdir, 'wrong-target') is not None, timeout=30))
+        self.assertEqual(sm.read_ack(rdir, 'wrong-target')['status'], 'rejected')
+        ack = self.cli_json('save', 'pre-ctl', '--runs-root', self.runs,
+                            '--request-id', 'req-save-1', '--timeout', '45', timeout=90)
+        self.assertEqual(ack['schema'], sm.ACK_SCHEMA)
+        self.assertEqual(ack['command'], 'save')
+        self.assertEqual(ack['target_attempt'], attempt)
+        self.assertEqual(ack['status'], 'applied', ack)
+        self.assertIn('epoch', ack['save'])
+        self.assertGreaterEqual(ack['save']['batch'], 2)
+        save_epoch = ack['save']['epoch']
+        save_batch = ack['save']['batch']
+        status = self.read_status('pre-ctl')
+        self.assertEqual(status['last_verified_save']['epoch'], save_epoch)
+        self.assertEqual(status['last_verified_save']['batch'], save_batch)
+        self.assertTrue(status['last_verified_save']['gid'])
+        weight_path = os.path.join(rdir, 'exports', 'pretrain_real_64.pth')
+        resume_path = os.path.join(rdir, 'checkpoints', 'pretrain_real_64_resume.pth')
+        w_act, r_act, ref = tu.resolve_committed(weight_path, resume_path)
+        self.assertTrue(os.path.isfile(w_act) and os.path.isfile(r_act))
+        self.assertEqual(ref['gid'], status['last_verified_save']['gid'])
+        self.assertEqual(ref['position']['epoch'], save_epoch)
+        self.assertEqual(ref['position']['step'], save_batch)
+        with open(os.path.join(rdir, 'metrics.jsonl'), encoding='utf-8') as fh:
+            metrics = [json.loads(l) for l in fh if l.strip()]
+        self.assertTrue(any(m.get('event') == 'verified_save' and m.get('gid') == ref['gid'] for m in metrics))
+
+        # Duplicate request id returns the same durable acknowledgement without a second file.
+        ack2 = self.cli_json('save', 'pre-ctl', '--runs-root', self.runs,
+                             '--request-id', 'req-save-1', '--timeout', '5', timeout=60)
+        self.assertEqual(ack2['request_id'], 'req-save-1')
+        self.assertEqual(ack2['status'], 'applied')
+        req_files = [n for n in os.listdir(os.path.join(rdir, 'control', 'requests'))
+                     if n.startswith('req-save-1')]
+        self.assertEqual(len(req_files), 1)
+
+        # Pause: acknowledged only after a verified save at a safe boundary; process stays live.
+        paused = self.cli_json('pause', 'pre-ctl', '--runs-root', self.runs,
+                               '--request-id', 'req-pause-1', '--timeout', '45', timeout=90)
+        self.assertEqual(paused['status'], 'applied', paused)
+        self.assertEqual(paused['command'], 'pause')
+        self.assertEqual(paused['target_attempt'], attempt)
+        status = self.read_status('pre-ctl')
+        self.assertEqual(status['state'], 'paused')
+        self.assertEqual(status['attempt_id'], attempt)
+        self.assertEqual(status['pid'], pid)
+        paused_batch = status['batch']
+        paused_global = status['global_completed_batches']
+        paused_attempts = status['optimizer_attempts']
+        self.assertEqual(status['last_verified_save']['epoch'], paused['epoch'])
+        self.assertEqual(status['last_verified_save']['batch'], paused['batch'])
+        self.assertFalse(sm.lock_probe(os.path.join(rdir, 'writer.lock')))
+        self.assertTrue(self.wait_for(
+            lambda: self.read_status('pre-ctl').get('last_status_update') !=
+            status['last_status_update'], timeout=5))
+        time.sleep(1.0)
+        after = self.read_status('pre-ctl')
+        self.assertEqual(after['state'], 'paused')
+        self.assertEqual(after['batch'], paused_batch)
+        self.assertEqual(after['global_completed_batches'], paused_global)
+        self.assertEqual(after['optimizer_attempts'], paused_attempts)
+
+        # Save while paused is confirmed by reuse of the verified generation, not new training.
+        paused_save = self.cli_json('save', 'pre-ctl', '--runs-root', self.runs,
+                                    '--request-id', 'req-save-paused', '--timeout', '30', timeout=60)
+        self.assertEqual(paused_save['status'], 'applied', paused_save)
+        self.assertEqual(paused_save['save']['batch'], paused_batch)
+        self.assertTrue(paused_save['save'].get('reused'))
+        self.assertEqual(self.read_status('pre-ctl')['state'], 'paused')
+
+        # Resume in memory while paused: same process/attempt continues past the paused batch.
+        resumed = self.cli_json('resume', 'pre-ctl', '--runs-root', self.runs,
+                                '--request-id', 'req-resume-1', '--timeout', '45', timeout=90)
+        self.assertEqual(resumed['status'], 'applied', resumed)
+        self.assertEqual(resumed['command'], 'resume')
+        self.assertEqual(resumed['target_attempt'], attempt)
+        status = self.read_status('pre-ctl')
+        self.assertEqual(status['state'], 'running')
+        self.assertEqual(status['attempt_id'], attempt)
+        self.assertEqual(status['pid'], pid)
+        self.assertNotIn('paused_at', status)
+        self.assertTrue(self.wait_for(
+            lambda: self.read_status('pre-ctl').get('global_completed_batches', 0) > paused_global,
+            timeout=30), self.read_status('pre-ctl'))
+
+        # Cooperative stop confirms the last verified save and never publishes completion.
+        stopped = self.cli_json('stop', 'pre-ctl', '--runs-root', self.runs,
+                                '--request-id', 'req-stop-1', '--timeout', '45', timeout=90)
+        self.assertEqual(stopped['status'], 'applied', stopped)
+        self.assertEqual(stopped['command'], 'stop')
+        self.assertEqual(stopped['target_attempt'], attempt)
+        self.assertTrue(self.wait_for(
+            lambda: self.read_status('pre-ctl').get('state') == 'stopped' and
+            sm.lock_probe(os.path.join(rdir, 'writer.lock')), timeout=30),
+            self.read_status('pre-ctl'))
+        final_status = self.read_status('pre-ctl')
+        self.assertEqual(final_status['state'], 'stopped')
+        self.assertFalse(final_status['published_completion'])
+        ok, reason, _rec = tu.verify_final_output(weight_path, expected_stage='pretrain',
+                                                  expected_session_id='pre-ctl')
+        self.assertFalse(ok, 'stopped run must not publish a completion record')
+        self.assertEqual(tu.inspect_completion_record(weight_path).state, 'absent')
+        w_act, r_act, ref = tu.resolve_committed(weight_path, resume_path)
+        self.assertEqual(ref['position']['epoch'], stopped['epoch'])
+        self.assertEqual(ref['position']['step'], stopped['batch'])
+        self.assertEqual(ref['gid'], final_status['last_verified_save']['gid'])
+        self.assertTrue(os.path.isfile(w_act) and os.path.isfile(r_act))
+        self.assertEqual(sha256(run_json_path), run_json_sha)
+        with open(os.path.join(rdir, 'logs', 'trainer.log'), encoding='utf-8', errors='replace') as fh:
+            log_text = fh.read()
+        self.assertIn('[STOP] cooperative stop confirmed', log_text)
+        self.assertNotIn('[FINAL] completion record published', log_text)
+        # Terminal state refuses further control commands.
+        p = self.cli('pause', 'pre-ctl', '--runs-root', self.runs, '--timeout', '5', timeout=30)
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.children.remove(pid)
+
+    def test_managed_sft_handoff_from_certified_pretrain(self):
+        pre_data = os.path.join(self.tmp, 'pretrain.jsonl')
+        sft_data = os.path.join(self.tmp, 'sft.jsonl')
+        write_pretrain_data(pre_data, 4)
+        write_sft_data(sft_data)
+        # Complete a small certified managed pretraining run.
+        started = self.cli_json(
+            'start', '--runs-root', self.runs, '--stage', 'pretrain', '--run-id', 'pre-base',
+            '--data-path', pre_data, '--epochs', '1', '--batch-size', '2',
+            '--hidden-size', '16', '--num-hidden-layers', '2', '--max-seq-len', '16',
+            '--accumulation-steps', '2', '--save-interval', '1', '--log-interval', '1',
+            '--device', 'cpu', '--dtype', 'float32', '--num-workers', '0', '--seed', '11',
+            '--tokenizer-json', TOK_JSON, '--tokenizer-path', TOK_PATH, timeout=120)
+        self.assertTrue(started['ready'], started)
+        self.children.append(started['pid'])
+        self.assertTrue(self.wait_for(
+            lambda: self.read_status('pre-base').get('state') == 'completed', timeout=120),
+            self.read_status('pre-base'))
+        base_dir = os.path.join(self.runs, 'pre-base')
+        self.assertTrue(self.wait_for(
+            lambda: sm.lock_probe(os.path.join(base_dir, 'writer.lock')), timeout=10))
+        self.children.remove(started['pid'])
+        base_status = self.read_status('pre-base')
+        self.assertTrue(base_status['published_completion'])
+        base_weight = os.path.join(base_dir, 'exports', 'pretrain_real_16.pth')
+        base_resume = os.path.join(base_dir, 'checkpoints', 'pretrain_real_16_resume.pth')
+        rr = tu.inspect_completion_record(base_weight, expected_stage='pretrain')
+        self.assertTrue(rr.ok, rr.reason)
+        self.assertEqual(rr.record['session_id'], 'pre-base')
+        base_sha = sha256(base_weight)
+        base_meta = rr.record['run_meta']
+
+        sft_common = ['start', '--runs-root', self.runs, '--stage', 'full_sft',
+                      '--data-path', sft_data, '--epochs', '1', '--batch-size', '2',
+                      '--accumulation-steps', '2', '--save-interval', '1', '--log-interval', '1',
+                      '--device', 'cpu', '--dtype', 'float32', '--num-workers', '0', '--seed', '11',
+                      '--max-seq-len', '16']
+        # Conflicting explicit shape override with --base-run is rejected before writing.
+        p = self.cli(*(sft_common + ['--run-id', 'sft-conflict', '--base-run', 'pre-base',
+                                     '--hidden-size', '32']))
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn('conflicts with --base-run', p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.runs, 'sft-conflict')))
+
+        # SFT start via --base-run only: shape/tokenizer are inferred from the frozen base run.
+        sft_started = self.cli_json(*(sft_common + ['--run-id', 'sft-1', '--base-run', 'pre-base']),
+                                    timeout=120)
+        self.assertTrue(sft_started['ready'], sft_started)
+        self.children.append(sft_started['pid'])
+        self.assertTrue(self.wait_for(
+            lambda: self.read_status('sft-1').get('state') == 'completed', timeout=120),
+            self.read_status('sft-1'))
+        sft_dir = os.path.join(self.runs, 'sft-1')
+        self.assertTrue(self.wait_for(
+            lambda: sm.lock_probe(os.path.join(sft_dir, 'writer.lock')), timeout=10))
+        self.children.remove(sft_started['pid'])
+        run = sm.read_json(os.path.join(sft_dir, 'run.json'))
+        sel = run['base_selection']
+        self.assertEqual(sel['kind'], 'managed_run')
+        self.assertEqual(sel['run_id'], 'pre-base')
+        self.assertEqual(sel['stage'], 'pretrain')
+        self.assertEqual(sel['weight_sha256'], base_sha)
+        self.assertEqual(sel['gid'], rr.record['generation']['gid'])
+        self.assertEqual(sel['record_session_id'], 'pre-base')
+        self.assertEqual(sel['tokenizer_identity_sha256'], base_meta.get('tokenizer_identity_sha256'))
+        self.assertEqual(run['trainer_options']['from_weight'], 'pretrain_real')
+        self.assertEqual(run['trainer_options']['base_dir'], os.path.join(base_dir, 'exports'))
+        self.assertEqual(run['trainer_options']['hidden_size'], 16)
+        self.assertEqual(run['trainer_options']['num_hidden_layers'], 2)
+        self.assertEqual(run['paths']['inputs']['base_weight'], base_weight)
+        self.assertNotEqual(run['paths']['outputs']['exports_dir'], os.path.dirname(base_weight))
+        self.assertIn('sft-1', run['paths']['outputs']['exports_dir'])
+        sft_weight = os.path.join(sft_dir, 'exports', 'full_sft_16.pth')
+        sft_resume = os.path.join(sft_dir, 'checkpoints', 'full_sft_16_resume.pth')
+        ok, reason, rec = tu.verify_final_output(sft_weight, expected_stage='full_sft',
+                                                 expected_session_id='sft-1')
+        self.assertTrue(ok, reason)
+        self.assertEqual(rec['run_meta'].get('base_weight_sha256'), base_sha)
+        self.assertEqual(rec['run_meta'].get('from_weight'), 'pretrain_real')
+        self.assertEqual(rec['run_meta'].get('session_id'), 'sft-1')
+        self.assertEqual(self.read_status('sft-1')['state'], 'completed')
+        self.assertTrue(self.read_status('sft-1')['published_completion'])
+        # Base run artifacts were never modified by the handoff.
+        self.assertEqual(sha256(base_weight), base_sha)
+        self.assertEqual(tu.inspect_completion_record(base_weight, expected_stage='pretrain').state, 'valid')
+        self.assertTrue(os.path.isfile(sft_resume))
+        with open(os.path.join(sft_dir, 'logs', 'trainer.log'), encoding='utf-8', errors='replace') as fh:
+            log_text = fh.read()
+        self.assertIn('[BASE] official pretrain base verified via completion record', log_text)
+        self.assertIn('[FINAL] completion record published', log_text)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
