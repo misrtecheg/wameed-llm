@@ -492,6 +492,55 @@ class P4ValidationUnitTests(unittest.TestCase):
         self.assertTrue(torch.all(c1_ids[c_last + 1:] == tok.pad_token_id))
         self.assertEqual(int((c1_lab == -100).sum()), 128 - len(c_valid))
 
+    def test_shared_epoch_local_validation_schedule_rule(self):
+        def simulate(epochs, iters, accumulation_steps, interval,
+                     start_epoch=0, completed_step=0):
+            positions = []
+            for epoch in range(start_epoch, epochs):
+                start = completed_step if epoch == start_epoch else 0
+                next_due = tval.initial_validation_due(start, interval)
+                for step in range(start + 1, iters + 1):
+                    safe = tval.is_safe_boundary(step, iters, accumulation_steps)
+                    due, next_due = tval.validation_due(
+                        epoch, step, epochs, iters, accumulation_steps, interval, next_due)
+                    if due:
+                        self.assertTrue(safe, (epoch, step))
+                        positions.append((epoch + 1, step))
+            return positions
+
+        # Due points 3, 6, 9 wait for the first safe boundary at or after each one.
+        self.assertEqual(simulate(1, 10, 4, 3), [(1, 4), (1, 8), (1, 10)])
+        # Lightweight fixture for the larger schedule: due 500 per epoch -> 504.
+        self.assertEqual(simulate(2, 625, 8, 500), [(1, 504), (2, 504), (2, 625)])
+        # Multiple due points reached before one safe boundary combine into one event.
+        self.assertEqual(simulate(1, 10, 5, 2), [(1, 5), (1, 10)])
+        self.assertEqual(simulate(1, 10, 4, 1), [(1, 4), (1, 8), (1, 10)])
+        # Aligned intervals and a final partial accumulation group.
+        self.assertEqual(simulate(1, 6, 2, 2), [(1, 2), (1, 4), (1, 6)])
+        self.assertEqual(simulate(1, 10, 4, 5), [(1, 8), (1, 10)])
+        # Unsafe positions never trigger or consume a due point.
+        next_due = tval.initial_validation_due(0, 3)
+        self.assertEqual(next_due, 3)
+        due, next_due = tval.validation_due(0, 3, 1, 10, 4, 3, next_due)
+        self.assertFalse(due)
+        self.assertEqual(next_due, 3)
+        due, next_due = tval.validation_due(0, 4, 1, 10, 4, 3, next_due)
+        self.assertTrue(due)
+        self.assertEqual(next_due, 6)
+        # Restart reconstructs the next due point from the resumed epoch/completed batch;
+        # a coalesced evaluation is not repeated and the next due point still fires.
+        self.assertEqual(simulate(2, 10, 4, 3, start_epoch=0, completed_step=8),
+                         [(1, 10), (2, 4), (2, 8), (2, 10)])
+        self.assertEqual(simulate(2, 10, 4, 3, start_epoch=0, completed_step=4),
+                         [(1, 8), (1, 10), (2, 4), (2, 8), (2, 10)])
+        self.assertEqual(simulate(2, 625, 8, 500, start_epoch=0, completed_step=504),
+                         [(2, 504), (2, 625)])
+        # Interval 0 is final plan boundary only.
+        self.assertEqual(simulate(2, 10, 4, 0), [(2, 10)])
+        # The schedule has no save input: forced saves cannot shift due points.
+        self.assertEqual(tval.initial_validation_due(8, 0), None)
+        self.assertEqual(simulate(1, 10, 4, 3), [(1, 4), (1, 8), (1, 10)])
+
     def test_evaluate_validation_no_grad_eval_rng_restore_moe_aux_and_zero_targets(self):
         class Out(object):
             def __init__(self, logits, aux):
@@ -888,12 +937,13 @@ class P4ValidationUnitTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(runs, 'negative')))
 
 
-def pretrain_start_args(runs, run_id, data, val=None, eval_interval=EVAL, epochs=EPOCHS):
+def pretrain_start_args(runs, run_id, data, val=None, eval_interval=EVAL, epochs=EPOCHS,
+                        accumulation=ACCUM, save_interval=SAVE):
     args = ['start', '--runs-root', runs, '--stage', 'pretrain', '--run-id', run_id,
             '--data-path', data, '--tokenizer-json', TOK_JSON, '--tokenizer-path', TOK_PATH,
             '--hidden-size', str(HIDDEN), '--num-hidden-layers', str(LAYERS),
             '--max-seq-len', str(SEQ), '--batch-size', str(BATCH), '--epochs', str(epochs),
-            '--accumulation-steps', str(ACCUM), '--save-interval', str(SAVE),
+            '--accumulation-steps', str(accumulation), '--save-interval', str(save_interval),
             '--log-interval', '1', '--device', 'cpu', '--dtype', 'float32',
             '--num-workers', '0', '--seed', '7', '--learning-rate', '0.0005',
             '--warmup-ratio', '0.1']
@@ -902,11 +952,12 @@ def pretrain_start_args(runs, run_id, data, val=None, eval_interval=EVAL, epochs
     return args
 
 
-def sft_start_args(runs, run_id, data, base_run, val=None, eval_interval=EVAL, epochs=EPOCHS):
+def sft_start_args(runs, run_id, data, base_run, val=None, eval_interval=EVAL, epochs=EPOCHS,
+                   accumulation=ACCUM, save_interval=SAVE):
     args = ['start', '--runs-root', runs, '--stage', 'full_sft', '--run-id', run_id,
             '--base-run', base_run, '--data-path', data, '--max-seq-len', str(SEQ),
             '--batch-size', str(BATCH), '--epochs', str(epochs),
-            '--accumulation-steps', str(ACCUM), '--save-interval', str(SAVE),
+            '--accumulation-steps', str(accumulation), '--save-interval', str(save_interval),
             '--log-interval', '1', '--device', 'cpu', '--dtype', 'float32',
             '--num-workers', '0', '--seed', '13', '--learning-rate', '0.0001',
             '--warmup-ratio', '0.1']
@@ -1042,6 +1093,56 @@ class P4ValidationIntegrationTests(unittest.TestCase):
         self.assertEqual(base['payload']['session_counters'],
                          {'optimizer_attempts': TOTAL // ACCUM,
                           'successful_updates': TOTAL // ACCUM})
+
+    def assert_logged_validation_positions(self, run_id, expected):
+        self.wait_completed(run_id)
+        st = self.status(run_id)
+        events = val_log_events(read_lines(self.rdir(run_id)))
+        self.assertEqual([(e['epoch'], e['batch']) for e in events], expected)
+        for ev in events:
+            self.assertGreater(ev['valid_targets'], 0)
+            self.assertTrue(math.isfinite(ev['loss']) and ev['loss'] > 0)
+        rows = metric_rows(self.rdir(run_id))
+        val_rows = [r for r in rows if r.get('event') == 'validation']
+        self.assertEqual([(r['epoch'], r['batch']) for r in val_rows], expected)
+        for row in val_rows:
+            self.assertEqual(row['validation_status'], 'ok')
+            self.assertTrue(math.isfinite(row['validation_loss'])
+                            and row['validation_loss'] > 0)
+        non_val = [r for r in rows if r.get('event') != 'validation']
+        self.assertTrue(non_val)
+        self.assertTrue(all('validation_loss' not in r for r in non_val))
+        self.assertAlmostEqual(st['validation_loss'], events[-1]['loss'], places=5)
+        self.assertTrue(st['published_completion'])
+        return st
+
+    def test_validation_interval_waits_for_first_safe_boundary_both_trainers(self):
+        pre_data = os.path.join(self.tmp, 'pretrain40.jsonl')
+        write_pretrain_train(pre_data, 40)
+        self.start(pretrain_start_args(self.runs, 'pre-int3', pre_data,
+                                       val=self.pre_val, eval_interval=3, epochs=1,
+                                       accumulation=4))
+        self.assert_logged_validation_positions('pre-int3', [(1, 4), (1, 8), (1, 10)])
+        sft_data = os.path.join(self.tmp, 'sft40.jsonl')
+        write_sft_train(sft_data, 40)
+        self.start(sft_start_args(self.runs, 'sft-int3', sft_data, 'pre-base',
+                                  val=self.sft_val, eval_interval=3, epochs=1,
+                                  accumulation=4))
+        self.assert_logged_validation_positions('sft-int3', [(1, 4), (1, 8), (1, 10)])
+
+    def test_validation_interval_zero_is_final_only_both_trainers(self):
+        pre_data = os.path.join(self.tmp, 'pretrain16.jsonl')
+        write_pretrain_train(pre_data, 16)
+        self.start(pretrain_start_args(self.runs, 'pre-int0', pre_data,
+                                       val=self.pre_val, eval_interval=0, epochs=1,
+                                       accumulation=2))
+        self.assert_logged_validation_positions('pre-int0', [(1, 4)])
+        sft_data = os.path.join(self.tmp, 'sft16.jsonl')
+        write_sft_train(sft_data, 16)
+        self.start(sft_start_args(self.runs, 'sft-int0', sft_data, 'pre-base',
+                                  val=self.sft_val, eval_interval=0, epochs=1,
+                                  accumulation=2))
+        self.assert_logged_validation_positions('sft-int0', [(1, 4)])
 
     def test_pretrain_validation_equivalence_boundaries_and_unavailable(self):
         self.start(pretrain_start_args(self.runs, 'pre-noval', self.pre_train))

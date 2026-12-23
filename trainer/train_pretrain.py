@@ -28,7 +28,10 @@ from trainer.trainer_utils import (
     next_epoch_save_step,
 )
 from trainer import session_manager as sm
-from trainer.validation import check_validation_data, build_validation_dataset, evaluate_validation
+from trainer.validation import (
+    check_validation_data, build_validation_dataset, evaluate_validation,
+    initial_validation_due, validation_due,
+)
 
 warnings.filterwarnings('ignore')
 
@@ -44,6 +47,7 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
     global DID_WORK
     start_time = time.time()
     next_save = next_epoch_save_step(start_step, args.save_interval)
+    next_eval = initial_validation_due(start_step, args.eval_interval)
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         if session is not None:
             session.poll_requests()
@@ -146,15 +150,17 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
             while next_save <= step:
                 next_save += args.save_interval
 
-        if safe and val_ds is not None and (
-                (args.eval_interval > 0 and step % args.eval_interval == 0) or
-                (epoch == args.epochs - 1 and step == iters)):
-            vres = evaluate_validation(model, val_ds, args.device, args.batch_size)
-            Logger(f'[VAL] epoch {epoch + 1}/{args.epochs} batch {step}/{iters}: validation_loss: {vres["validation_loss"]:.6f} valid_targets: {vres["valid_target_tokens"]}')
-            if session is not None:
-                session.set_validation_status('ok', vres['validation_loss'])
-            if wandb:
-                wandb.log({'validation_loss': vres['validation_loss']})
+        if safe and val_ds is not None:
+            eval_due, next_eval = validation_due(
+                epoch, step, args.epochs, iters, args.accumulation_steps,
+                args.eval_interval, next_eval)
+            if eval_due:
+                vres = evaluate_validation(model, val_ds, args.device, args.batch_size)
+                Logger(f'[VAL] epoch {epoch + 1}/{args.epochs} batch {step}/{iters}: validation_loss: {vres["validation_loss"]:.6f} valid_targets: {vres["valid_target_tokens"]}')
+                if session is not None:
+                    session.set_validation_status('ok', vres['validation_loss'])
+                if wandb:
+                    wandb.log({'validation_loss': vres['validation_loss']})
 
         if safe and session is not None:
             def _verify_boundary(_e=epoch, _s=step):

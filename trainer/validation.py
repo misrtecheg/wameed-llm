@@ -197,6 +197,42 @@ def total_causal_ce(logits, labels):
     return float(loss_sum.item()), count
 
 
+def is_safe_boundary(step, iters, accumulation_steps):
+    """True at accumulation-safe boundaries, including each epoch's final partial group."""
+    step = int(step)
+    return step == int(iters) or step % max(1, int(accumulation_steps)) == 0
+
+
+def initial_validation_due(completed_step, eval_interval):
+    """First epoch-local interval due point after completed_step, or None for final-only."""
+    interval = int(eval_interval)
+    if interval <= 0:
+        return None
+    return (int(completed_step) // interval + 1) * interval
+
+
+def validation_due(epoch, step, epochs, iters, accumulation_steps, eval_interval, next_due):
+    """Return (should_evaluate, next_due) at one batch position.
+
+    Shared epoch-local rule for both trainers: interval multiples are due points and run
+    at the first accumulation-safe boundary at or after them, coalescing every due point
+    reached by that boundary. The final plan boundary always evaluates once; interval 0
+    means final only. Unsafe positions leave the schedule unchanged and saves never shift
+    it. next_due is reconstructed from the resumed epoch and completed batch.
+    """
+    final = int(epoch) == int(epochs) - 1 and int(step) == int(iters)
+    if not is_safe_boundary(step, iters, accumulation_steps):
+        return False, next_due
+    interval = int(eval_interval)
+    due = False
+    if interval > 0 and next_due is not None and int(next_due) <= int(step):
+        due = True
+        next_due = (int(step) // interval + 1) * interval
+    if final:
+        due = True
+    return due, next_due
+
+
 def evaluate_validation(model, dataset, device, batch_size=8):
     """Evaluate deterministic validation loss; returns dict with validation_loss.
 
