@@ -9,6 +9,7 @@ with a machine-readable JSON payload and never cancel the queued request.
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -27,6 +28,27 @@ SYNTHETIC_PRETRAIN_PREFIXES = ('pretrain', 'pretrain_384', 'pretrain_256', 'pret
 def _emit(obj, code=0):
     sm.safe_print(json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True))
     return code
+
+
+def _timeout_arg(raw):
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('--timeout must be a finite number')
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError('--timeout must be finite / يجب أن تكون المهلة منتهية')
+    return val
+
+
+def _deadline(args):
+    raw = getattr(args, 'timeout', 120.0)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise sm.SessionError('--timeout must be a finite number / مهلة غير صالحة', 2)
+    if not math.isfinite(val):
+        raise sm.SessionError('--timeout must be finite / يجب أن تكون المهلة منتهية', 2)
+    return time.monotonic() + max(0.0, val)
 
 
 def _retrieve_command(run_id, request_id, runs_root=None):
@@ -377,7 +399,7 @@ def _canonicalize_options(v, stage, run_dir):
 
 
 def cmd_start(args):
-    deadline = time.monotonic() + max(0.0, float(getattr(args, 'timeout', 120.0)))
+    deadline = _deadline(args)
     runs_root = _resolve_runs_root(args)
     stage = args.stage
     if int(os.environ.get('WORLD_SIZE') or 1) > 1:
@@ -619,7 +641,8 @@ def _read_resume_operation(rdir, run_id, request_id):
             'target_attempt': target, 'restart': operation == sm.RESTART_OPERATION}
 
 
-def _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome, proc=None):
+def _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome, proc=None,
+                                 deadline=None):
     """Persist the terminal outcome for a reserved restart, if it is terminal."""
     if outcome.get('ready'):
         status, reason = 'applied', ''
@@ -634,7 +657,7 @@ def _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome, proc=Non
     return sm.settle_restart_request(
         rdir, request_id, attempt_id, status, reason,
         ready=status == 'applied', outcome=outcome.get('outcome'),
-        state=outcome.get('state'), pid=pid, resumed=True)
+        state=outcome.get('state'), pid=pid, resumed=True, deadline=deadline)
 
 
 def _wait_restart_operation(rdir, run_id, request_id, attempt_id, deadline, runs_root=None):
@@ -646,7 +669,8 @@ def _wait_restart_operation(rdir, run_id, request_id, attempt_id, deadline, runs
         outcome = sm.attempt_start_outcome(rdir, attempt_id, proc=None,
                                            deadline=time.monotonic())
         if outcome.get('ready') or outcome.get('outcome') in ('failed', 'stopped'):
-            settled = _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome)
+            settled = _settle_restart_from_outcome(
+                rdir, request_id, attempt_id, outcome, deadline=deadline)
             if isinstance(settled, dict):
                 return _emit_ack(settled)
         remaining = deadline - time.monotonic()
@@ -682,7 +706,7 @@ def _resolve_existing_resume(rdir, run_id, request_id, op, deadline, runs_root=N
 
 def cmd_control(args, command, deadline=None):
     if deadline is None:
-        deadline = time.monotonic() + max(0.0, float(args.timeout))
+        deadline = _deadline(args)
     runs_root = _resolve_runs_root(args)
     sm.load_run(runs_root, args.run_id)
     rdir = sm.run_path(runs_root, args.run_id)
@@ -700,8 +724,12 @@ def cmd_control(args, command, deadline=None):
                               % (args.run_id, status.get('state'), command, status.get('state')), 2)
     if not attempt:
         raise sm.SessionError('run %s has no live attempt / لا توجد محاولة حية' % args.run_id, 2)
+    if time.monotonic() >= deadline:
+        raise sm.AdmissionExpired(run_id=args.run_id, command=command,
+                                  request_id=request_id, target_attempt=attempt)
     try:
-        req = sm.create_request(rdir, args.run_id, command, attempt, request_id=request_id)
+        req = sm.create_request(rdir, args.run_id, command, attempt, request_id=request_id,
+                                deadline=deadline)
     except sm.SessionError as exc:
         if request_id and exc.code == 2:
             # A concurrent submission may have created the same id first.
@@ -720,7 +748,7 @@ def cmd_control(args, command, deadline=None):
 
 
 def cmd_result(args):
-    deadline = time.monotonic() + max(0.0, float(args.timeout))
+    deadline = _deadline(args)
     runs_root = _resolve_runs_root(args)
     sm.load_run(runs_root, args.run_id)
     rdir = sm.run_path(runs_root, args.run_id)
@@ -749,7 +777,7 @@ def cmd_result(args):
 
 
 def cmd_resume(args):
-    deadline = time.monotonic() + max(0.0, float(args.timeout))
+    deadline = _deadline(args)
     runs_root = _resolve_runs_root(args)
     if int(os.environ.get('WORLD_SIZE') or 1) > 1:
         raise sm.SessionError('managed runs reject multi-rank distributed resume before writing / '
@@ -764,21 +792,36 @@ def cmd_resume(args):
         if op:
             return _resolve_existing_resume(rdir, args.run_id, request_id, op,
                                             deadline, runs_root)
+    if time.monotonic() >= deadline:
+        raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
+                                  request_id=request_id, target_attempt=None)
     # Serialise spawn decisions with a short-lived spawn lock.
     spawn_lock = sm.RunLock(os.path.join(rdir, 'control', 'spawn.lock'))
     acquired = spawn_lock.acquire()
     if not acquired and request_id:
         # Allow a concurrent same-id submission to finish its durable reservation, then
         # resolve that operation instead of spawning a duplicate or failing spuriously.
-        limit = min(deadline, time.monotonic() + 5.0)
-        while not acquired and time.monotonic() < limit:
+        while not acquired and time.monotonic() < deadline:
             op = _read_resume_operation(rdir, args.run_id, request_id)
             if op:
                 return _resolve_existing_resume(rdir, args.run_id, request_id, op,
                                                 deadline, runs_root)
-            time.sleep(0.01)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.01, remaining))
             acquired = spawn_lock.acquire()
+        if not acquired and time.monotonic() >= deadline:
+            op = _read_resume_operation(rdir, args.run_id, request_id)
+            if op:
+                return _resolve_existing_resume(rdir, args.run_id, request_id, op,
+                                                deadline, runs_root)
+            raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
+                                      request_id=request_id, target_attempt=None)
     if not acquired:
+        if time.monotonic() >= deadline:
+            raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
+                                      request_id=request_id, target_attempt=None)
         raise sm.SessionError('another resume/start is already in progress / عملية بدء أخرى جارية', 12)
     control_requested = False
     try:
@@ -787,6 +830,9 @@ def cmd_resume(args):
             if op:
                 return _resolve_existing_resume(rdir, args.run_id, request_id, op,
                                                 deadline, runs_root)
+        if time.monotonic() >= deadline:
+            raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
+                                      request_id=request_id, target_attempt=None)
         writer_lock = sm.RunLock(os.path.join(rdir, 'writer.lock'))
         live = not writer_lock.acquire()
         # Probe only: release immediately so a spawned resume process can take ownership.
@@ -805,16 +851,20 @@ def cmd_resume(args):
             # No live writer owns the lock: a stale/interrupted/stopped attempt (including a
             # process that died while paused) is restarted in a fresh process from the
             # committed generation; status.json is never trusted as checkpoint authority.
+            if time.monotonic() >= deadline:
+                raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
+                                          request_id=request_id, target_attempt=None)
             previous_attempt = status.get('attempt_id')
             attempt_id = sm.new_attempt_id()
             if request_id:
                 sm.reserve_restart_request(
                     rdir, args.run_id, request_id, attempt_id,
-                    previous_attempt=previous_attempt)
+                    previous_attempt=previous_attempt, deadline=deadline)
             proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=True)
             outcome = sm.attempt_start_outcome(rdir, attempt_id, proc=proc, deadline=deadline)
             if request_id:
-                _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome, proc)
+                _settle_restart_from_outcome(
+                    rdir, request_id, attempt_id, outcome, proc, deadline=deadline)
             extra = {'resumed': True, 'command': 'resume'}
             if request_id:
                 extra.update({
@@ -848,7 +898,7 @@ def build_parser():
     # SFT-only options are accepted on pretrain too but rejected if used there.
     sp.add_argument('--base-dir', '--base_dir', dest='base_dir', default=None)
     sp.add_argument('--base-run', '--base_run', dest='base_run', default=None)
-    sp.add_argument('--timeout', type=float, default=120.0,
+    sp.add_argument('--timeout', type=_timeout_arg, default=120.0,
                     help='single bounded startup evidence deadline in seconds / مهلة إثبات البدء')
     sp.set_defaults(func=cmd_start)
 
@@ -874,7 +924,7 @@ def build_parser():
         _add_runs_root(sp)
         sp.add_argument('run_id')
         sp.add_argument('--request-id', '--request_id', dest='request_id', default=None)
-        sp.add_argument('--timeout', type=float, default=120.0)
+        sp.add_argument('--timeout', type=_timeout_arg, default=120.0)
         sp.set_defaults(func=cmd_control, control_command=command)
 
     sp = sub.add_parser('resume', help='resume a paused run in memory or restart a stopped/interrupted run '
@@ -882,7 +932,7 @@ def build_parser():
     _add_runs_root(sp)
     sp.add_argument('run_id')
     sp.add_argument('--request-id', '--request_id', dest='request_id', default=None)
-    sp.add_argument('--timeout', type=float, default=120.0)
+    sp.add_argument('--timeout', type=_timeout_arg, default=120.0)
     sp.set_defaults(func=cmd_resume)
 
     sp = sub.add_parser('result', help='retrieve the eventual outcome of a submitted request without '
@@ -890,7 +940,7 @@ def build_parser():
     _add_runs_root(sp)
     sp.add_argument('run_id')
     sp.add_argument('request_id')
-    sp.add_argument('--timeout', type=float, default=120.0)
+    sp.add_argument('--timeout', type=_timeout_arg, default=120.0)
     sp.set_defaults(func=cmd_result)
     return p
 
@@ -902,6 +952,8 @@ def main(argv=None):
         if args.func is cmd_control:
             return args.func(args, args.control_command)
         return args.func(args) or 0
+    except sm.AdmissionExpired as exc:
+        return _emit(exc.payload, exc.code)
     except sm.SessionError as exc:
         sm.safe_print('ERROR: ' + exc.msg)
         return exc.code

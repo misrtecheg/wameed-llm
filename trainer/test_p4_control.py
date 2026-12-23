@@ -566,6 +566,59 @@ class P4ControlTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(
             self.rdir, 'control', 'requests', 'restart-done.json')))
 
+    def test_control_lock_thread_and_process_deadline_bounds_admission(self):
+        sm.write_status(self.runs, self.rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': self.rid, 'stage': 'pretrain',
+            'state': 'running', 'attempt_id': self.att, 'published_completion': False})
+        holder_ready = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with sm._ControlLock(self.rdir):
+                holder_ready.set()
+                release.wait(15)
+
+        holder = threading.Thread(target=hold_lock)
+        holder.daemon = True
+        holder.start()
+        self.assertTrue(holder_ready.wait(10))
+        result = {}
+
+        def caller():
+            try:
+                result['req'] = sm.create_request(
+                    self.rdir, self.rid, 'save', self.att,
+                    request_id='thread-deadline', deadline=time.monotonic() + 0.15)
+            except Exception as exc:
+                result['exc'] = exc
+
+        waiter = threading.Thread(target=caller)
+        waiter.daemon = True
+        waiter.start()
+        waiter.join(timeout=1.5)
+        exited_within_deadline = not waiter.is_alive()
+        release.set()
+        holder.join(timeout=10)
+        waiter.join(timeout=10)
+        req_path = os.path.join(self.rdir, 'control', 'requests', 'thread-deadline.json')
+        self.assertTrue(exited_within_deadline,
+                        'create_request blocked past its deadline on a same-process thread lock')
+        self.assertFalse(os.path.exists(req_path))
+        self.assertIsNone(sm.read_ack(self.rdir, 'thread-deadline'))
+        expected = getattr(sm, 'AdmissionExpired', None)
+        self.assertIsNotNone(expected)
+        self.assertIsInstance(result.get('exc'), expected)
+        self.assertEqual(result['exc'].code, getattr(sm, 'ADMISSION_EXPIRED_EXIT', 14))
+        self.assertFalse(result['exc'].payload['admitted'])
+        self.assertFalse(result['exc'].payload['queued'])
+        self.assertNotIn('retrieve', result['exc'].payload)
+        # After the lock is released a fresh deadline admits normally.
+        req = sm.create_request(self.rdir, self.rid, 'save', self.att,
+                                request_id='thread-after', deadline=time.monotonic() + 2.0)
+        self.assertEqual(req['request_id'], 'thread-after')
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.rdir, 'control', 'requests', 'thread-after.json')))
+
     def test_paused_save_resume_stop_before_one_poll_stop_wins_all_orderings(self):
         for idx, order in enumerate(itertools.permutations(('save', 'resume', 'stop'))):
             runs = os.path.join(self.tmp, 'perm%d' % idx)

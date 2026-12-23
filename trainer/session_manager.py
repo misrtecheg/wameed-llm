@@ -39,6 +39,7 @@ ACTIVE_STATES = ('starting', 'running', 'stopping', 'paused')
 TERMINAL_STATES = ('completed', 'stopped', 'failed', 'interrupted')
 TERMINAL_ACK_STATUSES = ('applied', 'rejected', 'error')
 UNRESOLVED_EXIT = 13
+ADMISSION_EXPIRED_EXIT = 14
 # Control-channel retention and admission policy:
 # - At most MAX_OUTSTANDING_NONSTOP requests without a terminal acknowledgement are
 #   admitted; stop requests are always admissible so an operator can always stop.
@@ -58,6 +59,27 @@ class SessionError(RuntimeError):
         super().__init__(message)
         self.code = int(code)
         self.msg = message
+
+
+class AdmissionExpired(SessionError):
+    """The command deadline expired before durable admission; nothing was queued."""
+    def __init__(self, run_id=None, command=None, request_id=None, target_attempt=None,
+                 reason=None):
+        reason = reason or ('command deadline expired before admission; nothing was queued / '
+                            'انتهت مهلة الأمر قبل القبول ولم يُرتَّب أي طلب')
+        super().__init__(reason, ADMISSION_EXPIRED_EXIT)
+        self.payload = {
+            'schema': ACK_SCHEMA, 'run_id': run_id, 'command': command,
+            'request_id': request_id, 'target_attempt': target_attempt,
+            'attempt_id': target_attempt,
+            'status': 'expired_before_admission',
+            'admitted': False, 'queued': False, 'unresolved': False,
+            'reason': reason,
+        }
+
+
+class _ControlLockDeadline(RuntimeError):
+    """Internal signal that a caller-supplied deadline expired while acquiring the control lock."""
 
 
 def utc_now_iso():
@@ -432,16 +454,27 @@ def _thread_control_rlock(path):
 class _ControlLock:
     """Reentrant (same thread) + inter-process lock serialising control admission."""
 
-    def __init__(self, run_dir):
+    def __init__(self, run_dir, deadline=None):
         self.path = os.path.abspath(run_dir)
         self.file = os.path.join(run_layout(self.path)['control_dir'], 'control.lock')
         self.rlock = _thread_control_rlock(self.path)
+        self.deadline = deadline
         self.os_lock = None
         self.acquired_os = False
         self.acquired_thread = False
 
+    def _remaining(self):
+        return self.deadline - time.monotonic() if self.deadline is not None else None
+
     def __enter__(self):
-        self.rlock.acquire()
+        remaining = self._remaining()
+        if remaining is not None:
+            if remaining <= 0:
+                raise _ControlLockDeadline()
+            if not self.rlock.acquire(timeout=remaining):
+                raise _ControlLockDeadline()
+        else:
+            self.rlock.acquire()
         self.acquired_thread = True
         counts = getattr(_CONTROL_LOCAL, 'depths', None)
         if counts is None:
@@ -451,13 +484,32 @@ class _ControlLock:
         if depth == 0:
             os.makedirs(os.path.dirname(self.file), exist_ok=True)
             lock = RunLock(self.file)
-            deadline = time.monotonic() + 10.0
-            while not lock.acquire():
-                if time.monotonic() >= deadline:
+            limit = self.deadline if self.deadline is not None else time.monotonic() + 10.0
+            while True:
+                if self.deadline is not None and time.monotonic() >= limit:
                     self.rlock.release()
                     self.acquired_thread = False
-                    raise SessionError('control channel lock timed out / انتهت مهلة قفل التحكم', 12)
-                time.sleep(0.01)
+                    raise _ControlLockDeadline()
+                if lock.acquire():
+                    break
+                remaining = limit - time.monotonic()
+                if self.deadline is not None:
+                    if remaining <= 0:
+                        self.rlock.release()
+                        self.acquired_thread = False
+                        raise _ControlLockDeadline()
+                    time.sleep(min(0.01, remaining))
+                else:
+                    if remaining <= 0:
+                        self.rlock.release()
+                        self.acquired_thread = False
+                        raise SessionError('control channel lock timed out / انتهت مهلة قفل التحكم', 12)
+                    time.sleep(min(0.01, remaining))
+            if self.deadline is not None and time.monotonic() >= limit:
+                lock.release()
+                self.rlock.release()
+                self.acquired_thread = False
+                raise _ControlLockDeadline()
             self.os_lock = lock
             self.acquired_os = True
         counts[self.path] = depth + 1
@@ -554,13 +606,38 @@ def _outstanding_nonstop_locked(run_dir):
     return count
 
 
-def create_request(run_dir, run_id, command, target_attempt, request_id=None, extra=None):
+def _existing_admission(layout, req, command, run_id, target_attempt, req_id):
+    """Return an already-admitted matching request/replay, None, or raise a conflict."""
+    req_path = os.path.join(layout['requests_dir'], req_id + '.json')
+    if os.path.exists(req_path):
+        existing = read_json(req_path)
+        if isinstance(existing, dict) and existing.get('request_id') == req_id:
+            same = (existing.get('command') == command and existing.get('run_id') == run_id
+                    and existing.get('target_attempt') == target_attempt)
+            if same:
+                return existing
+            raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
+        raise SessionError('request id collision / تعارض معرف الطلب', 2)
+    existing_ack = read_json(os.path.join(layout['acks_dir'], req_id + '.json'))
+    if isinstance(existing_ack, dict):
+        same = (existing_ack.get('command') == command
+                and existing_ack.get('target_attempt') == target_attempt)
+        if not same:
+            raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
+        # A settled request without its request file must never replay its action.
+        replay = dict(req)
+        replay['requested_at'] = existing_ack.get('acknowledged_at') or req['requested_at']
+        replay['replayed_ack_status'] = existing_ack.get('status')
+        return replay
+    return None
+
+
+def create_request(run_dir, run_id, command, target_attempt, request_id=None, extra=None,
+                   deadline=None):
     if command not in COMMANDS:
         raise SessionError('unknown control command %r / أمر تحكم غير معروف' % (command,), 2)
     req_id = validate_request_id(request_id or uuid.uuid4().hex)
     layout = run_layout(run_dir)
-    requests = layout['requests_dir']
-    os.makedirs(requests, exist_ok=True)
     req = {
         'schema': REQUEST_SCHEMA, 'request_id': req_id, 'run_id': run_id,
         'command': command, 'target_attempt': target_attempt,
@@ -568,40 +645,42 @@ def create_request(run_dir, run_id, command, target_attempt, request_id=None, ex
     }
     if extra:
         req.update(extra)
-    path = os.path.join(requests, req_id + '.json')
-    with _ControlLock(run_dir):
-        if os.path.exists(path):
-            existing = read_json(path)
-            if isinstance(existing, dict) and existing.get('request_id') == req_id:
-                same = (existing.get('command') == command and existing.get('run_id') == run_id
-                        and existing.get('target_attempt') == target_attempt)
-                if same:
-                    return existing
-                raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
-            raise SessionError('request id collision / تعارض معرف الطلب', 2)
-        existing_ack = read_json(os.path.join(layout['acks_dir'], req_id + '.json'))
-        if isinstance(existing_ack, dict):
-            same = (existing_ack.get('command') == command
-                    and existing_ack.get('target_attempt') == target_attempt)
-            if not same:
-                raise SessionError('request id collision for another command/target / تعارض معرف الطلب', 2)
-            # A settled request without its request file must never replay its action.
-            replay = dict(req)
-            replay['requested_at'] = existing_ack.get('acknowledged_at') or req['requested_at']
-            replay['replayed_ack_status'] = existing_ack.get('status')
-            return replay
-        status = read_json(layout['status_json'])
-        if isinstance(status, dict) and status.get('state') in TERMINAL_STATES:
-            raise SessionError('run %s is %s; control requests are closed / التشغيل منتهٍ'
-                               % (run_id, status.get('state')), 2)
-        if command != 'stop' and _outstanding_nonstop_locked(run_dir) >= MAX_OUTSTANDING_NONSTOP:
-            raise SessionError(
-                'control admission limit reached (%d outstanding non-stop requests); '
-                'stop is always accepted / حد قناة التحكم ممتلئ والإيقاف مقبول دائمًا'
-                % MAX_OUTSTANDING_NONSTOP, 2)
-        atomic_write_json(path, req)
-        _prune_control_history_locked(run_dir)
-        return req
+    path = os.path.join(layout['requests_dir'], req_id + '.json')
+    if deadline is not None and time.monotonic() >= deadline:
+        existing = _existing_admission(layout, req, command, run_id, target_attempt, req_id)
+        if existing is not None:
+            return existing
+        raise AdmissionExpired(run_id=run_id, command=command, request_id=request_id,
+                               target_attempt=target_attempt)
+    try:
+        with _ControlLock(run_dir, deadline=deadline):
+            existing = _existing_admission(layout, req, command, run_id, target_attempt, req_id)
+            if existing is not None:
+                return existing
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AdmissionExpired(run_id=run_id, command=command, request_id=request_id,
+                                       target_attempt=target_attempt)
+            status = read_json(layout['status_json'])
+            if isinstance(status, dict) and status.get('state') in TERMINAL_STATES:
+                raise SessionError('run %s is %s; control requests are closed / التشغيل منتهٍ'
+                                   % (run_id, status.get('state')), 2)
+            if command != 'stop' and _outstanding_nonstop_locked(run_dir) >= MAX_OUTSTANDING_NONSTOP:
+                raise SessionError(
+                    'control admission limit reached (%d outstanding non-stop requests); '
+                    'stop is always accepted / حد قناة التحكم ممتلئ والإيقاف مقبول دائمًا'
+                    % MAX_OUTSTANDING_NONSTOP, 2)
+            os.makedirs(layout['requests_dir'], exist_ok=True)
+            atomic_write_json(path, req)
+            _prune_control_history_locked(run_dir)
+            return req
+    except _ControlLockDeadline:
+        # Another caller may have admitted the same request id while this caller waited;
+        # resolve that duplicate instead of claiming nothing was queued.
+        existing = _existing_admission(layout, req, command, run_id, target_attempt, req_id)
+        if existing is not None:
+            return existing
+        raise AdmissionExpired(run_id=run_id, command=command, request_id=request_id,
+                               target_attempt=target_attempt)
 
 
 def write_ack(run_dir, request_id, command, target_attempt, status, reason='', **fields):
@@ -620,7 +699,7 @@ def write_ack(run_dir, request_id, command, target_attempt, status, reason='', *
 
 
 def reserve_restart_request(run_dir, run_id, request_id, target_attempt,
-                            previous_attempt=None, extra=None):
+                            previous_attempt=None, extra=None, deadline=None):
     """Durably reserve a fresh restart operation for an explicit request id.
 
     The reservation binds the run, the resume command and the replacement attempt,
@@ -644,28 +723,38 @@ def reserve_restart_request(run_dir, run_id, request_id, target_attempt,
         req['previous_attempt'] = previous_attempt
     if extra:
         req.update(extra)
-    with _ControlLock(run_dir):
-        os.makedirs(layout['requests_dir'], exist_ok=True)
-        os.makedirs(layout['acks_dir'], exist_ok=True)
-        req_path = os.path.join(layout['requests_dir'], req_id + '.json')
-        ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
-        if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
-            raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا' % req_id, 2)
-        status = read_json(layout['status_json'])
-        if isinstance(status, dict) and status.get('state') == 'completed':
-            raise SessionError('run %s is already completed; resume is refused / التشغيل مكتمل'
-                               % run_id, 2)
-        ack = {
-            'schema': ACK_SCHEMA, 'request_id': req_id, 'run_id': run_id,
-            'command': 'resume', 'target_attempt': target_attempt,
-            'attempt_id': target_attempt, 'operation': RESTART_OPERATION,
-            'status': 'accepted', 'reason': '', 'ready': False, 'outcome': 'starting',
-            'acknowledged_at': utc_now_iso(),
-        }
-        atomic_write_json(req_path, req)
-        atomic_write_json(ack_path, ack)
-        _prune_control_history_locked(run_dir)
-        return req, ack
+    req_path = os.path.join(layout['requests_dir'], req_id + '.json')
+    ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
+    if deadline is not None and time.monotonic() >= deadline:
+        raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
+                               target_attempt=target_attempt)
+    try:
+        with _ControlLock(run_dir, deadline=deadline):
+            if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
+                raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا' % req_id, 2)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
+                                       target_attempt=target_attempt)
+            status = read_json(layout['status_json'])
+            if isinstance(status, dict) and status.get('state') == 'completed':
+                raise SessionError('run %s is already completed; resume is refused / التشغيل مكتمل'
+                                   % run_id, 2)
+            ack = {
+                'schema': ACK_SCHEMA, 'request_id': req_id, 'run_id': run_id,
+                'command': 'resume', 'target_attempt': target_attempt,
+                'attempt_id': target_attempt, 'operation': RESTART_OPERATION,
+                'status': 'accepted', 'reason': '', 'ready': False, 'outcome': 'starting',
+                'acknowledged_at': utc_now_iso(),
+            }
+            os.makedirs(layout['requests_dir'], exist_ok=True)
+            os.makedirs(layout['acks_dir'], exist_ok=True)
+            atomic_write_json(req_path, req)
+            atomic_write_json(ack_path, ack)
+            _prune_control_history_locked(run_dir)
+            return req, ack
+    except _ControlLockDeadline:
+        raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
+                               target_attempt=target_attempt)
 
 
 def settle_restart_request(run_dir, request_id, target_attempt, status, reason='', **fields):
@@ -674,41 +763,45 @@ def settle_restart_request(run_dir, request_id, target_attempt, status, reason='
     Only the original binding (target attempt) can settle a pending reservation, and a
     terminal acknowledgement is returned unchanged. / تسوية إعادة التشغيل مرة واحدة
     """
+    deadline = fields.pop('deadline', None)
     req_id = validate_request_id(request_id)
     if status not in TERMINAL_ACK_STATUSES:
         raise SessionError('restart settlement requires a terminal status / حالة تسوية غير نهائية', 2)
     layout = run_layout(run_dir)
-    with _ControlLock(run_dir):
-        ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
-        req_path = os.path.join(layout['requests_dir'], req_id + '.json')
-        existing = read_json(ack_path)
-        req = read_json(req_path)
-        if not isinstance(existing, dict) and not isinstance(req, dict):
-            return None
-        if isinstance(existing, dict):
-            if existing.get('status') in TERMINAL_ACK_STATUSES:
-                return existing
-            if existing.get('target_attempt') != target_attempt:
-                return existing
-        if isinstance(req, dict) and req.get('target_attempt') != target_attempt:
-            return existing if isinstance(existing, dict) else None
-        ack = {
-            'schema': ACK_SCHEMA, 'request_id': req_id, 'command': 'resume',
-            'target_attempt': target_attempt, 'attempt_id': target_attempt,
-            'operation': RESTART_OPERATION, 'status': status, 'reason': reason,
-            'acknowledged_at': utc_now_iso(),
-        }
-        if isinstance(req, dict) and req.get('run_id'):
-            ack['run_id'] = req['run_id']
-        if isinstance(existing, dict):
-            for key in ('run_id', 'requested_at'):
-                if key in existing and key not in ack:
-                    ack[key] = existing[key]
-        ack.update(fields)
-        os.makedirs(layout['acks_dir'], exist_ok=True)
-        atomic_write_json(ack_path, ack)
-        _prune_control_history_locked(run_dir)
-        return ack
+    try:
+        with _ControlLock(run_dir, deadline=deadline):
+            ack_path = os.path.join(layout['acks_dir'], req_id + '.json')
+            req_path = os.path.join(layout['requests_dir'], req_id + '.json')
+            existing = read_json(ack_path)
+            req = read_json(req_path)
+            if not isinstance(existing, dict) and not isinstance(req, dict):
+                return None
+            if isinstance(existing, dict):
+                if existing.get('status') in TERMINAL_ACK_STATUSES:
+                    return existing
+                if existing.get('target_attempt') != target_attempt:
+                    return existing
+            if isinstance(req, dict) and req.get('target_attempt') != target_attempt:
+                return existing if isinstance(existing, dict) else None
+            ack = {
+                'schema': ACK_SCHEMA, 'request_id': req_id, 'command': 'resume',
+                'target_attempt': target_attempt, 'attempt_id': target_attempt,
+                'operation': RESTART_OPERATION, 'status': status, 'reason': reason,
+                'acknowledged_at': utc_now_iso(),
+            }
+            if isinstance(req, dict) and req.get('run_id'):
+                ack['run_id'] = req['run_id']
+            if isinstance(existing, dict):
+                for key in ('run_id', 'requested_at'):
+                    if key in existing and key not in ack:
+                        ack[key] = existing[key]
+            ack.update(fields)
+            os.makedirs(layout['acks_dir'], exist_ok=True)
+            atomic_write_json(ack_path, ack)
+            _prune_control_history_locked(run_dir)
+            return ack
+    except _ControlLockDeadline:
+        return None
 
 
 def read_ack(run_dir, request_id):
@@ -777,7 +870,8 @@ def submit_command(runs_root, run_id, command, target_attempt=None, request_id=N
                         'reason': 'no acknowledgement yet / لم يصل إقرار بعد',
                         'request': existing_req}
             return ack
-    req = create_request(rdir, run_id, command, target_attempt, request_id=request_id)
+    req = create_request(rdir, run_id, command, target_attempt, request_id=request_id,
+                         deadline=deadline)
     ack = wait_for_ack(rdir, req['request_id'], timeout=timeout, deadline=deadline)
     if ack is None:
         return {'schema': ACK_SCHEMA, 'request_id': req['request_id'], 'command': command,
