@@ -31,9 +31,10 @@ from trainer.trainer_utils import (
 from trainer import session_manager as sm
 from trainer.validation import (
     check_validation_data, build_validation_dataset, evaluate_validation,
-    initial_validation_due, validation_due,
+    initial_validation_due, validation_due, is_safe_boundary,
 )
 from wameed.training.context import TrainingContext
+from wameed.training.optimization import accumulate_and_step, set_learning_rate
 from wameed.training.strategies.full_sft import FullSFTStrategy
 
 warnings.filterwarnings('ignore')
@@ -71,29 +72,18 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta,
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
-        for param_group in optimizer.param_groups:
-            param_group['lr'] = lr
+        set_learning_rate(optimizer, lr)
+        # One safe-boundary decision per batch for both optimization and later dispatch.
+        safe = is_safe_boundary(step, iters, args.accumulation_steps)
 
         with autocast_ctx:
             res = model(input_ids, labels=labels)
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
-        scaler.scale(loss).backward()
-
-        optimizer_attempt = False
-        update_applied = None
-        if step % args.accumulation_steps == 0 or step == iters:
-            optimizer_attempt = True
-            scale_before = scaler.get_scale() if scaler.is_enabled() else None
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad(set_to_none=True)
-            # A skipped scaler step (overflow) must never be counted as an applied update.
-            update_applied = True if scale_before is None else (scaler.get_scale() >= scale_before)
-            ctx.note_optimizer_attempt()
+        optimizer_attempt, update_applied = accumulate_and_step(
+            model, optimizer, scaler, loss, boundary=safe,
+            grad_clip=args.grad_clip, ctx=ctx)
 
         is_log = (step % args.log_interval == 0) or (step == iters)
         current_loss = None
@@ -110,7 +100,6 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta,
 
         # Save only at an accumulation-safe boundary; a save REQUESTED mid-accumulation is
         # coalesced to the next such boundary, and the final partial group is always kept.
-        safe = (step % args.accumulation_steps == 0) or (step == iters)
         if work_session is not None and safe:
             work_session.poll_requests()
         if work_session is not None:
