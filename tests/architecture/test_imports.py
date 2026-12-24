@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import os
+import sys
 import tempfile
 import unittest
 from collections import defaultdict
@@ -32,10 +33,24 @@ EXCLUDED_PARTS = {
     ".local",
     "node_modules",
     "site-packages",
+}
+# Generated build artifacts and local outputs are excluded only at the repository root,
+# so approved nested paths such as wameed/data/build and wameed/runtime/checkpoints
+# remain inside the scan.
+TOP_LEVEL_EXCLUDED_DIRS = {
+    "out",
+    "checkpoints",
+    "runs",
+    "pretrain-demo",
+    "logs",
     "build",
     "dist",
 }
-TOP_LEVEL_EXCLUDED_DIRS = {"out", "checkpoints", "runs", "pretrain-demo", "logs"}
+STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) | {
+    "__future__",
+    "builtins",
+}
+STDLIB_ONLY_COMPONENTS = {"storage", "config"}
 
 PROJECT_TOP_LEVEL = {"wameed", "trainer", "model", "dataset", "scripts", "tests", "eval_llm"}
 KNOWN_COMPONENTS = {
@@ -88,8 +103,40 @@ class ImportEdge:
 
 
 @dataclass(frozen=True)
+class ThirdPartyImport:
+    """A non-stdlib import that is neither a project nor a relative import."""
+
+    source: str
+    module: str
+    top_module: str
+    line: int
+    col: int
+    statement: str
+    form: str
+    alias: str | None
+
+    @property
+    def location(self) -> str:
+        return f"{self.source}:{self.line}:{self.col}"
+
+    @property
+    def target(self) -> str:
+        return self.module
+
+    @property
+    def target_module(self) -> str:
+        return self.top_module
+
+    def evidence(self) -> str:
+        return (
+            f"{self.location}: {self.statement!r} imports third-party module "
+            f"{self.top_module!r}"
+        )
+
+
+@dataclass(frozen=True)
 class Violation:
-    edge: ImportEdge
+    edge: ImportEdge | ThirdPartyImport
     reason: str
 
     def evidence(self) -> str:
@@ -120,10 +167,15 @@ class DynamicImport:
     col: int
     call: str
     target: str | None
+    classification: str
     limitation: str | None
 
     def evidence(self) -> str:
-        return self.limitation or f"dynamic import of {self.target!r} is not a project module"
+        if self.limitation:
+            return self.limitation
+        if self.classification == "stdlib":
+            return f"literal standard-library dynamic import of {self.target!r}"
+        return f"dynamic import of {self.target!r} is not a project module"
 
 
 @dataclass(frozen=True)
@@ -134,9 +186,11 @@ class Analysis:
     package_edges: tuple[ImportEdge, ...]
     entrypoint_edges: tuple[ImportEdge, ...]
     legacy_edges: tuple[ImportEdge, ...]
+    third_party_imports: tuple[ThirdPartyImport, ...]
     violations: tuple[Violation, ...]
     cycles: tuple[CycleEvidence, ...]
     dynamic_imports: tuple[DynamicImport, ...]
+    stdlib_dynamic_imports: tuple[DynamicImport, ...]
     limitations: tuple[str, ...]
     unresolved_imports: tuple[str, ...]
 
@@ -245,15 +299,41 @@ def _package_parts(rel: str) -> list[str]:
 def _import_records(
     root: Path,
     rel: str,
+    tree: ast.AST,
     source_text: str,
     index: dict[str, str],
     file_set: set[str],
-) -> tuple[list[ImportEdge], list[str]]:
-    tree = ast.parse(source_text, filename=rel)
+) -> tuple[list[ImportEdge], list[str], list[ThirdPartyImport]]:
     source_module = module_name_for(rel)
     is_package_init = Path(rel).name == "__init__.py"
     edges: list[ImportEdge] = []
     unresolved: list[str] = []
+    third_party: list[ThirdPartyImport] = []
+
+    def add_third_party(
+        node: ast.AST,
+        module: str,
+        *,
+        form: str,
+        alias: str | None,
+    ) -> None:
+        top = module.split(".")[0] if module else ""
+        if not top or top in PROJECT_TOP_LEVEL or top in STDLIB_MODULES:
+            return
+        line = getattr(node, "lineno", 1)
+        col = getattr(node, "col_offset", 0) + 1
+        third_party.append(
+            ThirdPartyImport(
+                source=rel,
+                module=module,
+                top_module=top,
+                line=line,
+                col=col,
+                statement=_statement_for(node, source_text),
+                form=form,
+                alias=alias,
+            )
+        )
 
     def add_edge(
         *,
@@ -364,6 +444,10 @@ def _import_records(
                     top = alias.name.split(".")[0]
                     if top in PROJECT_TOP_LEVEL:
                         note_unresolved(node, alias.name)
+                    else:
+                        add_third_party(
+                            node, alias.name, form="import", alias=alias.asname
+                        )
                     continue
                 target_rel, resolution = resolved
                 add_edge(
@@ -413,7 +497,13 @@ def _import_records(
                     base_resolution=resolution,
                     base_target=base_rel,
                 )
-    return edges, unresolved
+                if resolved is None and module:
+                    first = next((a for a in node.names if a.name != "*"), None)
+                    add_third_party(
+                        node, module, form="from",
+                        alias=first.asname if first is not None else None,
+                    )
+    return edges, unresolved, third_party
 
 
 def _call_name(func: ast.AST) -> str | None:
@@ -431,8 +521,7 @@ def _call_name(func: ast.AST) -> str | None:
     return None
 
 
-def _dynamic_imports(rel: str, source_text: str) -> list[DynamicImport]:
-    tree = ast.parse(source_text, filename=rel)
+def _dynamic_imports(rel: str, tree: ast.AST) -> list[DynamicImport]:
     found: list[DynamicImport] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -449,13 +538,19 @@ def _dynamic_imports(rel: str, source_text: str) -> list[DynamicImport]:
                 target = first.value
         limitation: str | None = None
         if target is None:
+            classification = "unresolved"
             limitation = "dynamic import with non-literal target cannot be checked statically"
         else:
             top = target.split(".")[0]
             if top in PROJECT_TOP_LEVEL:
+                classification = "project"
                 limitation = (
                     f"dynamic project import of {target!r} is not followed by static boundary checks"
                 )
+            elif top in STDLIB_MODULES:
+                classification = "stdlib"
+            else:
+                classification = "third_party"
         found.append(
             DynamicImport(
                 source=rel,
@@ -463,6 +558,7 @@ def _dynamic_imports(rel: str, source_text: str) -> list[DynamicImport]:
                 col=node.col_offset + 1,
                 call=name or "import_module",
                 target=target,
+                classification=classification,
                 limitation=limitation,
             )
         )
@@ -544,6 +640,14 @@ def _package_rule_reason(
         if source_subpackage in {"checkpoints", "loading"}:
             if _is_prefix(target_module, "wameed.runtime.sessions"):
                 return "runtime.checkpoints and runtime.loading must not import runtime.sessions"
+            if source_subpackage == "checkpoints" and _is_prefix(
+                target_module, "wameed.runtime.loading"
+            ):
+                return "runtime.checkpoints must not import runtime.loading"
+            if source_subpackage == "loading" and _is_prefix(
+                target_module, "wameed.runtime.checkpoints"
+            ):
+                return "runtime.loading must not import runtime.checkpoints"
             if target_component in {"config", "storage", "model", "tokenization", "runtime"}:
                 return None
             return "runtime may import only config, storage, model, tokenization and internal runtime modules"
@@ -602,6 +706,47 @@ def _package_rule_reason(
         return "export may import only config, storage, model, tokenization and runtime.loading"
 
     return f"no dependency rule for component {source_component!r}"
+
+
+def _stdlib_only_requirement(rel: str) -> str | None:
+    """Return the stdlib-only policy label for a project source path, if any."""
+    parts = _package_parts(rel)
+    if not parts or parts[0] != "wameed":
+        return None
+    if Path(rel).name == "__init__.py":
+        return "package initializer"
+    if len(parts) >= 2 and parts[1] in STDLIB_ONLY_COMPONENTS:
+        return parts[1]
+    if len(parts) >= 3 and parts[1] == "runtime" and parts[2] == "sessions":
+        return "runtime.sessions"
+    return None
+
+
+def _validate_third_party_imports(imports: Iterable[ThirdPartyImport]) -> list[Violation]:
+    violations: list[Violation] = []
+    for imp in imports:
+        requirement = _stdlib_only_requirement(imp.source)
+        if requirement is None:
+            continue
+        if requirement == "package initializer":
+            reason = (
+                "package initializer must stay lightweight: it may import only the standard "
+                f"library, never third-party module {imp.top_module!r}"
+            )
+        elif requirement == "runtime.sessions":
+            reason = (
+                "runtime.sessions must stay lightweight: it may import only the standard "
+                "library, config.paths and storage atomic/locks/integrity primitives, never "
+                f"third-party module {imp.top_module!r}"
+            )
+        else:
+            reason = (
+                f"{requirement} is a standard-library-only component: it may not import "
+                f"third-party module {imp.top_module!r}"
+            )
+        violations.append(Violation(imp, reason))
+    violations.sort(key=lambda v: (v.edge.source, v.edge.line, v.edge.col, v.edge.target))
+    return violations
 
 
 def _validate_package_edges(edges: Iterable[ImportEdge]) -> list[Violation]:
@@ -707,16 +852,22 @@ def analyze_project(root: Path | str = PROJECT_ROOT) -> Analysis:
 
     all_edges: list[ImportEdge] = []
     unresolved: list[str] = []
+    third_party: list[ThirdPartyImport] = []
     dynamic: list[DynamicImport] = []
     for rel in sources:
         source_text = (root_path / rel).read_text(encoding="utf-8")
-        edges, missing = _import_records(root_path, rel, source_text, index, file_set)
+        tree = ast.parse(source_text, filename=rel)
+        edges, missing, externals = _import_records(
+            root_path, rel, tree, source_text, index, file_set
+        )
         all_edges.extend(edges)
         unresolved.extend(missing)
-        dynamic.extend(_dynamic_imports(rel, source_text))
+        third_party.extend(externals)
+        dynamic.extend(_dynamic_imports(rel, tree))
 
     all_edges.sort(key=lambda e: (e.source, e.line, e.col, e.target, e.module_text))
     unresolved.sort()
+    third_party.sort(key=lambda i: (i.source, i.line, i.col, i.target, i.form))
     dynamic.sort(key=lambda d: (d.source, d.line, d.col, d.call))
 
     package_edges = tuple(e for e in all_edges if e.source.startswith("wameed/"))
@@ -726,7 +877,9 @@ def analyze_project(root: Path | str = PROJECT_ROOT) -> Analysis:
     legacy_edges = tuple(
         e for e in all_edges if not e.source.startswith("wameed/") and not e.target.startswith("wameed/")
     )
-    violations = tuple(_validate_package_edges(package_edges))
+    violations = list(_validate_package_edges(package_edges))
+    violations.extend(_validate_third_party_imports(third_party))
+    violations.sort(key=lambda v: (v.edge.source, v.edge.line, v.edge.col, v.edge.target))
     cycles = tuple(_find_cycles(all_edges))
     limitations = tuple(
         f"{d.source}:{d.line}:{d.col}: {d.limitation}"
@@ -740,9 +893,11 @@ def analyze_project(root: Path | str = PROJECT_ROOT) -> Analysis:
         package_edges=package_edges,
         entrypoint_edges=entrypoint_edges,
         legacy_edges=legacy_edges,
-        violations=violations,
+        third_party_imports=tuple(third_party),
+        violations=tuple(violations),
         cycles=cycles,
         dynamic_imports=tuple(dynamic),
+        stdlib_dynamic_imports=tuple(d for d in dynamic if d.classification == "stdlib"),
         limitations=limitations,
         unresolved_imports=tuple(unresolved),
     )
@@ -753,6 +908,14 @@ def _write_tree(root: Path, files: dict[str, str]) -> None:
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+
+
+def _analyze_fixture(files: dict[str, str]) -> Analysis:
+    """Write an isolated temporary fixture tree and analyze it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_tree(root, files)
+        return analyze_project(root)
 
 
 def _valid_package_files() -> dict[str, str]:
@@ -770,10 +933,13 @@ def _valid_package_files() -> dict[str, str]:
         "wameed/tokenization/prompts.py": "from wameed.config import paths\n",
         "wameed/data/__init__.py": "",
         "wameed/data/datasets.py": "from wameed.tokenization.prompts import *\n",
+        "wameed/data/build/__init__.py": "",
+        "wameed/data/build/pretrain.py": "from wameed.config import paths\n",
         "wameed/runtime/__init__.py": "",
         "wameed/runtime/sessions/__init__.py": "",
         "wameed/runtime/sessions/state.py": (
-            "from pathlib import Path\n"
+            "import os as operating_system\n"
+            "from pathlib import Path as StdPath\n"
             "from wameed.config.paths import Path as ProjectPath\n"
             "from wameed.storage.atomic import atomic_write\n"
             "from . import registry\n"
@@ -803,6 +969,16 @@ def _valid_package_files() -> dict[str, str]:
             "    from wameed.runtime.loading.model_loader import load_model as inner\n"
             "    return inner\n"
         ),
+        "wameed/training/strategies/__init__.py": "",
+        "wameed/training/strategies/base.py": "class TrainingStrategy:\n    pass\n",
+        "wameed/training/strategies/pretrain.py": (
+            "from wameed.data.datasets import *\n"
+            "from wameed.training.strategies.base import TrainingStrategy\n"
+        ),
+        "wameed/training/strategies/full_sft.py": (
+            "from wameed.tokenization.prompts import *\n"
+            "from wameed.training.strategies.base import TrainingStrategy\n"
+        ),
         "wameed/evaluation/__init__.py": "",
         "wameed/evaluation/inference.py": "from wameed.runtime.loading.model_loader import load_model\n",
         "wameed/serving/__init__.py": "",
@@ -817,6 +993,9 @@ def _valid_package_files() -> dict[str, str]:
         ),
         "scripts/tool.py": "from wameed.config.paths import Path as ProjectPath\n",
         "eval_llm.py": "from wameed.evaluation.inference import *\n",
+        "trainer/train_pretrain.py": (
+            "from wameed.training.strategies import pretrain as pretrain_strategy\n"
+        ),
     }
 
 
@@ -846,6 +1025,10 @@ class ImportBoundaryTests(unittest.TestCase):
         self.assertEqual([], list(result.limitations))
         self.assertEqual([], list(result.unresolved_imports))
         self.assertTrue(result.legacy_edges)
+        self.assertTrue(result.third_party_imports)
+        for item in result.third_party_imports:
+            self.assertNotIn(item.top_module, STDLIB_MODULES)
+            self.assertNotIn(item.top_module, PROJECT_TOP_LEVEL)
         known_legacy = [
             e
             for e in result.legacy_edges
@@ -879,268 +1062,581 @@ class ImportBoundaryTests(unittest.TestCase):
                     ".local/private.py": "x = 1\n",
                     "runs/child.py": "x = 1\n",
                     "__pycache__/cache.py": "x = 1\n",
+                    "build/generated.py": "x = 1\n",
+                    "dist/generated.py": "x = 1\n",
                 },
             )
             with self.assertRaises(EmptyScanError):
                 analyze_project(root)
 
     def test_valid_target_graph_and_allowed_cli_to_package_dependency(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(root, _valid_package_files())
-            result = analyze_project(root)
-            self.assertEqual([], [v.evidence() for v in result.violations])
-            self.assertEqual([], list(result.cycles))
-            self.assertEqual([], list(result.unresolved_imports))
-            self.assertTrue(result.package_edges)
-            self.assertTrue(all(e.target.startswith("wameed/") for e in result.package_edges))
-            cli_edges = [
-                e
+        result = _analyze_fixture(_valid_package_files())
+        self.assertEqual([], [v.evidence() for v in result.violations])
+        self.assertEqual([], list(result.cycles))
+        self.assertEqual([], list(result.unresolved_imports))
+        self.assertEqual((), result.third_party_imports)
+        self.assertTrue(result.package_edges)
+        self.assertTrue(all(e.target.startswith("wameed/") for e in result.package_edges))
+        # Approved nested paths remain inside the scan.
+        self.assertIn("wameed/data/build/pretrain.py", result.sources)
+        self.assertIn("wameed/runtime/checkpoints/writer.py", result.sources)
+        cli_edges = [
+            e
+            for e in result.entrypoint_edges
+            if e.source == "scripts/tool.py"
+            and e.target == "wameed/config/paths.py"
+            and e.line == 1
+        ]
+        self.assertTrue(cli_edges, "allowed CLI-to-package edge was not recorded")
+        self.assertTrue(
+            any(
+                e.source == "eval_llm.py"
+                and e.target == "wameed/evaluation/inference.py"
                 for e in result.entrypoint_edges
-                if e.source == "scripts/tool.py"
-                and e.target == "wameed/config/paths.py"
-                and e.line == 1
-            ]
-            self.assertTrue(cli_edges, "allowed CLI-to-package edge was not recorded")
-            self.assertTrue(
-                any(
-                    e.source == "eval_llm.py"
-                    and e.target == "wameed/evaluation/inference.py"
-                    for e in result.entrypoint_edges
-                )
             )
-            # Function-nested import resolved with its own line evidence.
-            nested = [
-                e
-                for e in result.package_edges
-                if e.source == "wameed/training/engine.py"
-                and e.target == "wameed/runtime/loading/model_loader.py"
-                and e.line == 8
-            ]
-            self.assertTrue(nested, "nested function import was not resolved")
-            # Lightweight sessions dependencies are allowed; package init files are empty.
-            sessions_targets = {
-                e.target for e in result.package_edges if e.source == "wameed/runtime/sessions/state.py"
+        )
+        legacy_wrapper_edges = [
+            e
+            for e in result.entrypoint_edges
+            if e.source == "trainer/train_pretrain.py"
+            and e.target == "wameed/training/strategies/pretrain.py"
+        ]
+        self.assertTrue(
+            legacy_wrapper_edges,
+            "legacy wrapper-to-package edge was not recorded",
+        )
+        # Function-nested import resolved with its own line evidence.
+        nested = [
+            e
+            for e in result.package_edges
+            if e.source == "wameed/training/engine.py"
+            and e.target == "wameed/runtime/loading/model_loader.py"
+            and e.line == 8
+        ]
+        self.assertTrue(nested, "nested function import was not resolved")
+        # Valid training strategies are positive coverage too.
+        strategy_edges = {
+            (e.source, e.target)
+            for e in result.package_edges
+            if e.source.startswith("wameed/training/strategies/")
+        }
+        self.assertIn(
+            ("wameed/training/strategies/pretrain.py",
+             "wameed/training/strategies/base.py"),
+            strategy_edges,
+        )
+        self.assertIn(
+            ("wameed/training/strategies/full_sft.py",
+             "wameed/training/strategies/base.py"),
+            strategy_edges,
+        )
+        # Lightweight sessions dependencies are allowed; package init files are empty.
+        sessions_targets = {
+            e.target for e in result.package_edges if e.source == "wameed/runtime/sessions/state.py"
+        }
+        self.assertIn("wameed/config/paths.py", sessions_targets)
+        self.assertIn("wameed/storage/atomic.py", sessions_targets)
+        self.assertIn("wameed/runtime/sessions/registry.py", sessions_targets)
+
+    def test_scans_nested_data_build_and_reports_forbidden_legacy_import(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/config/__init__.py": "",
+                "wameed/config/paths.py": "",
+                "wameed/data/__init__.py": "",
+                "wameed/data/build/__init__.py": "",
+                "wameed/data/build/pretrain.py": (
+                    "from trainer.legacy import thing\n"
+                    "VALUE = thing\n"
+                ),
+                "wameed/runtime/__init__.py": "",
+                "wameed/runtime/checkpoints/__init__.py": "",
+                "wameed/runtime/checkpoints/writer.py": (
+                    "from wameed.config import paths\n"
+                ),
+                "trainer/legacy.py": "thing = 1\n",
+                "build/generated.py": "GENERATED = True\n",
+                "dist/generated.py": "GENERATED = True\n",
             }
-            self.assertIn("wameed/config/paths.py", sessions_targets)
-            self.assertIn("wameed/storage/atomic.py", sessions_targets)
-            self.assertIn("wameed/runtime/sessions/registry.py", sessions_targets)
+        )
+        self.assertIn("wameed/data/build/pretrain.py", result.sources)
+        self.assertIn("wameed/runtime/checkpoints/writer.py", result.sources)
+        self.assertNotIn("build/generated.py", result.sources)
+        self.assertNotIn("dist/generated.py", result.sources)
+        self.assertEqual(1, len(result.violations), [v.evidence() for v in result.violations])
+        violation = result.violations[0]
+        self.assertEqual("wameed/data/build/pretrain.py", violation.edge.source)
+        self.assertEqual("trainer/legacy.py", violation.edge.target)
+        self.assertEqual("trainer.legacy", violation.edge.target_module)
+        self.assertEqual(1, violation.edge.line)
+        self.assertIn("must not import CLI scripts, legacy wrappers", violation.reason)
+        evidence = violation.evidence()
+        self.assertIn("wameed/data/build/pretrain.py:1", evidence)
+        self.assertIn("trainer/legacy.py", evidence)
+        self.assertEqual([], list(result.cycles))
+        self.assertTrue(
+            any(
+                e.source == "wameed/runtime/checkpoints/writer.py"
+                and e.target == "wameed/config/paths.py"
+                for e in result.package_edges
+            ),
+            "nested runtime/checkpoints edge was not scanned",
+        )
 
     def test_detects_direct_reverse_import_nested_in_function(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/storage/__init__.py": "",
+                "wameed/storage/atomic.py": (
+                    "def write():\n"
+                    "    from wameed.training.engine import TrainingEngine\n"
+                    "    return TrainingEngine\n"
+                ),
+                "wameed/training/__init__.py": "",
+                "wameed/training/engine.py": "class TrainingEngine:\n    pass\n",
+            }
+        )
+        self.assertEqual(1, len(result.violations))
+        violation = result.violations[0]
+        self.assertEqual("wameed/storage/atomic.py", violation.edge.source)
+        self.assertEqual("wameed/training/engine.py", violation.edge.target)
+        self.assertEqual("wameed.training.engine", violation.edge.target_module)
+        self.assertEqual(2, violation.edge.line)
+        self.assertIn("from wameed.training.engine import TrainingEngine", violation.edge.statement)
+        self.assertIn("wameed/storage/atomic.py:2", violation.evidence())
+        self.assertIn("wameed/training/engine.py", violation.evidence())
+        self.assertIn("lower-leaf", violation.reason)
+        self.assertEqual([], list(result.cycles))
+
+    def test_detects_relative_reverse_import(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/model/__init__.py": "",
+                "wameed/model/layers.py": (
+                    "from ..training.engine import TrainingEngine\n"
+                    "class Layer:\n    pass\n"
+                ),
+                "wameed/training/__init__.py": "",
+                "wameed/training/engine.py": "class TrainingEngine:\n    pass\n",
+            }
+        )
+        self.assertEqual(1, len(result.violations))
+        violation = result.violations[0]
+        self.assertTrue(violation.edge.relative)
+        self.assertEqual("relative", violation.edge.resolution)
+        self.assertEqual("wameed/model/layers.py", violation.edge.source)
+        self.assertEqual("wameed/training/engine.py", violation.edge.target)
+        self.assertEqual("wameed.training.engine", violation.edge.target_module)
+        self.assertIn("..training.engine", violation.edge.statement)
+        self.assertIn("wameed/model/layers.py:1", violation.evidence())
+        self.assertIn("wameed/training/engine.py", violation.evidence())
+        self.assertIn("model must stay independent", violation.reason)
+
+    def test_detects_forbidden_model_dependency(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/model/__init__.py": "",
+                "wameed/model/layers.py": (
+                    "from wameed.runtime.sessions.state import SessionState\n"
+                    "class Layer:\n    pass\n"
+                ),
+                "wameed/runtime/__init__.py": "",
+                "wameed/runtime/sessions/__init__.py": "",
+                "wameed/runtime/sessions/state.py": "class SessionState:\n    pass\n",
+            }
+        )
+        self.assertEqual(1, len(result.violations))
+        violation = result.violations[0]
+        self.assertEqual("wameed/model/layers.py", violation.edge.source)
+        self.assertEqual("wameed/runtime/sessions/state.py", violation.edge.target)
+        self.assertIn("model must stay independent", violation.reason)
+        self.assertIn("wameed/model/layers.py:1", violation.evidence())
+        self.assertIn("wameed/runtime/sessions/state.py", violation.evidence())
+
+    def test_detects_cycle_with_file_location_and_dependency_evidence(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/model/__init__.py": "",
+                "wameed/model/cycle_a.py": (
+                    "from .cycle_b import B\n"
+                    "class A:\n    pass\n"
+                ),
+                "wameed/model/cycle_b.py": (
+                    "from .cycle_a import A\n"
+                    "class B:\n    pass\n"
+                ),
+            }
+        )
+        self.assertEqual([], list(result.violations))
+        self.assertEqual(1, len(result.cycles))
+        cycle = result.cycles[0]
+        self.assertIn("wameed/model/cycle_a.py", cycle.files)
+        self.assertIn("wameed/model/cycle_b.py", cycle.files)
+        evidence = cycle.evidence()
+        self.assertIn("wameed/model/cycle_a.py:1", evidence)
+        self.assertIn("wameed/model/cycle_b.py:1", evidence)
+        self.assertIn("cycle_a", evidence)
+        self.assertIn("cycle_b", evidence)
+
+    def test_detects_lightweight_session_and_initializer_violations(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/model/__init__.py": "",
+                "wameed/model/layers.py": "class Layer:\n    pass\n",
+                "wameed/runtime/__init__.py": "from wameed.model.layers import Layer\n",
+                "wameed/runtime/sessions/__init__.py": "",
+                "wameed/runtime/sessions/state.py": (
+                    "from wameed.model.layers import Layer\n"
+                    "import torch\n"
+                    "class SessionState:\n    pass\n"
+                ),
+            }
+        )
+        self.assertEqual(
+            3, len(result.violations), [v.evidence() for v in result.violations]
+        )
+        init_violations = [
+            v
+            for v in result.violations
+            if v.edge.source == "wameed/runtime/__init__.py"
+        ]
+        self.assertEqual(1, len(init_violations))
+        init_violation = init_violations[0]
+        self.assertIn("initializer must stay lightweight", init_violation.reason)
+        self.assertIn("wameed/runtime/__init__.py:1", init_violation.evidence())
+        session_violations = [
+            v
+            for v in result.violations
+            if v.edge.source == "wameed/runtime/sessions/state.py"
+        ]
+        self.assertEqual(2, len(session_violations))
+        by_target = {v.edge.target: v for v in session_violations}
+        self.assertEqual({"wameed/model/layers.py", "torch"}, set(by_target))
+        project_violation = by_target["wameed/model/layers.py"]
+        self.assertIn(
+            "runtime.sessions must stay lightweight", project_violation.reason
+        )
+        self.assertEqual(1, project_violation.edge.line)
+        self.assertIn(
+            "wameed/runtime/sessions/state.py:1", project_violation.evidence()
+        )
+        torch_violation = by_target["torch"]
+        self.assertIn("runtime.sessions must stay lightweight", torch_violation.reason)
+        self.assertIn("third-party module 'torch'", torch_violation.reason)
+        self.assertEqual(2, torch_violation.edge.line)
+        self.assertEqual("import", torch_violation.edge.form)
+        self.assertIn("wameed/runtime/sessions/state.py:2", torch_violation.evidence())
+
+    def test_isolated_sessions_module_with_only_torch_is_rejected(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/runtime/__init__.py": "",
+                "wameed/runtime/sessions/__init__.py": "",
+                "wameed/runtime/sessions/state.py": "import torch\n",
+            }
+        )
+        self.assertEqual(
+            1, len(result.violations), [v.evidence() for v in result.violations]
+        )
+        violation = result.violations[0]
+        self.assertEqual("wameed/runtime/sessions/state.py", violation.edge.source)
+        self.assertEqual("torch", violation.edge.target)
+        self.assertEqual("torch", violation.edge.target_module)
+        self.assertEqual("import", violation.edge.form)
+        self.assertIsNone(violation.edge.alias)
+        self.assertEqual(1, violation.edge.line)
+        self.assertIn("runtime.sessions must stay lightweight", violation.reason)
+        self.assertIn("third-party module 'torch'", violation.reason)
+        self.assertIn("wameed/runtime/sessions/state.py:1", violation.evidence())
+        self.assertEqual([], list(result.cycles))
+
+    def test_rejects_third_party_imports_in_stdlib_only_components(self) -> None:
+        cases = (
+            (
+                "storage dotted import alias",
                 {
                     "wameed/__init__.py": "",
                     "wameed/storage/__init__.py": "",
-                    "wameed/storage/atomic.py": (
-                        "def write():\n"
-                        "    from wameed.training.engine import TrainingEngine\n"
-                        "    return TrainingEngine\n"
-                    ),
-                    "wameed/training/__init__.py": "",
-                    "wameed/training/engine.py": "class TrainingEngine:\n    pass\n",
+                    "wameed/storage/atomic.py": "import numpy.linalg as la\n",
                 },
-            )
-            result = analyze_project(root)
-            self.assertEqual(1, len(result.violations))
-            violation = result.violations[0]
-            self.assertEqual("wameed/storage/atomic.py", violation.edge.source)
-            self.assertEqual("wameed/training/engine.py", violation.edge.target)
-            self.assertEqual("wameed.training.engine", violation.edge.target_module)
-            self.assertEqual(2, violation.edge.line)
-            self.assertIn("from wameed.training.engine import TrainingEngine", violation.edge.statement)
-            self.assertIn("wameed/storage/atomic.py:2", violation.evidence())
-            self.assertIn("wameed/training/engine.py", violation.evidence())
-            self.assertIn("lower-leaf", violation.reason)
-            self.assertEqual([], list(result.cycles))
-
-    def test_detects_relative_reverse_import(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
-                {
-                    "wameed/__init__.py": "",
-                    "wameed/model/__init__.py": "",
-                    "wameed/model/layers.py": (
-                        "from ..training.engine import TrainingEngine\n"
-                        "class Layer:\n    pass\n"
-                    ),
-                    "wameed/training/__init__.py": "",
-                    "wameed/training/engine.py": "class TrainingEngine:\n    pass\n",
-                },
-            )
-            result = analyze_project(root)
-            self.assertEqual(1, len(result.violations))
-            violation = result.violations[0]
-            self.assertTrue(violation.edge.relative)
-            self.assertEqual("relative", violation.edge.resolution)
-            self.assertEqual("wameed/model/layers.py", violation.edge.source)
-            self.assertEqual("wameed/training/engine.py", violation.edge.target)
-            self.assertEqual("wameed.training.engine", violation.edge.target_module)
-            self.assertIn("..training.engine", violation.edge.statement)
-            self.assertIn("wameed/model/layers.py:1", violation.evidence())
-            self.assertIn("wameed/training/engine.py", violation.evidence())
-            self.assertIn("model must stay independent", violation.reason)
-
-    def test_detects_forbidden_model_dependency(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
-                {
-                    "wameed/__init__.py": "",
-                    "wameed/model/__init__.py": "",
-                    "wameed/model/layers.py": (
-                        "from wameed.runtime.sessions.state import SessionState\n"
-                        "class Layer:\n    pass\n"
-                    ),
-                    "wameed/runtime/__init__.py": "",
-                    "wameed/runtime/sessions/__init__.py": "",
-                    "wameed/runtime/sessions/state.py": "class SessionState:\n    pass\n",
-                },
-            )
-            result = analyze_project(root)
-            self.assertEqual(1, len(result.violations))
-            violation = result.violations[0]
-            self.assertEqual("wameed/model/layers.py", violation.edge.source)
-            self.assertEqual("wameed/runtime/sessions/state.py", violation.edge.target)
-            self.assertIn("model must stay independent", violation.reason)
-            self.assertIn("wameed/model/layers.py:1", violation.evidence())
-            self.assertIn("wameed/runtime/sessions/state.py", violation.evidence())
-
-    def test_detects_cycle_with_file_location_and_dependency_evidence(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
-                {
-                    "wameed/__init__.py": "",
-                    "wameed/model/__init__.py": "",
-                    "wameed/model/cycle_a.py": (
-                        "from .cycle_b import B\n"
-                        "class A:\n    pass\n"
-                    ),
-                    "wameed/model/cycle_b.py": (
-                        "from .cycle_a import A\n"
-                        "class B:\n    pass\n"
-                    ),
-                },
-            )
-            result = analyze_project(root)
-            self.assertEqual([], list(result.violations))
-            self.assertEqual(1, len(result.cycles))
-            cycle = result.cycles[0]
-            self.assertIn("wameed/model/cycle_a.py", cycle.files)
-            self.assertIn("wameed/model/cycle_b.py", cycle.files)
-            evidence = cycle.evidence()
-            self.assertIn("wameed/model/cycle_a.py:1", evidence)
-            self.assertIn("wameed/model/cycle_b.py:1", evidence)
-            self.assertIn("cycle_a", evidence)
-            self.assertIn("cycle_b", evidence)
-
-    def test_detects_lightweight_session_and_initializer_violations(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
-                {
-                    "wameed/__init__.py": "",
-                    "wameed/model/__init__.py": "",
-                    "wameed/model/layers.py": "class Layer:\n    pass\n",
-                    "wameed/runtime/__init__.py": "from wameed.model.layers import Layer\n",
-                    "wameed/runtime/sessions/__init__.py": "",
-                    "wameed/runtime/sessions/state.py": (
-                        "from wameed.model.layers import Layer\n"
-                        "import torch\n"
-                        "class SessionState:\n    pass\n"
-                    ),
-                },
-            )
-            result = analyze_project(root)
-            self.assertEqual(2, len(result.violations))
-            by_source = {v.edge.source: v for v in result.violations}
-            init_violation = by_source["wameed/runtime/__init__.py"]
-            self.assertIn("initializer must stay lightweight", init_violation.reason)
-            self.assertIn("wameed/runtime/__init__.py:1", init_violation.evidence())
-            session_violation = by_source["wameed/runtime/sessions/state.py"]
-            self.assertIn("runtime.sessions must stay lightweight", session_violation.reason)
-            self.assertEqual("wameed/model/layers.py", session_violation.edge.target)
-            self.assertIn("wameed/runtime/sessions/state.py:1", session_violation.evidence())
-
-    def test_package_cannot_import_cli_or_legacy_wrappers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
-                {
-                    "wameed/__init__.py": "",
-                    "wameed/evaluation/__init__.py": "",
-                    "wameed/evaluation/inference.py": (
-                        "from scripts.tool import run\n"
-                        "from trainer.legacy import thing\n"
-                    ),
-                    "scripts/tool.py": "def run():\n    pass\n",
-                    "trainer/legacy.py": "thing = 1\n",
-                },
-            )
-            result = analyze_project(root)
-            self.assertEqual(2, len(result.violations))
-            targets = {v.edge.target for v in result.violations}
-            self.assertEqual({"scripts/tool.py", "trainer/legacy.py"}, targets)
-            for violation in result.violations:
-                self.assertIn("must not import CLI scripts, legacy wrappers", violation.reason)
-                self.assertIn("wameed/evaluation/inference.py:", violation.evidence())
-            # Legacy code outside the package is still tracked separately, not as package edges.
-            wrapper_edges = [
-                e for e in result.legacy_edges if e.source == "trainer/legacy.py"
-            ]
-            self.assertEqual([], wrapper_edges)
-
-    def test_reports_dynamic_import_limitations(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _write_tree(
-                root,
+                "wameed/storage/atomic.py",
+                "numpy.linalg",
+                "numpy",
+                "import",
+                "la",
+                "storage is a standard-library-only component",
+            ),
+            (
+                "config from-import alias",
                 {
                     "wameed/__init__.py": "",
                     "wameed/config/__init__.py": "",
-                    "wameed/config/paths.py": (
-                        "import importlib\n"
-                        "h = __import__('hashlib')\n"
-                        "p = importlib.import_module('wameed.config.paths')\n"
-                    ),
-                    "wameed/model/__init__.py": "",
-                    "wameed/model/layers.py": "class Layer:\n    pass\n",
+                    "wameed/config/paths.py": "from yaml import safe_load as load\n",
+                },
+                "wameed/config/paths.py",
+                "yaml",
+                "yaml",
+                "from",
+                "load",
+                "config is a standard-library-only component",
+            ),
+            (
+                "package initializer from-import alias",
+                {
+                    "wameed/__init__.py": "",
                     "wameed/data/__init__.py": "",
-                    "wameed/data/builder.py": (
-                        "import importlib\n"
-                        "def load(name):\n"
-                        "    return importlib.import_module('wameed.model.layers')\n"
-                        "def load_any(name):\n"
-                        "    return __import__(name)\n"
+                    "wameed/data/build/__init__.py": (
+                        "from transformers import AutoModel as Model\n"
                     ),
                 },
+                "wameed/data/build/__init__.py",
+                "transformers",
+                "transformers",
+                "from",
+                "Model",
+                "initializer must stay lightweight",
+            ),
+        )
+        for (
+            name,
+            files,
+            source,
+            module,
+            top_module,
+            form,
+            alias,
+            reason_fragment,
+        ) in cases:
+            with self.subTest(case=name):
+                result = _analyze_fixture(files)
+                self.assertEqual(
+                    1,
+                    len(result.violations),
+                    [v.evidence() for v in result.violations],
+                )
+                violation = result.violations[0]
+                self.assertEqual(source, violation.edge.source)
+                self.assertEqual(module, violation.edge.target)
+                self.assertEqual(top_module, violation.edge.target_module)
+                self.assertEqual(form, violation.edge.form)
+                self.assertEqual(alias, violation.edge.alias)
+                self.assertEqual(1, violation.edge.line)
+                self.assertIn(reason_fragment, violation.reason)
+                self.assertIn(f"third-party module {top_module!r}", violation.reason)
+                self.assertIn(f"{source}:1", violation.evidence())
+                self.assertEqual([], list(result.cycles))
+
+    def test_valid_lightweight_module_allows_stdlib_aliases_and_permitted_edges(
+        self,
+    ) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/config/__init__.py": "",
+                "wameed/config/paths.py": (
+                    "import os as operating_system\n"
+                    "from pathlib import Path as StdPath\n"
+                ),
+                "wameed/storage/__init__.py": "",
+                "wameed/storage/atomic.py": (
+                    "import json as json_module\n"
+                    "from hashlib import sha256 as digest\n"
+                ),
+                "wameed/storage/locks.py": "",
+                "wameed/storage/integrity.py": "",
+                "wameed/runtime/__init__.py": "",
+                "wameed/runtime/sessions/__init__.py": "",
+                "wameed/runtime/sessions/state.py": (
+                    "import os as operating_system\n"
+                    "from pathlib import Path as StdPath\n"
+                    "from hashlib import sha256 as digest\n"
+                    "from wameed.config.paths import Path as ProjectPath\n"
+                    "from wameed.storage.atomic import atomic_write\n"
+                    "from wameed.storage.locks import Lock\n"
+                    "from wameed.storage.integrity import verify\n"
+                    "from . import registry\n"
+                ),
+                "wameed/runtime/sessions/registry.py": "REGISTRY = {}\n",
+                "wameed/model/__init__.py": "",
+                "wameed/model/layers.py": "import torch\n\nclass Layer:\n    pass\n",
+            }
+        )
+        self.assertEqual([], [v.evidence() for v in result.violations])
+        self.assertEqual([], list(result.cycles))
+        session_targets = {
+            e.target
+            for e in result.package_edges
+            if e.source == "wameed/runtime/sessions/state.py"
+        }
+        self.assertEqual(
+            {
+                "wameed/config/paths.py",
+                "wameed/storage/atomic.py",
+                "wameed/storage/locks.py",
+                "wameed/storage/integrity.py",
+                "wameed/runtime/sessions/registry.py",
+            },
+            session_targets,
+        )
+        # Third-party imports are tracked only where policy allows them.
+        self.assertEqual(
+            {"wameed/model/layers.py"},
+            {item.source for item in result.third_party_imports},
+        )
+        model_imports = [
+            item
+            for item in result.third_party_imports
+            if item.source == "wameed/model/layers.py"
+        ]
+        self.assertEqual(1, len(model_imports))
+        self.assertEqual("torch", model_imports[0].top_module)
+
+    def test_runtime_loading_and_checkpoints_cannot_import_each_other(self) -> None:
+        cases = (
+            ("loading_imports_checkpoints", "loading", "checkpoints"),
+            ("checkpoints_imports_loading", "checkpoints", "loading"),
+        )
+        for name, source_subpackage, target_subpackage in cases:
+            with self.subTest(case=name):
+                source = f"wameed/runtime/{source_subpackage}/"
+                target = f"wameed/runtime/{target_subpackage}/"
+                result = _analyze_fixture(
+                    {
+                        "wameed/__init__.py": "",
+                        "wameed/runtime/__init__.py": "",
+                        f"{source}__init__.py": "",
+                        f"{target}__init__.py": "",
+                        f"{source}bridge.py": (
+                            f"import wameed.runtime.{target_subpackage} as target\n"
+                        ),
+                    }
+                )
+                self.assertEqual(
+                    1,
+                    len(result.violations),
+                    [v.evidence() for v in result.violations],
+                )
+                violation = result.violations[0]
+                self.assertEqual(f"{source}bridge.py", violation.edge.source)
+                self.assertEqual(f"{target}__init__.py", violation.edge.target)
+                self.assertEqual(
+                    f"wameed.runtime.{target_subpackage}",
+                    violation.edge.target_module,
+                )
+                self.assertEqual(1, violation.edge.line)
+                self.assertIn("must not import", violation.reason)
+                self.assertIn(f"runtime.{source_subpackage}", violation.reason)
+                self.assertIn(f"runtime.{target_subpackage}", violation.reason)
+                self.assertEqual([], list(result.cycles))
+
+    def test_package_cannot_import_cli_or_legacy_wrappers(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/evaluation/__init__.py": "",
+                "wameed/evaluation/inference.py": (
+                    "from scripts.tool import run\n"
+                    "from trainer.legacy import thing\n"
+                ),
+                "scripts/tool.py": "def run():\n    pass\n",
+                "trainer/legacy.py": "thing = 1\n",
+            }
+        )
+        self.assertEqual(2, len(result.violations))
+        targets = {v.edge.target for v in result.violations}
+        self.assertEqual({"scripts/tool.py", "trainer/legacy.py"}, targets)
+        for violation in result.violations:
+            self.assertIn("must not import CLI scripts, legacy wrappers", violation.reason)
+            self.assertIn("wameed/evaluation/inference.py:", violation.evidence())
+        # Legacy code outside the package is still tracked separately, not as package edges.
+        wrapper_edges = [
+            e for e in result.legacy_edges if e.source == "trainer/legacy.py"
+        ]
+        self.assertEqual([], wrapper_edges)
+
+    def test_reports_dynamic_import_limitations(self) -> None:
+        result = _analyze_fixture(
+            {
+                "wameed/__init__.py": "",
+                "wameed/config/__init__.py": "",
+                "wameed/config/paths.py": (
+                    "import importlib\n"
+                    "h = __import__('hashlib')\n"
+                    "p = importlib.import_module('wameed.config.paths')\n"
+                    "j = importlib.import_module('json')\n"
+                    "t = importlib.import_module('yaml')\n"
+                ),
+                "wameed/model/__init__.py": "",
+                "wameed/model/layers.py": "class Layer:\n    pass\n",
+                "wameed/data/__init__.py": "",
+                "wameed/data/builder.py": (
+                    "import importlib\n"
+                    "def load(name):\n"
+                    "    return importlib.import_module('wameed.model.layers')\n"
+                    "def load_any(name):\n"
+                    "    return __import__(name)\n"
+                ),
+            }
+        )
+        self.assertEqual([], list(result.violations))
+        self.assertEqual(3, len(result.limitations), "\n".join(result.limitations))
+        expected_prefixes = (
+            "wameed/config/paths.py:3:",
+            "wameed/data/builder.py:3:",
+            "wameed/data/builder.py:5:",
+        )
+        for prefix, limitation in zip(expected_prefixes, result.limitations):
+            self.assertTrue(
+                limitation.startswith(prefix),
+                f"{limitation!r} does not start with {prefix!r}",
             )
-            result = analyze_project(root)
-            self.assertEqual([], list(result.violations))
-            self.assertGreaterEqual(len(result.limitations), 3)
-            joined = "\n".join(result.limitations)
-            self.assertIn("wameed/config/paths.py:3", joined)
-            self.assertIn("wameed.model.layers", joined)
-            self.assertIn("wameed/data/builder.py:3", joined)
-            self.assertIn("wameed/data/builder.py:5", joined)
-            self.assertIn("non-literal", joined)
-            dynamic_by_source: dict[str, list[DynamicImport]] = defaultdict(list)
-            for item in result.dynamic_imports:
-                dynamic_by_source[item.source].append(item)
-            hashlib_items = [
-                d for d in dynamic_by_source["wameed/config/paths.py"] if d.target == "hashlib"
-            ]
-            self.assertEqual(1, len(hashlib_items))
-            self.assertIsNone(hashlib_items[0].limitation)
+        joined = "\n".join(result.limitations)
+        self.assertIn("wameed.model.layers", joined)
+        self.assertIn("non-literal", joined)
+        self.assertNotIn("hashlib", joined)
+        self.assertNotIn("import_module('json')", joined)
+        self.assertNotIn("import_module('yaml')", joined)
+
+        self.assertEqual(
+            ["hashlib", "json"],
+            [item.target for item in result.stdlib_dynamic_imports],
+        )
+        for item in result.stdlib_dynamic_imports:
+            self.assertEqual("stdlib", item.classification)
+            self.assertIsNone(item.limitation)
+            self.assertIn("literal standard-library dynamic import", item.evidence())
+
+        dynamic_by_location = {
+            (item.source, item.line): item for item in result.dynamic_imports
+        }
+        hashlib_item = dynamic_by_location[("wameed/config/paths.py", 2)]
+        self.assertEqual("hashlib", hashlib_item.target)
+        self.assertEqual("stdlib", hashlib_item.classification)
+        self.assertIsNone(hashlib_item.limitation)
+        json_item = dynamic_by_location[("wameed/config/paths.py", 4)]
+        self.assertEqual("json", json_item.target)
+        self.assertEqual("stdlib", json_item.classification)
+        self.assertIsNone(json_item.limitation)
+        yaml_item = dynamic_by_location[("wameed/config/paths.py", 5)]
+        self.assertEqual("yaml", yaml_item.target)
+        self.assertEqual("third_party", yaml_item.classification)
+        self.assertIsNone(yaml_item.limitation)
+        project_item = dynamic_by_location[("wameed/config/paths.py", 3)]
+        self.assertEqual("wameed.config.paths", project_item.target)
+        self.assertEqual("project", project_item.classification)
+        self.assertIsNotNone(project_item.limitation)
+        non_literal = dynamic_by_location[("wameed/data/builder.py", 5)]
+        self.assertIsNone(non_literal.target)
+        self.assertEqual("unresolved", non_literal.classification)
+        self.assertIsNotNone(non_literal.limitation)
+        self.assertIn("non-literal", non_literal.limitation)
 
 
 if __name__ == "__main__":
