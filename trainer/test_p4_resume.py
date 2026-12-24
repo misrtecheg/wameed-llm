@@ -5,6 +5,7 @@ the checkout; every spawned trainer is killed with its tree and bounded timeouts
 اختبارات الاستئناف في عملية جديدة ومصالحة الحالة بعد الانهيار على CPU صغير حتمي.
 """
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -33,6 +34,14 @@ PY = sys.executable
 CLI = os.path.join(ROOT, 'scripts', 'training_session.py')
 TOK_JSON = os.path.join(ROOT, 'dataset', 'wameed_tokenizer.json')
 TOK_PATH = os.path.join(ROOT, 'model')
+
+# Reusable test-only worker rendezvous fixture (loaded by absolute path so a
+# directory named ``tests`` elsewhere on sys.path cannot shadow it).
+_RENDEZVOUS_PATH = os.path.join(ROOT, 'tests', 'fixtures', 'synthetic_runs.py')
+_rv_spec = importlib.util.spec_from_file_location(
+    '_wameed_test_synthetic_runs', _RENDEZVOUS_PATH)
+rendezvous = importlib.util.module_from_spec(_rv_spec)
+_rv_spec.loader.exec_module(rendezvous)
 
 
 def sha256(path):
@@ -569,14 +578,46 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         if self.local_children:
             time.sleep(0.15)
 
-    def start(self, args, timeout=180):
-        p = cli_json(self.tmp, *args, timeout=timeout)
+    def start(self, args, timeout=180, env_extra=None):
+        p = cli_json(self.tmp, *args, timeout=timeout, env_extra=env_extra)
         self.assertTrue(p.get('ready'), p)
         pid = p.get('pid')
         if pid:
             self.local_children.append(pid)
             P4ResumeIntegrationTests.children.append(pid)
         return p
+
+    def prepare_rv(self, run_id, holds):
+        root = os.path.join(self.tmp, 'rv', run_id)
+        env = rendezvous.prepare_rendezvous(
+            root, holds=holds, repo_root=ROOT, helper_path=_RENDEZVOUS_PATH)
+        return root, env
+
+    def wait_hold(self, rv_root, name, run_id, attempt_id, epoch, batch, rdir, timeout=60):
+        try:
+            event = rendezvous.wait_ready(
+                rv_root, name, run_id=run_id, attempt_id=attempt_id,
+                epoch=epoch, batch=batch, timeout=timeout)
+        except Exception as exc:
+            self.fail('%s\nstatus=%s\n%s' % (
+                exc, self.status(run_id), tail_log(rdir)))
+        self.assertEqual(event.get('name'), name)
+        self.assertEqual(event.get('run_id'), run_id)
+        self.assertEqual(event.get('attempt_id'), attempt_id)
+        self.assertEqual((event.get('epoch'), event.get('batch')), (epoch, batch))
+        return event
+
+    def wait_release_passed(self, rv_root, name, event, rdir, timeout=60):
+        try:
+            passed = rendezvous.wait_passed(rv_root, name, event, timeout=timeout)
+        except Exception as exc:
+            self.fail('%s\n%s' % (exc, tail_log(rdir)))
+        self.assertEqual(passed.get('name'), name)
+        self.assertEqual(passed.get('run_id'), event.get('run_id'))
+        self.assertEqual(passed.get('attempt_id'), event.get('attempt_id'))
+        self.assertEqual((passed.get('epoch'), passed.get('batch')),
+                         (event.get('epoch'), event.get('batch')))
+        return passed
 
     def rdir(self, run_id):
         return os.path.join(self.runs, run_id)
@@ -734,22 +775,34 @@ class P4ResumeIntegrationTests(unittest.TestCase):
     # ------------------------------------------------------- pretrain lifecycle
     def test_pretrain_mid_group_pause_stop_while_paused_stale_status_and_epoch_resume(self):
         run_id = 'pre-epoch'
-        started = self.start(pretrain_start_args(self.runs, run_id, self.pre_data))
+        rv_root, rv_env = self.prepare_rv(run_id, [{
+            'name': 'pre-mid-b3', 'run_id': run_id, 'epoch': 0, 'batch': 3,
+            'timeout_seconds': 45}])
+        started = self.start(pretrain_start_args(self.runs, run_id, self.pre_data),
+                             env_extra=rv_env)
         attempt1, pid1 = started['attempt_id'], started['pid']
         rdir = self.rdir(run_id)
         run_json_sha = sha256(os.path.join(rdir, 'run.json'))
         base_lines = epoch_sig(read_lines(self.rdir('pre-base')))
 
-        # Issue save+pause exactly at batch 3 of the four-batch accumulation group.
-        row = wait_metric_batch(rdir, attempt1, 1, 3, timeout=60)
-        self.assertTrue(row, 'batch 3 metric missing\n' + tail_log(rdir))
-        self.assertEqual(row['batch'], 3)
-        st_at3 = self.status(run_id)
-        self.assertEqual(st_at3['state'], 'running')
-        self.assertEqual(st_at3['attempt_id'], attempt1)
-        sm.create_request(rdir, run_id, 'save', attempt1, request_id='mid-save')
-        sm.create_request(rdir, run_id, 'pause', attempt1, request_id='mid-pause')
-        sm.create_request(rdir, run_id, 'save', 'att-stale', request_id='stale-mid')
+        # The worker is held inside on_batch after the batch-3 metric is durable and
+        # before it returns to the loop, so the save/pause requests below are published
+        # completely while it waits and are admitted before the safe boundary 4.
+        ready3 = self.wait_hold(rv_root, 'pre-mid-b3', run_id, attempt1, 0, 3, rdir)
+        self.assertEqual(ready3.get('pid'), pid1)
+        try:
+            row = wait_metric_batch(rdir, attempt1, 1, 3, timeout=60)
+            self.assertTrue(row, 'batch 3 metric missing\n' + tail_log(rdir))
+            self.assertEqual(row['batch'], 3)
+            st_at3 = self.status(run_id)
+            self.assertEqual(st_at3['state'], 'running')
+            self.assertEqual(st_at3['attempt_id'], attempt1)
+            sm.create_request(rdir, run_id, 'save', attempt1, request_id='mid-save')
+            sm.create_request(rdir, run_id, 'pause', attempt1, request_id='mid-pause')
+            sm.create_request(rdir, run_id, 'save', 'att-stale', request_id='stale-mid')
+        finally:
+            rendezvous.release_hold(rv_root, 'pre-mid-b3', ready3)
+        self.wait_release_passed(rv_root, 'pre-mid-b3', ready3, rdir)
 
         pause_ack = wait_ack_settled(rdir, 'mid-pause', timeout=60)
         self.assertEqual(pause_ack['status'], 'applied', pause_ack)
@@ -799,9 +852,14 @@ class P4ResumeIntegrationTests(unittest.TestCase):
                 if n.startswith('mid-save')]
         self.assertEqual(reqs, ['mid-save.json'])
 
-        # Resume the paused session in memory: same process/attempt continues.
+        # Resume the paused session in memory: same process/attempt continues.  Arm the
+        # batch-7 hold for this exact attempt before the worker can reach it again.
+        rendezvous.configure_holds(rv_root, [{
+            'name': 'pre-mid-b7', 'run_id': run_id, 'attempt_id': attempt1,
+            'epoch': 0, 'batch': 7, 'timeout_seconds': 45}])
         resumed = cli_json(self.tmp, 'resume', run_id, '--runs-root', self.runs,
-                           '--request-id', 'resume-in-memory', '--timeout', '60', timeout=90)
+                           '--request-id', 'resume-in-memory', '--timeout', '60', timeout=90,
+                           env_extra=rv_env)
         self.assertEqual(resumed['status'], 'applied', resumed)
         self.assertEqual(resumed['command'], 'resume')
         self.assertEqual(resumed['target_attempt'], attempt1)
@@ -814,7 +872,13 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         self.assertNotIn('paused_at', st)
 
         # Pause at the next safe boundary, which is the epoch transition boundary 8.
-        sm.create_request(rdir, run_id, 'pause', attempt1, request_id='pause-epoch-end')
+        ready7 = self.wait_hold(rv_root, 'pre-mid-b7', run_id, attempt1, 0, 7, rdir)
+        self.assertEqual(ready7.get('pid'), pid1)
+        try:
+            sm.create_request(rdir, run_id, 'pause', attempt1, request_id='pause-epoch-end')
+        finally:
+            rendezvous.release_hold(rv_root, 'pre-mid-b7', ready7)
+        self.wait_release_passed(rv_root, 'pre-mid-b7', ready7, rdir)
         ack8 = wait_ack_settled(rdir, 'pause-epoch-end', timeout=60)
         self.assertEqual(ack8['status'], 'applied', ack8)
         self.assertEqual((ack8['epoch'], ack8['batch']), (0, 8))
@@ -864,8 +928,9 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         stale.pop('stopped_at', None)
         sm.write_status(self.runs, run_id, stale)
 
+        rendezvous.configure_holds(rv_root, [])
         resumed2 = cli_json(self.tmp, 'resume', run_id, '--runs-root', self.runs,
-                            '--timeout', '150', timeout=180)
+                            '--timeout', '150', timeout=180, env_extra=rv_env)
         self.assertTrue(resumed2.get('ready'), resumed2)
         self.assertTrue(resumed2.get('resumed'))
         attempt2, pid2 = resumed2['attempt_id'], resumed2['pid']
@@ -909,19 +974,30 @@ class P4ResumeIntegrationTests(unittest.TestCase):
 
     def test_pretrain_abrupt_exit_failed_save_and_final_resume(self):
         run_id = 'pre-crash'
-        started = self.start(pretrain_start_args(self.runs, run_id, self.pre_data))
+        rv_root, rv_env = self.prepare_rv(run_id, [{
+            'name': 'pre-crash-b5', 'run_id': run_id, 'epoch': 0, 'batch': 5,
+            'timeout_seconds': 45}])
+        started = self.start(pretrain_start_args(self.runs, run_id, self.pre_data),
+                             env_extra=rv_env)
         attempt1, pid1 = started['attempt_id'], started['pid']
         rdir = self.rdir(run_id)
         base_lines = epoch_sig(read_lines(self.rdir('pre-base')))
 
-        row5 = wait_metric_batch(rdir, attempt1, 1, 5, timeout=60)
-        self.assertTrue(row5, 'batch 5 metric missing\n' + tail_log(rdir))
-        info4 = self.committed(run_id)
-        self.assertEqual(info4['ref']['position'], {'epoch': 0, 'step': 4})
-        gid4 = info4['ref']['gid']
+        # Hold the worker after the durable batch-5 metric, then kill the tree while
+        # it waits, so the abrupt exit cannot be outrun by the tiny CPU model.
+        ready5 = self.wait_hold(rv_root, 'pre-crash-b5', run_id, attempt1, 0, 5, rdir)
+        self.assertEqual(ready5.get('pid'), pid1)
+        try:
+            row5 = wait_metric_batch(rdir, attempt1, 1, 5, timeout=60)
+            self.assertTrue(row5, 'batch 5 metric missing\n' + tail_log(rdir))
+            info4 = self.committed(run_id)
+            self.assertEqual(info4['ref']['position'], {'epoch': 0, 'step': 4})
+            gid4 = info4['ref']['gid']
 
-        # Abrupt process-tree exit (no cooperative stop, no atexit cleanup).
-        terminate_tree(pid1)
+            # Abrupt process-tree exit (no cooperative stop, no atexit cleanup).
+            terminate_tree(pid1)
+        finally:
+            rendezvous.release_hold(rv_root, 'pre-crash-b5', ready5)
         self.assertTrue(wait_lock_free(rdir, timeout=15),
                         'killed trainer did not release lock\n' + tail_log(rdir))
         time.sleep(0.3)
@@ -947,30 +1023,39 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         sm.write_status(self.runs, run_id, stale)
 
         # Explicit resume #1: starts at committed boundary 4 despite stale status.
+        rendezvous.configure_holds(rv_root, [{
+            'name': 'pre-crash-r1-b5', 'run_id': run_id, 'epoch': 0, 'batch': 5,
+            'timeout_seconds': 45}])
         resumed1 = cli_json(self.tmp, 'resume', run_id, '--runs-root', self.runs,
-                            '--timeout', '150', timeout=180)
+                            '--timeout', '150', timeout=180, env_extra=rv_env)
         self.assertTrue(resumed1.get('ready'), resumed1)
         self.assertTrue(resumed1.get('resumed'))
         attempt2, pid2 = resumed1['attempt_id'], resumed1['pid']
         self.assertNotEqual(attempt2, attempt1)
         self.local_children.append(pid2)
         P4ResumeIntegrationTests.children.append(pid2)
-        self.assertTrue(wait_metric_batch(rdir, attempt2, 1, 5, timeout=60),
-                        'resume #1 never reached batch 5\n' + tail_log(rdir))
-        mid = self.status(run_id)
-        self.assertEqual(mid['attempt_id'], attempt2)
-        self.assertEqual(mid['last_verified_save']['gid'], gid4)
-        self.assertEqual((mid['last_verified_save']['epoch'], mid['last_verified_save']['batch']),
-                         (0, 4))
-        self.assertEqual((mid['optimizer_attempts'], mid['successful_updates']), (1, 1))
-        self.assertEqual(mid['durable_completed_batches'], 4)
-        self.assertFalse(mid['published_completion'])
+        ready_r1 = self.wait_hold(rv_root, 'pre-crash-r1-b5', run_id, attempt2, 0, 5, rdir)
+        self.assertEqual(ready_r1.get('pid'), pid2)
+        try:
+            self.assertTrue(wait_metric_batch(rdir, attempt2, 1, 5, timeout=60),
+                            'resume #1 never reached batch 5\n' + tail_log(rdir))
+            mid = self.status(run_id)
+            self.assertEqual(mid['attempt_id'], attempt2)
+            self.assertEqual(mid['last_verified_save']['gid'], gid4)
+            self.assertEqual((mid['last_verified_save']['epoch'], mid['last_verified_save']['batch']),
+                             (0, 4))
+            self.assertEqual((mid['optimizer_attempts'], mid['successful_updates']), (1, 1))
+            self.assertEqual(mid['durable_completed_batches'], 4)
+            self.assertFalse(mid['published_completion'])
 
-        # Block the boundary-8 commit deterministically at the atomic reference switch
-        # (a conflicting directory at the fixed <ref>.tmp path), as a full disk or broken
-        # mount would, without disturbing the previously committed generation or reference.
-        ref_tmp = os.path.join(rdir, 'exports', 'pretrain_real_128.genref.json.tmp')
-        os.mkdir(ref_tmp)
+            # Block the boundary-8 commit deterministically at the atomic reference switch
+            # (a conflicting directory at the fixed <ref>.tmp path), as a full disk or broken
+            # mount would, without disturbing the previously committed generation or reference.
+            ref_tmp = os.path.join(rdir, 'exports', 'pretrain_real_128.genref.json.tmp')
+            os.mkdir(ref_tmp)
+        finally:
+            rendezvous.release_hold(rv_root, 'pre-crash-r1-b5', ready_r1)
+        self.wait_release_passed(rv_root, 'pre-crash-r1-b5', ready_r1, rdir)
         self.assertTrue(wait_for(lambda: self.status(run_id).get('state') == 'failed',
                                  timeout=60),
                         'failed save not recorded\n' + tail_log(rdir))
@@ -1006,8 +1091,9 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.committed(run_id)['ref']['gid'], gid4)
 
         # Explicit resume #2: restores durable counters from the generation and completes.
+        rendezvous.configure_holds(rv_root, [])
         resumed2 = cli_json(self.tmp, 'resume', run_id, '--runs-root', self.runs,
-                            '--timeout', '150', timeout=180)
+                            '--timeout', '150', timeout=180, env_extra=rv_env)
         self.assertTrue(resumed2.get('ready'), resumed2)
         self.assertTrue(resumed2.get('resumed'))
         attempt3, pid3 = resumed2['attempt_id'], resumed2['pid']
@@ -1057,7 +1143,11 @@ class P4ResumeIntegrationTests(unittest.TestCase):
     # ------------------------------------------------------------ SFT lifecycle
     def test_sft_mid_group_stop_restart_and_no_warm_start_reapply(self):
         run_id = 'sft-life'
-        started = self.start(sft_start_args(self.runs, run_id, self.sft_data, 'pre-base'))
+        rv_root, rv_env = self.prepare_rv(run_id, [{
+            'name': 'sft-mid-b3', 'run_id': run_id, 'epoch': 0, 'batch': 3,
+            'timeout_seconds': 45}])
+        started = self.start(sft_start_args(self.runs, run_id, self.sft_data, 'pre-base'),
+                             env_extra=rv_env)
         attempt1, pid1 = started['attempt_id'], started['pid']
         rdir = self.rdir(run_id)
         base_rdir = self.rdir('pre-base')
@@ -1066,13 +1156,19 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         base_lines = epoch_sig(read_lines(self.rdir('sft-base')))
         run_json_sha = sha256(os.path.join(rdir, 'run.json'))
 
-        row3 = wait_metric_batch(rdir, attempt1, 1, 3, timeout=60)
-        self.assertTrue(row3, 'batch 3 metric missing\n' + tail_log(rdir))
-        self.assertEqual(row3['batch'], 3)
-        self.assertEqual(self.status(run_id)['attempt_id'], attempt1)
+        ready3 = self.wait_hold(rv_root, 'sft-mid-b3', run_id, attempt1, 0, 3, rdir)
+        self.assertEqual(ready3.get('pid'), pid1)
+        try:
+            row3 = wait_metric_batch(rdir, attempt1, 1, 3, timeout=60)
+            self.assertTrue(row3, 'batch 3 metric missing\n' + tail_log(rdir))
+            self.assertEqual(row3['batch'], 3)
+            self.assertEqual(self.status(run_id)['attempt_id'], attempt1)
 
-        sm.create_request(rdir, run_id, 'pause', attempt1, request_id='sft-mid-pause')
-        sm.create_request(rdir, run_id, 'stop', 'att-stale', request_id='sft-stale')
+            sm.create_request(rdir, run_id, 'pause', attempt1, request_id='sft-mid-pause')
+            sm.create_request(rdir, run_id, 'stop', 'att-stale', request_id='sft-stale')
+        finally:
+            rendezvous.release_hold(rv_root, 'sft-mid-b3', ready3)
+        self.wait_release_passed(rv_root, 'sft-mid-b3', ready3, rdir)
         pause_ack = wait_ack_settled(rdir, 'sft-mid-pause', timeout=60)
         self.assertEqual(pause_ack['status'], 'applied', pause_ack)
         self.assertEqual((pause_ack['epoch'], pause_ack['batch']), (0, 4))
@@ -1126,8 +1222,9 @@ class P4ResumeIntegrationTests(unittest.TestCase):
         stale.pop('stopped_at', None)
         sm.write_status(self.runs, run_id, stale)
 
+        rendezvous.configure_holds(rv_root, [])
         resumed = cli_json(self.tmp, 'resume', run_id, '--runs-root', self.runs,
-                           '--timeout', '150', timeout=180)
+                           '--timeout', '150', timeout=180, env_extra=rv_env)
         self.assertTrue(resumed.get('ready'), resumed)
         self.assertTrue(resumed.get('resumed'))
         attempt2, pid2 = resumed['attempt_id'], resumed['pid']
@@ -1172,6 +1269,80 @@ class P4ResumeIntegrationTests(unittest.TestCase):
             '[BASE] official pretrain base verified via completion record'), 1)
         self.assertEqual(text2.count('[FINAL] completion record published'), 1)
         self.assertNotIn('[FINAL]', '\n'.join(segs[attempt1]['lines']))
+
+    def test_pretrain_late_pause_after_batch4_poll_waits_for_next_safe_boundary(self):
+        run_id = 'pre-late'
+        rv_root, rv_env = self.prepare_rv(run_id, [{
+            'name': 'pre-late-b4', 'run_id': run_id, 'epoch': 0, 'batch': 4,
+            'timeout_seconds': 45}])
+        started = self.start(pretrain_start_args(self.runs, run_id, self.pre_data),
+                             env_extra=rv_env)
+        attempt1, pid1 = started['attempt_id'], started['pid']
+        rdir = self.rdir(run_id)
+        base_lines = epoch_sig(read_lines(self.rdir('pre-base')))
+
+        # Hold the worker in on_batch at batch 4, after the final batch-4 safe poll and
+        # after the durable metric/status flush, but before the loop applies boundary 4.
+        ready4 = self.wait_hold(rv_root, 'pre-late-b4', run_id, attempt1, 0, 4, rdir)
+        self.assertEqual(ready4.get('pid'), pid1)
+        try:
+            row4 = wait_metric_batch(rdir, attempt1, 1, 4, timeout=60)
+            self.assertTrue(row4, 'batch 4 metric missing\n' + tail_log(rdir))
+            self.assertEqual(row4['batch'], 4)
+            st_at4 = self.status(run_id)
+            self.assertEqual(st_at4['state'], 'running')
+            self.assertEqual(st_at4['attempt_id'], attempt1)
+            self.assertNotIn('paused_at', st_at4)
+            sm.create_request(rdir, run_id, 'pause', attempt1, request_id='late-pause')
+            # The worker is still waiting, so the late pause cannot be admitted yet.
+            self.assertIsNone(sm.read_ack(rdir, 'late-pause'))
+        finally:
+            rendezvous.release_hold(rv_root, 'pre-late-b4', ready4)
+        self.wait_release_passed(rv_root, 'pre-late-b4', ready4, rdir)
+
+        # The late request skips the already-polled boundary 4 and is admitted before the
+        # next safe boundary, so it applies exactly at epoch transition boundary 8.
+        ack8 = wait_ack_settled(rdir, 'late-pause', timeout=60)
+        self.assertEqual(ack8['status'], 'applied', ack8)
+        self.assertEqual(ack8['command'], 'pause')
+        self.assertEqual((ack8['epoch'], ack8['batch']), (0, 8))
+        self.assertTrue(wait_for(lambda: self.status(run_id).get('state') == 'paused', timeout=15),
+                        self.status(run_id))
+        st = self.status(run_id)
+        self.assertEqual(st['state'], 'paused')
+        self.assertEqual(st['attempt_id'], attempt1)
+        self.assertEqual(st['pid'], pid1)
+        self.assertEqual((st['epoch'], st['batch'], st['global_completed_batches']), (1, 8, 8))
+        self.assertEqual(st['durable_completed_batches'], 8)
+        self.assertEqual((st['optimizer_attempts'], st['successful_updates']), (2, 2))
+        self.assertFalse(st['published_completion'])
+        self.assertTrue(st.get('paused_at'))
+        gid8 = st['last_verified_save']['gid']
+        self.assertTrue(gid8)
+        info8 = self.committed(run_id)
+        self.assertEqual(info8['ref']['gid'], gid8)
+        self.assertEqual(info8['ref']['position'], {'epoch': 0, 'step': 8})
+        self.assert_no_completion(run_id)
+        seg1 = parse_segments(rdir)[0]
+        self.assertEqual(seg1['attempt'], attempt1)
+        self.assertEqual(len(epoch_sig(seg1['lines'])), 8)
+        self.assertEqual(epoch_sig(seg1['lines']), base_lines[:8])
+
+        # Stop while paused at the boundary-8 position: no completion record.
+        stopped = cli_json(self.tmp, 'stop', run_id, '--runs-root', self.runs,
+                           '--request-id', 'late-stop', '--timeout', '45', timeout=90)
+        self.assertEqual(stopped['status'], 'applied', stopped)
+        self.assertEqual(stopped['command'], 'stop')
+        self.assertEqual(stopped.get('while'), 'paused')
+        self.assertEqual((stopped['epoch'], stopped['batch']), (0, 8))
+        self.assertTrue(wait_for(lambda: self.status(run_id).get('state') == 'stopped', timeout=30))
+        self.assertTrue(wait_lock_free(rdir))
+        st = self.status(run_id)
+        self.assertEqual(st['attempt_id'], attempt1)
+        self.assertEqual(st['last_verified_save']['gid'], gid8)
+        self.assertFalse(st['published_completion'])
+        self.assert_no_completion(run_id)
+        self.assertIn('[STOP] cooperative stop confirmed', log_text(rdir))
 
 
 if __name__ == '__main__':
