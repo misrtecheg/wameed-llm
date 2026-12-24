@@ -34,7 +34,7 @@ from trainer.validation import (
     initial_validation_due, validation_due, is_safe_boundary,
 )
 from wameed.training.context import TrainingContext
-from wameed.training.optimization import accumulate_and_step, set_learning_rate
+from wameed.training.engine import TrainingEngine
 from wameed.training.strategies.full_sft import FullSFTStrategy
 
 warnings.filterwarnings('ignore')
@@ -58,126 +58,35 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta,
             run_meta=run_meta,
         )
         ctx.initialize(start_epoch=epoch, start_step=start_step)
-    work_session = ctx.session
-    val_dataset = ctx.val_dataset
-    weight_path = ctx.weight_path if ctx.weight_path is not None else weight_path
-    resume_path = ctx.resume_path if ctx.resume_path is not None else resume_path
-    run_meta = ctx.run_meta if ctx.run_meta is not None else run_meta
-    start_time = time.time()
-    next_save = next_epoch_save_step(start_step, args.save_interval)
-    next_eval = initial_validation_due(start_step, args.eval_interval)
-    for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
-        if work_session is not None:
-            work_session.poll_requests()
-        input_ids = input_ids.to(args.device)
-        labels = labels.to(args.device)
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
-        set_learning_rate(optimizer, lr)
-        # One safe-boundary decision per batch for both optimization and later dispatch.
-        safe = is_safe_boundary(step, iters, args.accumulation_steps)
-
-        with autocast_ctx:
-            res = model(input_ids, labels=labels)
-            loss = res.loss + res.aux_loss
-            loss = loss / args.accumulation_steps
-
-        optimizer_attempt, update_applied = accumulate_and_step(
-            model, optimizer, scaler, loss, boundary=safe,
-            grad_clip=args.grad_clip, ctx=ctx)
-
-        is_log = (step % args.log_interval == 0) or (step == iters)
-        current_loss = None
-        current_aux_loss = None
-        if is_log:
-            spend_time = time.time() - start_time
-            current_loss = loss.item() * args.accumulation_steps
-            current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
-            current_logits_loss = current_loss - current_aux_loss
-            current_lr = optimizer.param_groups[-1]['lr']
-            eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
-            Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
-            if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
-
-        # Save only at an accumulation-safe boundary; a save REQUESTED mid-accumulation is
-        # coalesced to the next such boundary, and the final partial group is always kept.
-        if work_session is not None and safe:
-            work_session.poll_requests()
-        if work_session is not None:
-            work_session.on_batch(epoch, step, args.epochs, iters,
-                                  loss=current_loss, aux_loss=current_aux_loss, lr=lr,
-                                  optimizer_attempt=optimizer_attempt,
-                                  update_applied=update_applied, boundary=safe, log=is_log)
-        save_info = {'epoch': int(epoch), 'batch': int(step)}
-        if safe and work_session is not None:
-            pending_before = work_session.has_pending('save', 'pause', 'stop')
-            periodic_due = (step >= next_save or step == iters)
-            if periodic_due or pending_before:
-                try:
-                    if work_session.has_verified_save_at(epoch, step):
-                        save_info['reused'] = True
-                    else:
-                        model.eval()
-                        assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
-                        weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb,
-                                                                    session_counters=work_session.counters_snapshot())
-                        new_gid, _new_ref = commit_generation(
-                            weight_path, resume_path, weight_obj, resume_data,
-                            **ctx.publication_kwargs())
-                        ctx.record_commit(new_gid, epoch=epoch, step=step)
-                        model.train()
-                        work_session.mark_verified_save(epoch, step, new_gid)
-                        save_info['gid'] = new_gid
-                        while next_save <= step:
-                            next_save += args.save_interval
-                except Exception as exc:
-                    try:
-                        model.train()
-                    except Exception:
-                        pass
-                    work_session.fail_save(exc, epoch, step)
-                    raise
-        elif safe and is_main_process() and (step >= next_save or step == iters):
-            model.eval()
-            assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
-            weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb)
-            new_gid, _new_ref = commit_generation(
-                weight_path, resume_path, weight_obj, resume_data,
-                **ctx.publication_kwargs())
-            ctx.record_commit(new_gid, epoch=epoch, step=step)
-            model.train()
-            while next_save <= step:
-                next_save += args.save_interval
-
-        if safe and val_dataset is not None:
-            eval_due, next_eval = validation_due(
-                epoch, step, args.epochs, iters, args.accumulation_steps,
-                args.eval_interval, next_eval)
-            if eval_due:
-                vres = evaluate_validation(model, val_dataset, args.device, args.batch_size)
-                Logger(f'[VAL] epoch {epoch + 1}/{args.epochs} batch {step}/{iters}: validation_loss: {vres["validation_loss"]:.6f} valid_targets: {vres["valid_target_tokens"]}')
-                if work_session is not None:
-                    work_session.set_validation_status('ok', vres['validation_loss'])
-                if wandb:
-                    wandb.log({'validation_loss': vres['validation_loss']})
-
-        if safe and work_session is not None:
-            def _verify_boundary(_e=epoch, _s=step):
-                _w, _r, _ref = resolve_committed(weight_path, resume_path)
-                if not isinstance(_ref, dict) or _ref.get('gid') != ctx.expected_gid:
-                    raise ResumeError(10, '[SESSION] committed generation does not match the verified save / الجيل لا يطابق الحفظ الموثّق')
-                pos = _ref.get('position')
-                if not isinstance(pos, dict) or pos.get('epoch') != int(_e) or pos.get('step') != int(_s):
-                    raise ResumeError(10, '[SESSION] committed position does not match the safe boundary / موضع الجيل لا يطابق')
-                if ctx.committed_position is not None and ctx.committed_position != (int(_e), int(_s)):
-                    raise ResumeError(10, '[SESSION] context position does not match the safe boundary / موضع السياق لا يطابق')
-                return True
-            terminal = (epoch == args.epochs - 1 and step == iters)
-            work_session.act_on_boundary(epoch, step, args.epochs, iters,
-                                         verify_fn=_verify_boundary, terminal=terminal)
-            if not terminal:
-                work_session.apply_save_requests(save_info)
-
-        del input_ids, labels, res, loss
+    engine = TrainingEngine(
+        strategy=STRATEGY,
+        context=ctx,
+        plan=args,
+        model=model,
+        optimizer=optimizer,
+        scaler=scaler,
+        autocast=autocast_ctx,
+        session=ctx.session,
+        validation_dataset=ctx.val_dataset,
+        weight_path=ctx.weight_path if ctx.weight_path is not None else weight_path,
+        resume_path=ctx.resume_path if ctx.resume_path is not None else resume_path,
+        run_meta=ctx.run_meta if ctx.run_meta is not None else run_meta,
+        get_lr=get_lr,
+        logger=Logger,
+        is_main_process=is_main_process,
+        assert_within_sandbox=assert_within_sandbox,
+        make_pair_payloads=make_pair_payloads,
+        commit_generation=commit_generation,
+        resolve_committed=resolve_committed,
+        resume_error=ResumeError,
+        next_epoch_save_step=next_epoch_save_step,
+        initial_validation_due=initial_validation_due,
+        validation_due=validation_due,
+        evaluate_validation=evaluate_validation,
+        is_safe_boundary=is_safe_boundary,
+        now=time.time,
+    )
+    engine.run(epoch, loader, iters, start_step=start_step, wandb=wandb)
 
 
 # Base weights from the old synthetic sentence file must never seed a fine-tune. The whole

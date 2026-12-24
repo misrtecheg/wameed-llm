@@ -1,10 +1,10 @@
 """Shared contract for stage-specific training decisions.
 
 Entry points own argument parsing, managed-session setup, destination checks,
-optimizer construction and the batch loop. A strategy decides what is specific
-to one training stage: startup guards, how the base model is verified and
-loaded, how datasets and validation data are prepared, and which metadata
-describes the run.
+optimizer construction and the outer epoch loop; the shared ``TrainingEngine``
+owns the batch loop. A strategy decides what is specific to one training stage:
+startup guards, how the base model is verified and loaded, how datasets and
+validation data are prepared, and which metadata describes the run.
 
 Existing services are supplied explicitly by the entry point through a
 namespace-like object so this package never imports ``trainer``, ``model``,
