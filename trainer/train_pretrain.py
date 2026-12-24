@@ -12,6 +12,7 @@ import warnings
 import torch
 import torch.distributed as dist
 from contextlib import nullcontext
+from types import SimpleNamespace
 from torch import optim, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -33,10 +34,12 @@ from trainer.validation import (
     initial_validation_due, validation_due,
 )
 from wameed.training.context import TrainingContext
+from wameed.training.strategies.pretrain import PretrainingStrategy
 
 warnings.filterwarnings('ignore')
 
-_STAGE = 'pretrain'
+STRATEGY = PretrainingStrategy()
+_STAGE = STRATEGY.stage
 session = None
 val_ds = None
 
@@ -264,14 +267,23 @@ if __name__ == "__main__":
 
     weight_path = resolve_weight_path(args.save_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
     resume_path = resolve_resume_path(args.resume_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
+    strategy = STRATEGY
+    services = SimpleNamespace(
+        resume_error=ResumeError,
+        logger=Logger,
+        dataset_factory=PretrainDataset,
+        check_validation_data=check_validation_data,
+        build_validation_dataset=build_validation_dataset,
+        build_run_meta=build_run_meta,
+        init_model=init_model_protected,
+    )
 
     try:
         ctx = TrainingContext(
             _STAGE, session=session, weight_path=weight_path, resume_path=resume_path)
-        # Full resume and warm start are separate modes: never combine them.
-        if args.from_resume == 1 and args.from_weight != 'none' and session is None:
-            raise ResumeError(5, f'[STOP] full resume cannot be combined with --from_weight {args.from_weight} warm start; use --from_resume 1 with --from_weight none / لا تجمع بين الاستئناف والبداية الدافئة')
         managed_resume = bool(session is not None and args.from_resume == 1)
+        strategy.check_startup(lm_config, args, managed_resume=managed_resume,
+                               session=session, services=services)
         # Destination binding check is read-only and runs before creating directories,
         # loading data or applying any optimizer update.
         check_destination_targets(weight_path, resume_path)
@@ -296,34 +308,22 @@ if __name__ == "__main__":
         # During a managed full resume the checkpoint is the only weight authority: the
         # initial warm start is never applied again, the model is built fresh and the
         # committed generation overwrites it after strict verification.
-        init_from = 'none' if managed_resume else args.from_weight
-        model, tokenizer = init_model_protected(
-            lm_config, init_from, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir,
-            device=args.device, allow_legacy_base=(args.allow_legacy_base == 1),
-            legacy_base_sha256=args.legacy_base_sha256)
-        train_ds = PretrainDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
-        val_ds = None
-        if getattr(args, 'val_data_path', '') or '':
-            try:
-                check_validation_data(args.data_path, args.val_data_path)
-            except ValueError as exc:
-                raise ResumeError(2, '[VAL] ' + str(exc))
-            val_ds = build_validation_dataset('pretrain', args.val_data_path, tokenizer, args.max_seq_len)
-            Logger(f'[VAL] independent validation enabled: {args.val_data_path} / التحقق المستقل مفعّل')
-            if session is not None:
-                session.set_validation_status('pending first evaluation')
-        else:
-            Logger('[VAL] unavailable (no validation file) / التحقق غير متاح')
-            if session is not None:
-                session.set_validation_status('unavailable (no validation file)')
+        startup = strategy.prepare_startup(
+            lm_config, args, managed_resume=managed_resume, session=session,
+            base_weight_path=None, services=services)
+        model, tokenizer, info = strategy.load_model(
+            lm_config, args, managed_resume=managed_resume, startup=startup, services=services)
+        train_ds, val_ds = strategy.prepare_datasets(
+            args, tokenizer, session=session, services=services)
         train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
         scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
         optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
 
         ws = dist.get_world_size() if dist.is_initialized() else 1
         iters = (max(1, (len(train_ds) + ws - 1) // ws) + args.batch_size - 1) // args.batch_size
-        run_meta = build_run_meta(lm_config, args, 'pretrain', iters, tokenizer=tokenizer,
-                                  tokenizer_json=args.tokenizer_json, data_path=args.data_path, session_id=session_id)
+        run_meta = strategy.build_run_metadata(
+            lm_config, args, iters, tokenizer=tokenizer, session_id=session_id,
+            info=info, services=services)
         ctx.run_meta = run_meta
         ctx.val_dataset = val_ds
 

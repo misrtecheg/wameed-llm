@@ -12,6 +12,7 @@ import warnings
 import torch
 import torch.distributed as dist
 from contextlib import nullcontext
+from types import SimpleNamespace
 from torch import optim, nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -33,10 +34,12 @@ from trainer.validation import (
     initial_validation_due, validation_due,
 )
 from wameed.training.context import TrainingContext
+from wameed.training.strategies.full_sft import FullSFTStrategy
 
 warnings.filterwarnings('ignore')
 
-_STAGE = 'full_sft'
+STRATEGY = FullSFTStrategy()
+_STAGE = STRATEGY.stage
 session = None
 val_ds = None
 
@@ -328,10 +331,27 @@ if __name__ == "__main__":
 
     lm_config = WameedConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
 
+    strategy = STRATEGY
+    services = SimpleNamespace(
+        resume_error=ResumeError,
+        logger=Logger,
+        dataset_factory=SFTDataset,
+        check_validation_data=check_validation_data,
+        build_validation_dataset=build_validation_dataset,
+        build_run_meta=build_run_meta,
+        check_base_weight=check_base_weight,
+        check_training_data=check_training_data,
+        inspect_completion_record=inspect_completion_record,
+        legacy_base_evidence=legacy_base_evidence,
+        genref_path=_genref_path,
+        build_and_load_model=build_and_load_model,
+        paths_same=paths_same,
+    )
+
     # Guards run before anything is loaded so a wrong base weight cannot be trained on.
     managed_resume = bool(session is not None and args.from_resume == 1)
-    check_base_weight(lm_config, args, require_exists=not managed_resume)
-    check_training_data(args)
+    strategy.check_startup(lm_config, args, managed_resume=managed_resume,
+                           session=session, services=services)
 
     # W01 single inspect+load path: base weight resolved once and reused by the loader.
     base_weight_path = resolve_weight_path(args.base_dir, args.from_weight, lm_config.hidden_size, lm_config.use_moe)
@@ -342,15 +362,12 @@ if __name__ == "__main__":
         ctx = TrainingContext(
             _STAGE, session=session, weight_path=out_weight_path, resume_path=out_resume_path)
         session_id = session.run_id if session is not None else new_session_id()
-        _base_tokenizer_identity = None
 
         # Output must never alias the input base weight: refuse even with --overwrite so a
-        # write cannot destroy the source it reads from. Compare canonical and resolved paths.
-        if args.from_weight != 'none':
-            base_resume = base_weight_path[:-4] + '_resume.pth' if base_weight_path.endswith('.pth') else base_weight_path + '_resume.pth'
-            if paths_same(out_weight_path, base_weight_path) or paths_same(out_resume_path, base_weight_path) \
-                    or paths_same(out_weight_path, base_resume):
-                raise ResumeError(7, f'[STOP] refusing to write SFT output onto its own base weight ({base_weight_path}); choose a different --save_weight/--save_dir / لا تُكتب المخرجات فوق الوزن الأساسي')
+        # write cannot destroy the source it reads from.
+        strategy.check_output_paths(
+            args, base_weight_path=base_weight_path, out_weight_path=out_weight_path,
+            out_resume_path=out_resume_path, services=services)
 
         # Both destinations must be bound to this exact target before any mutation.
         check_destination_targets(out_weight_path, out_resume_path)
@@ -371,110 +388,28 @@ if __name__ == "__main__":
                 expected_owner=cur_committed['owner'] if args.overwrite == 1 else None,
                 allow_new=bool(args.overwrite == 1 and (cur_committed['gid'] is not None or cur_committed['owner'] is not None)))
 
-        # Official base must be a COMPLETED PRETRAIN final output. A full_sft record cannot
-        # qualify. Only a genuinely ABSENT record may enter legacy import, and only with an
-        # explicit opt-in plus independent operator-supplied SHA-256 evidence; a present-but-
-        # invalid record is a hard reject (exit 8) even when legacy import is enabled.
-        base_selection = None
-        base_allow_legacy = False
-        base_expected_sha = None
-        base_sel_meta = (session.run or {}).get('base_selection') if session is not None else None
-        if managed_resume:
-            # Frozen base selection lives in run.json; never re-inspect or re-load the base.
-            if args.from_weight != 'none':
-                if not isinstance(base_sel_meta, dict) or not base_sel_meta.get('weight_sha256'):
-                    raise ResumeError(8, '[SESSION] frozen base selection is missing from run.json / اختيار الأساس المجمّد مفقود')
-                _base_tokenizer_identity = base_sel_meta.get('tokenizer_identity_sha256')
-        elif args.from_weight != 'none' and os.path.exists(base_weight_path):
-            rr = inspect_completion_record(base_weight_path, expected_stage='pretrain')
-            if rr.ok:
-                # One immutable selection carried from validation through actual loading.
-                base_selection = rr.selection
-                if session is not None:
-                    # A managed start must honour the base selection frozen in run.json;
-                    # reject if the base changed between CLI validation and trainer start.
-                    frozen_sel = base_sel_meta if isinstance(base_sel_meta, dict) else None
-                    if not frozen_sel or frozen_sel.get('weight_sha256') != rr.selection.weight_sha256 \
-                            or frozen_sel.get('gid') != rr.selection.gid \
-                            or frozen_sel.get('resume_sha256') != rr.selection.resume_sha256:
-                        raise ResumeError(8, '[SESSION] inspected base does not match the frozen base selection in run.json / الأساس لا يطابق الاختيار المجمّد')
-                _base_tokenizer_identity = (rr.record.get('run_meta') or {}).get('tokenizer_identity_sha256')
-                Logger(f'[BASE] official pretrain base verified via completion record: {base_weight_path}')
-            elif rr.state == 'absent':
-                if os.path.exists(_genref_path(base_weight_path)):
-                    raise ResumeError(8, f'[STOP] official base {base_weight_path} has a committed generation reference but no completion record (intermediate or unpublished output); legacy import cannot override / مخرج أساس غير مكتمل')
-                if args.allow_legacy_base == 1:
-                    ev = legacy_base_evidence(base_weight_path)
-                    supplied = (args.legacy_base_sha256 or '').strip().lower()
-                    if not supplied:
-                        raise ResumeError(8, '[STOP] legacy import requires independent operator evidence --legacy_base_sha256 identifying the approved pretrain weight; never derived from the candidate / دليل المشغّل مفقود')
-                    if supplied != ev['sha256']:
-                        raise ResumeError(8, f'[STOP] legacy base digest mismatch: operator evidence {supplied} != actual {ev["sha256"]}; refusing / عدم تطابق بصمة الوزن القديم')
-                    if session is not None:
-                        frozen_sel = base_sel_meta if isinstance(base_sel_meta, dict) else None
-                        if not frozen_sel or frozen_sel.get('weight_sha256') != supplied:
-                            raise ResumeError(8, '[SESSION] legacy base digest does not match the frozen base selection in run.json / الأساس القديم لا يطابق الاختيار المجمّد')
-                    base_allow_legacy = True
-                    base_expected_sha = supplied
-                    Logger(f'[LEGACY] base {ev["path"]} has NO completion record; importing documented legacy pretrain base READ-ONLY against operator evidence, bytes={ev["bytes"]}, sha256={ev["sha256"]}. No certificate is issued for it / استيراد دون شهادة')
-                else:
-                    raise ResumeError(8, f'[STOP] official base {base_weight_path} has no completion record and legacy import is not enabled. Finish/verify the pretrain base, or pass --allow_legacy_base 1 WITH --legacy_base_sha256 / الأساس غير موثّق')
-            else:
-                raise ResumeError(8, f'[STOP] official base {base_weight_path} has a present but INVALID completion record ({rr.reason}); legacy import cannot override a corrupt/stale/wrong-stage record. Repair or re-verify the base / سجل الأساس تالف أو غير مطابق')
+        startup = strategy.prepare_startup(
+            lm_config, args, managed_resume=managed_resume, session=session,
+            base_weight_path=base_weight_path, services=services)
 
         device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
         args.dtype = resolve_dtype(args.dtype, args.device)
         dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
         autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
 
-        if managed_resume:
-            # Never apply the warm start again during a full resume: build a fresh model,
-            # then overwrite it with the strictly verified committed generation below.
-            model, tokenizer, info = build_and_load_model(
-                lm_config, 'none', args.base_dir, args.tokenizer_path, args.device,
-                strict=True, tokenizer_json=args.tokenizer_json)
-            if args.from_weight != 'none':
-                info['weight_sha256'] = base_sel_meta.get('weight_sha256')
-        else:
-            model, tokenizer, info = build_and_load_model(
-                lm_config, args.from_weight, args.base_dir, args.tokenizer_path, args.device,
-                strict=True, tokenizer_json=args.tokenizer_json,
-                selection=base_selection, allow_legacy_canonical=base_allow_legacy,
-                expected_stage='pretrain' if args.from_weight != 'none' else None,
-                expected_sha256=base_expected_sha)
-
-        # The runtime tokenizer that will actually train must be the SAME identity certified in
-        # the pretrain base record; a swapped mapping with unchanged vocab size is rejected.
-        if _base_tokenizer_identity is not None and info.get('tokenizer_identity_sha256') != _base_tokenizer_identity:
-            raise ResumeError(8, f'[STOP] runtime tokenizer identity {info.get("tokenizer_identity_sha256")} does not match the certified pretrain base {_base_tokenizer_identity}; refusing to fine-tune across tokenizer generations / هوية المجزّئ لا تطابق الأساس')
-
-        train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
-        val_ds = None
-        if getattr(args, 'val_data_path', '') or '':
-            try:
-                check_validation_data(args.data_path, args.val_data_path)
-            except ValueError as exc:
-                raise ResumeError(2, '[VAL] ' + str(exc))
-            val_ds = build_validation_dataset('full_sft', args.val_data_path, tokenizer, args.max_seq_len)
-            Logger(f'[VAL] independent validation enabled: {args.val_data_path} / التحقق المستقل مفعّل')
-            if session is not None:
-                session.set_validation_status('pending first evaluation')
-        else:
-            Logger('[VAL] unavailable (no validation file) / التحقق غير متاح')
-            if session is not None:
-                session.set_validation_status('unavailable (no validation file)')
+        model, tokenizer, info = strategy.load_model(
+            lm_config, args, managed_resume=managed_resume, startup=startup, services=services)
+        train_ds, val_ds = strategy.prepare_datasets(
+            args, tokenizer, session=session, services=services)
         train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
         scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
         optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
 
         ws = dist.get_world_size() if dist.is_initialized() else 1
         iters = (max(1, (len(train_ds) + ws - 1) // ws) + args.batch_size - 1) // args.batch_size
-        run_meta = build_run_meta(lm_config, args, 'full_sft', iters, tokenizer=tokenizer,
-                                  tokenizer_json=args.tokenizer_json, data_path=args.data_path, session_id=session_id)
-        if info.get('weight_sha256'):
-            run_meta['base_weight_sha256'] = info['weight_sha256']
-        run_meta['from_weight'] = args.from_weight
-        run_meta['allow_legacy_base'] = bool(args.allow_legacy_base == 1)
+        run_meta = strategy.build_run_metadata(
+            lm_config, args, iters, tokenizer=tokenizer, session_id=session_id,
+            info=info, services=services)
         ctx.run_meta = run_meta
         ctx.val_dataset = val_ds
 
