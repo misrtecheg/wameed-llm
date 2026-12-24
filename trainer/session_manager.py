@@ -128,6 +128,8 @@ def atomic_replace(tmp, path, deadline=None):
                 time.sleep(min(0.005 * (attempt + 1), 0.05, remaining))
             else:
                 time.sleep(min(0.005 * (attempt + 1), 0.05))
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _PublicationDeadline()
     raise last
 
 

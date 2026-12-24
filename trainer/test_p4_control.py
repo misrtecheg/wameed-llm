@@ -1,4 +1,6 @@
 """P4.3/P4-R1 focused tests: pause, safe stop, coalesced saves, failures, stop precedence and races."""
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -17,6 +19,7 @@ for p in (ROOT, HERE):
         sys.path.insert(0, p)
 
 import trainer.session_manager as sm  # noqa: E402
+import scripts.training_session as cli  # noqa: E402
 
 
 class _ControlledTime:
@@ -49,6 +52,18 @@ class _NoSleepClock(_ControlledTime):
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
+
+
+class _AdvancingClock(_NoSleepClock):
+    """Zero-based clock that advances monotonic time by each requested sleep."""
+
+    def monotonic(self):
+        return self._offset
+
+    def sleep(self, seconds):
+        seconds = float(seconds)
+        self.sleeps.append(seconds)
+        self._offset += seconds
 
 
 class P4ControlTests(unittest.TestCase):
@@ -1292,6 +1307,208 @@ class P4ControlTests(unittest.TestCase):
         self.assertFalse(os.path.exists(ack_path5))
         self.assertEqual(sorted(os.listdir(req_dir5)), ['res-bound.json'])
         self.assertEqual([n for n in os.listdir(ack_dir5) if n.endswith('.tmp')], [])
+
+    def _run_cli_publication(self, case_name, command, state, budget, request_id,
+                             replace_mode):
+        real_time = time
+        runs, rid, rdir = self._clock_run(case_name, state=state, attempt='att-A')
+        req_dir = os.path.join(rdir, 'control', 'requests')
+        ack_dir = os.path.join(rdir, 'control', 'acks')
+        req_path = os.path.join(req_dir, request_id + '.json')
+        ack_path = os.path.join(ack_dir, request_id + '.json')
+        sentinel_name = 'foreign.%s.tmp' % case_name
+        sentinel_path = os.path.join(req_dir, sentinel_name)
+        with open(sentinel_path, 'wb') as fh:
+            fh.write(b'foreign-temp-keep')
+        status_path = os.path.join(rdir, 'status.json')
+        with open(status_path, 'rb') as fh:
+            status_before = fh.read()
+
+        clock = _AdvancingClock(real_time)
+        attempts = []
+        launches = []
+        target = os.path.normcase(os.path.abspath(req_path))
+        orig_replace = os.replace
+        orig_sm_time = sm.time
+        orig_cli_time = cli.time
+        orig_spawn = sm.spawn_trainer
+
+        def guarded_replace(src, dst):
+            if os.path.normcase(os.path.abspath(dst)) != target:
+                return orig_replace(src, dst)
+            attempts.append(clock.monotonic())
+            if replace_mode == 'succeed_on_final':
+                if len(attempts) < 50:
+                    raise PermissionError(13, 'transient sharing violation')
+                result = orig_replace(src, dst)
+                clock.advance(float(budget) + 1.0)
+                return result
+            if replace_mode == 'non_transient':
+                raise OSError('non-transient write failure')
+            raise PermissionError(13, 'transient sharing violation')
+
+        def fake_spawn(run, attempt_id, resume=False, extra_env=None):
+            launches.append((attempt_id, bool(resume)))
+            raise AssertionError('spawn_trainer must not be called during admission tests')
+
+        argv = [command, rid, '--runs-root', runs, '--request-id', request_id,
+                '--timeout', str(budget)]
+        captured = io.StringIO()
+        try:
+            sm.time = clock
+            cli.time = clock
+            sm.os.replace = guarded_replace
+            sm.spawn_trainer = fake_spawn
+            with contextlib.redirect_stdout(captured):
+                code = cli.main(argv)
+        finally:
+            sm.spawn_trainer = orig_spawn
+            sm.os.replace = orig_replace
+            cli.time = orig_cli_time
+            sm.time = orig_sm_time
+        with open(status_path, 'rb') as fh:
+            status_after = fh.read()
+        with open(sentinel_path, 'rb') as fh:
+            sentinel_bytes = fh.read()
+        return {
+            'runs': runs, 'rid': rid, 'rdir': rdir, 'req_dir': req_dir,
+            'ack_dir': ack_dir, 'req_path': req_path, 'ack_path': ack_path,
+            'sentinel_name': sentinel_name, 'sentinel_bytes': sentinel_bytes,
+            'status_before': status_before, 'status_after': status_after,
+            'code': code, 'output': captured.getvalue(), 'clock': clock,
+            'attempts': attempts, 'sleeps': list(clock.sleeps), 'launches': launches,
+            'budget': float(budget), 'request_id': request_id, 'command': command,
+        }
+
+    def _assert_failed_publication_clean(self, case):
+        self.assertEqual(case['launches'], [])
+        self.assertFalse(os.path.exists(case['req_path']))
+        self.assertIsNone(sm.read_request(case['rdir'], case['request_id']))
+        self.assertIsNone(sm.read_ack(case['rdir'], case['request_id']))
+        self.assertFalse(os.path.exists(case['ack_path']))
+        self.assertEqual(sorted(os.listdir(case['req_dir'])), [case['sentinel_name']])
+        self.assertEqual(case['sentinel_bytes'], b'foreign-temp-keep')
+        self.assertEqual(sorted(os.listdir(case['ack_dir'])), [])
+        self.assertEqual(case['status_after'], case['status_before'])
+
+    def _assert_expired_payload(self, case, expected_attempt=None):
+        payload = json.loads(case['output'])
+        self.assertEqual(payload['run_id'], case['rid'])
+        self.assertEqual(payload['command'], case['command'])
+        self.assertEqual(payload['request_id'], case['request_id'])
+        self.assertEqual(payload['status'], 'expired_before_admission')
+        self.assertFalse(payload['admitted'])
+        self.assertFalse(payload['queued'])
+        self.assertNotIn('retrieve', payload)
+        if expected_attempt is not None:
+            self.assertEqual(payload['target_attempt'], expected_attempt)
+        self.assertEqual(payload['target_attempt'], payload['attempt_id'])
+        self.assertTrue(payload['target_attempt'])
+        return payload
+
+    def test_pause_expiry_after_last_replace_retry(self):
+        budgets = (
+            ('pause-b010', 0.10, 6, 14, 0.10),
+            ('pause-b222', 2.22, 49, 14, 2.22),
+            ('pause-b225', 2.25, 50, 14, 2.25),
+            ('pause-b230', 2.30, 50, 1, 2.275),
+        )
+        for case_name, budget, expected_attempts, expected_exit, expected_elapsed in budgets:
+            with self.subTest(command='pause', budget=budget):
+                case = self._run_cli_publication(
+                    case_name, 'pause', 'running', budget, case_name, 'transient')
+                self.assertEqual(len(case['attempts']), expected_attempts)
+                self.assertEqual(len(case['sleeps']), expected_attempts)
+                self.assertEqual(case['code'], expected_exit)
+                self._assert_failed_publication_clean(case)
+                if expected_exit == 14:
+                    self._assert_expired_payload(case, expected_attempt='att-A')
+                else:
+                    self.assertIn('ERROR: PermissionError', case['output'])
+                    self.assertIn('transient sharing violation', case['output'])
+                    self.assertAlmostEqual(budget - case['clock'].monotonic(), 0.025,
+                                           places=9)
+                self.assertAlmostEqual(case['clock'].monotonic(), expected_elapsed, places=9)
+                self.assertAlmostEqual(sum(case['sleeps']), expected_elapsed, places=9)
+
+        with self.subTest(command='pause', replace='non_transient'):
+            case = self._run_cli_publication(
+                'pause-nontrans', 'pause', 'running', 2.25, 'pause-nontrans',
+                'non_transient')
+            self.assertEqual(len(case['attempts']), 1)
+            self.assertEqual(case['sleeps'], [])
+            self.assertEqual(case['code'], 1)
+            self.assertIn('ERROR: OSError', case['output'])
+            self.assertIn('non-transient write failure', case['output'])
+            self._assert_failed_publication_clean(case)
+
+        with self.subTest(command='pause', replace='success_on_final'):
+            case = self._run_cli_publication(
+                'pause-success', 'pause', 'running', 2.25, 'pause-success',
+                'succeed_on_final')
+            self.assertEqual(len(case['attempts']), 50)
+            self.assertGreater(case['clock'].monotonic(), 2.25)
+            self.assertEqual(case['code'], 13)
+            self.assertEqual(case['launches'], [])
+            req = sm.read_request(case['rdir'], 'pause-success')
+            self.assertEqual(req['request_id'], 'pause-success')
+            self.assertEqual(req['command'], 'pause')
+            self.assertEqual(req['run_id'], case['rid'])
+            self.assertEqual(req['target_attempt'], 'att-A')
+            self.assertIsNone(sm.read_ack(case['rdir'], 'pause-success'))
+            self.assertFalse(os.path.exists(case['ack_path']))
+            payload = json.loads(case['output'])
+            self.assertEqual(payload['status'], 'unresolved')
+            self.assertTrue(payload['unresolved'])
+            self.assertEqual(payload['run_id'], case['rid'])
+            self.assertEqual(payload['request_id'], 'pause-success')
+            self.assertEqual(payload['command'], 'pause')
+            self.assertIn('retrieve', payload)
+            self.assertIn('training_session.py result %s pause-success' % case['rid'],
+                          payload['retrieve'])
+            self.assertIn('--runs-root', payload['retrieve'])
+            self.assertEqual(sorted(os.listdir(case['req_dir'])),
+                             sorted([case['sentinel_name'], 'pause-success.json']))
+            self.assertEqual(case['sentinel_bytes'], b'foreign-temp-keep')
+            self.assertEqual(sorted(os.listdir(case['ack_dir'])), [])
+            self.assertEqual(case['status_after'], case['status_before'])
+
+    def test_restart_expiry_after_last_replace_retry(self):
+        budgets = (
+            ('restart-b010', 0.10, 6, 14, 0.10),
+            ('restart-b222', 2.22, 49, 14, 2.22),
+            ('restart-b225', 2.25, 50, 14, 2.25),
+            ('restart-b230', 2.30, 50, 1, 2.275),
+        )
+        for case_name, budget, expected_attempts, expected_exit, expected_elapsed in budgets:
+            with self.subTest(command='resume', budget=budget):
+                case = self._run_cli_publication(
+                    case_name, 'resume', 'stopped', budget, case_name, 'transient')
+                self.assertEqual(len(case['attempts']), expected_attempts)
+                self.assertEqual(len(case['sleeps']), expected_attempts)
+                self.assertEqual(case['code'], expected_exit)
+                self._assert_failed_publication_clean(case)
+                if expected_exit == 14:
+                    payload = self._assert_expired_payload(case)
+                    self.assertNotEqual(payload['target_attempt'], 'att-A')
+                else:
+                    self.assertIn('ERROR: PermissionError', case['output'])
+                    self.assertIn('transient sharing violation', case['output'])
+                    self.assertAlmostEqual(budget - case['clock'].monotonic(), 0.025,
+                                           places=9)
+                self.assertAlmostEqual(case['clock'].monotonic(), expected_elapsed, places=9)
+                self.assertAlmostEqual(sum(case['sleeps']), expected_elapsed, places=9)
+
+        with self.subTest(command='resume', replace='non_transient'):
+            case = self._run_cli_publication(
+                'restart-nontrans', 'resume', 'stopped', 2.25, 'restart-nontrans',
+                'non_transient')
+            self.assertEqual(len(case['attempts']), 1)
+            self.assertEqual(case['sleeps'], [])
+            self.assertEqual(case['code'], 1)
+            self.assertIn('ERROR: OSError', case['output'])
+            self.assertIn('non-transient write failure', case['output'])
+            self._assert_failed_publication_clean(case)
 
     def test_paused_save_resume_stop_before_one_poll_stop_wins_all_orderings(self):
         for idx, order in enumerate(itertools.permutations(('save', 'resume', 'stop'))):
