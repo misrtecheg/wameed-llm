@@ -268,7 +268,7 @@ P5.3 handoff (not started in P5.2):
 
 ## 7. P5.3 implementation record
 
-**Snapshot:** P5.3 starts at `0c1bbe8e3bbfb64985cedbc383de659f007ac79f` (after separately approved E1 work; 114 tracked files and 85 Python files at this starting point). Its three implementation commits are `b838b7aae2dc674dd2df3ed58ff45dbd13cdb3fd` (Item 1), `abe14118697ea6f3b65418f2f70eeda6a4fa88d6` (Item 2) and `479196ac2988572060b91fe95ecbbf83cd2f7fc0` (Item 3); Item 4 is this documentation change. Sections 1–6 remain the historical P5.1 contract and P5.2 implementation record, including the original 76-row map and E1 additions. P5.3 added 2 tracked files, modified 4 tracked files, and moved, renamed or deleted none.
+**Snapshot:** P5.3 starts at `0c1bbe8e3bbfb64985cedbc383de659f007ac79f` (after separately approved E1 work; 114 tracked files and 85 Python files at this starting point). Its three implementation commits are `b838b7aae2dc674dd2df3ed58ff45dbd13cdb3fd` (Item 1), `abe14118697ea6f3b65418f2f70eeda6a4fa88d6` (Item 2) and `479196ac2988572060b91fe95ecbbf83cd2f7fc0` (Item 3); Item 4 is this documentation change. Sections 1–6 remain the historical P5.1 contract and P5.2 implementation record, including the original 76-row map and E1 additions. P5.3 added 2 tracked files, modified 8 tracked files (4 implementation/test files and these 4 documentation files), and moved, renamed or deleted none.
 
 ### Actual new paths and active callers — 2 tracked additions
 
@@ -277,7 +277,7 @@ P5.3 handoff (not started in P5.2):
 | `wameed/training/optimization.py` | Shared `set_learning_rate` (applies the LR to every optimizer parameter group) and `accumulate_and_step` (scaled backward; at the one safe boundary unscale, clip, scaler step/update, `zero_grad(set_to_none=True)`, scale-drop detection and one `note_optimizer_attempt`; a non-boundary batch returns `(False, None)`; imports only `torch`; 38 lines). | `wameed/training/engine.py` calls both operations per batch; exercised through both legacy trainers and `tests/integration/test_resume_parity.py`. |
 | `wameed/training/engine.py` | `TrainingEngine` with explicit dependencies and the one shared batch loop: `run` (61 lines, L51–L111, one iterator loop), `_handle_save` (49 lines, L113–L161, two loop nodes), `_handle_validation` (14 lines, L163–L176), `_verify_boundary` (14 lines, L178–L191) and `_dispatch_boundary` (9 lines, L193–L201); 201 lines; imports only standard-library `time` and `wameed.training.optimization`. | The `train_epoch` compatibility wrappers in `trainer/train_pretrain.py` and `trainer/train_full_sft.py`; `tests/integration/test_resume_parity.py` `EngineForwardingTests`. |
 
-### Modified tracked paths — 4
+### Modified tracked paths — 8
 
 | Path | P5.3 change | Compatibility retained |
 |---|---|---|
@@ -285,6 +285,7 @@ P5.3 handoff (not started in P5.2):
 | `trainer/train_full_sft.py` | Same extraction and 42-line forwarding wrapper (L48–L89; 554 → 452 lines). SFT guard functions and local `check_base_weight`/`check_training_data` remain in place. | Same preserved entrypoint/hook surface as pretraining, including SFT base/data guards and metadata behavior. |
 | `wameed/training/strategies/base.py` | Ownership docstring updated to state that entry points own the outer epoch loop and shared `TrainingEngine` owns the batch loop (73 lines, unchanged count). | Strategy contract and shared dataset/metadata behavior unchanged. |
 | `tests/integration/test_resume_parity.py` | Item 1 adds 5 deterministic characterization/save-reuse cases (4 `CharacterizationTests` plus 1 `SaveReuseTests`; 7 → 12 cases, 475 → 1,447 lines); Item 3 adds 3 `EngineForwardingTests` (forwarding once with correct dependencies, actual verification rejection, thin wrappers with no batch loops; 12 → 15 cases, 1,647 lines). | All 7 earlier compatibility cases and direct script runners remain; tests work without temporary files or Git history. |
+| `docs/architecture.md`, `docs/architecture.ar.md`, `docs/migration.md`, `docs/migration.ar.md` | Item 4 updates the status headers and appends the P5.3 implementation records (section 7 here; section 11 in migration). | Historical sections, the 76-row map, E1 additions and P5.2 records preserved; documentation only, no code or test change. |
 
 ### Ownership, active callers and wrapper compatibility
 

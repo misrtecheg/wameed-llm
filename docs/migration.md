@@ -310,7 +310,7 @@ All four documentation files — `docs/architecture.md`, `docs/architecture.ar.m
 
 ## 11. P5.3 implementation record and verification
 
-**Snapshot:** P5.3 starts at `0c1bbe8e3bbfb64985cedbc383de659f007ac79f` (after separately approved E1 work; 114 tracked files at this starting point). Its three implementation commits are `b838b7aae2dc674dd2df3ed58ff45dbd13cdb3fd` (Item 1), `abe14118697ea6f3b65418f2f70eeda6a4fa88d6` (Item 2) and `479196ac2988572060b91fe95ecbbf83cd2f7fc0` (Item 3); Item 4 is this documentation change. P5.3 changes tracked files from 114 to 116: 2 additions, 4 modifications, 0 deletions and 0 renames. No legacy path was moved, renamed or deleted; the E1 additions, the P5.0 76-row inventory, the P5.1 corrections and the P5.2 record in section 10 remain unchanged.
+**Snapshot:** P5.3 starts at `0c1bbe8e3bbfb64985cedbc383de659f007ac79f` (after separately approved E1 work; 114 tracked files at this starting point). Its three implementation commits are `b838b7aae2dc674dd2df3ed58ff45dbd13cdb3fd` (Item 1), `abe14118697ea6f3b65418f2f70eeda6a4fa88d6` (Item 2) and `479196ac2988572060b91fe95ecbbf83cd2f7fc0` (Item 3); Item 4 is this documentation change. P5.3 changes tracked files from 114 to 116: 2 additions, 8 modifications (4 implementation/test files plus these 4 documentation files), 0 deletions and 0 renames. No legacy path was moved, renamed or deleted; the E1 additions, the P5.0 76-row inventory, the P5.1 corrections and the P5.2 record in section 10 remain unchanged.
 
 ### Actual new paths and active callers — 2 tracked additions
 
@@ -319,7 +319,7 @@ All four documentation files — `docs/architecture.md`, `docs/architecture.ar.m
 | `wameed/training/optimization.py` | Shared `set_learning_rate` (applies the LR to every optimizer parameter group) and `accumulate_and_step` (scaled backward; at the one safe boundary unscale, clip, scaler step/update, `zero_grad(set_to_none=True)`, scale-drop detection and one `note_optimizer_attempt`; non-boundary returns `(False, None)`; imports only `torch`; 38 lines). | `wameed/training/engine.py` calls both operations per batch; exercised through both legacy trainers and `tests/integration/test_resume_parity.py`. |
 | `wameed/training/engine.py` | `TrainingEngine` explicit-dependency class and one shared batch loop: `run` (61 lines, L51–L111, one iterator loop), `_handle_save` (49 lines, L113–L161, two loop nodes), `_handle_validation` (14 lines, L163–L176), `_verify_boundary` (14 lines, L178–L191), `_dispatch_boundary` (9 lines, L193–L201); 201 lines; imports only standard-library `time` and `wameed.training.optimization`. | The `train_epoch` compatibility wrappers in `trainer/train_pretrain.py` and `trainer/train_full_sft.py`; `tests/integration/test_resume_parity.py` `EngineForwardingTests`. |
 
-### Modified tracked paths — 4
+### Modified tracked paths — 8
 
 | Path | P5.3 change | Compatibility retained |
 |---|---|---|
@@ -327,12 +327,13 @@ All four documentation files — `docs/architecture.md`, `docs/architecture.ar.m
 | `trainer/train_full_sft.py` | Same extraction and 42-line forwarding wrapper (L48–L89; 554 → 452 lines); SFT guards and local `check_base_weight`/`check_training_data` remain. | Same preserved entrypoint/hook surface, including SFT base/data guards and metadata behavior. |
 | `wameed/training/strategies/base.py` | Ownership docstring updated: entry points own the outer epoch loop and shared `TrainingEngine` owns the batch loop (73 lines, unchanged count). | Strategy contract and shared dataset/metadata behavior unchanged. |
 | `tests/integration/test_resume_parity.py` | Item 1 adds 5 deterministic characterization/save-reuse cases (4 `CharacterizationTests` plus 1 `SaveReuseTests`; 7 → 12 cases, 475 → 1,447 lines); Item 3 adds 3 `EngineForwardingTests` (forwarding once with correct dependencies, actual verification rejection, thin wrappers with no batch loops; 12 → 15 cases, 1,647 lines). | All 7 earlier compatibility cases and direct script runners remain; tests work without temporary files or Git history. |
+| `docs/architecture.md`, `docs/architecture.ar.md`, `docs/migration.md`, `docs/migration.ar.md` | Item 4 updates the status headers and appends the P5.3 implementation records (section 7 in architecture; section 11 here). | Historical sections, the 76-row map, E1 additions and P5.2 records preserved; documentation only, no code or test change. |
 
 ### Mapping notes and deferred targets
 
 - `wameed/training/engine.py` and `wameed/training/optimization.py` now occupy planned targets previously deferred in section 10. Still deferred to separately approved stages: `wameed/training/schedules.py`, `wameed/training/sampling.py`, `wameed/training/validation.py`, `wameed/config/training.py`, the other `wameed/*` component modules, storage/checkpoint distribution from `trainer/trainer_utils.py`, session/control distribution and CLI split, model/tokenization/data split (including the Transformers dependency decision), evaluation/serving/export entrypoint extraction, test relocation under `tests/**`, the P5.10 root README/documentation split and retention/cleanup.
 - `tests/integration/test_resume_parity.py` remains at the planned target path listed for `trainer/test_p4_resume.py` and now has 15 cases (7 → 15) and 1,647 lines. Future relocation of `trainer/test_p4_resume.py` must merge or retain all 8 old cases, its subprocess CLI runner and Windows process cleanup, and must not overwrite the P5.2/P5.3 file. `tests/integration/test_sft_base.py` remains unchanged at 17 cases and still occupies one planned target path for `trainer/test_p1_protections.py` (52 collected cases still in place); it must not be overwritten either.
-- Exactly 2 tracked files were added and 4 modified; no row in the 76-row map was deleted or retargeted. The approved tree index remains 292 entries (including directories, examples and conditional paths) and is not a Git file quota.
+- Exactly 2 tracked files were added and 8 modified; no row in the 76-row map was deleted or retargeted. The approved tree index remains 292 entries (including directories, examples and conditional paths) and is not a Git file quota.
 
 ### Responsibilities moved, retained compatibility and wrapper behavior
 
