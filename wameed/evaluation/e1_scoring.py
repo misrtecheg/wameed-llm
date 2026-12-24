@@ -396,14 +396,10 @@ def _group_summaries(records: list[dict], key_name: str) -> dict:
     return {key: _accuracy_block(grouped[key]) for key in sorted(grouped)}
 
 
-def score_choice_rows(model, tokenizer, adapter: dict, rows: list[dict], *, max_input_tokens: int = 340) -> dict:
-    """Score all rows, retaining every record and reporting paired/family/strata results."""
-    if not isinstance(rows, list):
-        raise E1ValidationError("choice rows must be a list")
-    scored = [
-        score_choice_row(model, tokenizer, adapter, row, max_input_tokens=max_input_tokens)
-        for row in rows
-    ]
+def summarize_scored_choice_rows(scored: list[dict]) -> dict:
+    """Summarize already-scored choice rows without any model access."""
+    if not isinstance(scored, list):
+        raise E1ValidationError("scored choice rows must be a list")
     tasks = {r.get("task") for r in scored}
     summary = {
         "row_count": len(scored),
@@ -512,8 +508,19 @@ def score_choice_rows(model, tokenizer, adapter: dict, rows: list[dict], *, max_
             "by_family": family_details,
         }
 
-    summary["rows"] = scored
+    summary["rows"] = list(scored)
     return summary
+
+
+def score_choice_rows(model, tokenizer, adapter: dict, rows: list[dict], *, max_input_tokens: int = 340) -> dict:
+    """Score all rows, retaining every record and reporting paired/family/strata results."""
+    if not isinstance(rows, list):
+        raise E1ValidationError("choice rows must be a list")
+    scored = [
+        score_choice_row(model, tokenizer, adapter, row, max_input_tokens=max_input_tokens)
+        for row in rows
+    ]
+    return summarize_scored_choice_rows(scored)
 
 
 def plan_validation_windows(

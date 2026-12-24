@@ -238,6 +238,11 @@ def _diagnostic_text_units(records: list[dict]):
     return units
 
 
+def diagnostic_text_units(records: list[dict]):
+    """Public wrapper used by the freeze workflow for training-overlap screening."""
+    return _diagnostic_text_units(records)
+
+
 def reconcile_validation_sources(
     wiki_articles: list[dict],
     pretrain_rows: list[dict],
