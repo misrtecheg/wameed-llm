@@ -1,8 +1,8 @@
 [العربية](architecture.ar.md)
 
-# Wameed P5.1 architecture contract
+# Wameed architecture contract — P5.1 baseline and P5.2 implementation record
 
-**Status:** P5.1 documentation contract, 23 December 2026. This page defines the component boundaries, dependency directions, ownership and handoff rules, and reproducible starting-tree measurements for the approved P5 tree. It pairs with the inventory in [migration.md](migration.md). It moves, creates or renames no source file, adds no package scaffolding, authorizes no cleanup or retention change and does not start P5.2. The approved unified tree remains the destination authority; internal module APIs and the extraction order remain proposals for per-change review.
+**Status:** P5.1 documentation contract (23 December 2026), extended in P5.2 (24 December 2026) by the implementation record in section 6. This page defines the component boundaries, dependency directions, ownership and handoff rules, and reproducible measurements for the approved P5 tree. It pairs with the inventory in [migration.md](migration.md). P5.1 created documentation only and authorized no source move, package scaffolding, cleanup or retention change. P5.2 separately implements the bounded items in section 6 without moving legacy `trainer/`, `model/`, `dataset/` or `scripts/` paths, changing cleanup/retention or starting P5.3. The approved unified tree remains the destination authority; internal module APIs and the extraction order remain proposals for per-change review.
 
 ## 1. Approved destination and phase boundaries
 
@@ -156,6 +156,112 @@ This order is a proposal for per-change review, not an approved step schedule; e
 
 ## 5. Scope and verification of this contract
 
-This contract authorizes documentation only: no source relocation, package scaffolding, shared engine implementation, broad refactor, cleanup, CI, README split or P5.2 work. It keeps `LICENSE` and `NOTICE.md`, all local artifacts, the single-writer exclusion, generation selection, checkpoint formats and the exit 13/14 distinction unchanged. The [migration.md](migration.md) pair remains the inventory and path-mapping authority; this pair is the architecture reference for moves that follow.
+This contract authorizes documentation only: no source relocation, package scaffolding, shared engine implementation, broad refactor, cleanup, CI, README split or P5.2 work. It keeps `LICENSE` and `NOTICE.md`, all local artifacts, the single-writer exclusion, generation selection, checkpoint formats and the exit 13/14 distinction unchanged. The [migration.md](migration.md) pair remains the inventory and path-mapping authority; this pair is the architecture reference for moves that follow. The separately approved P5.2 implementation is recorded in section 6; it changed only the paths, tests and compatibility surfaces listed there and does not alter the P5.1 contract snapshot in sections 1–5.
 
 Before commit, both architecture files are checked together with both migration files: matching section and table structure, identical paths, requirements, commands and anchors in both languages, working local links (including language toggles), accurate historical test counts and measurement reconciliation, and absence of personal paths, local evidence files, raw logs or copies of the external design. The checks are documentation checks only; they do not move or execute training code.
+
+## 6. P5.2 implementation record
+
+**Snapshot:** P5.2 starts at `3ace9824e0764994e4539e1280182c1811836cca` and its five implementation commits are `56adf06` (Item 1), `0359767` (Item 2), `d96ac97` (Item 3), `9c2a83d` (Item 4) and `12d4312` (Item 5). Sections 1–5 remain the historical P5.1 contract and the `d4cb6dc` measurement snapshot; this section records what P5.2 actually added, moved, retained and deferred. No legacy path was moved, renamed or deleted, and no runtime dependency was removed.
+
+### Actual new paths and active callers — 10 tracked additions
+
+| Path | Role implemented in P5.2 | Active caller(s) |
+|---|---|---|
+| `wameed/__init__.py` | Lightweight package initializer, docstring only (5 lines). | Imported implicitly by `wameed.training.*` imports from both trainers and tests. |
+| `wameed/training/__init__.py` | Lightweight training package initializer, docstring only (4 lines). | Package parent for `wameed.training.context` and stage strategies. |
+| `wameed/training/context.py` | `TrainingContext` attempt-local state with `__slots__`, explicit references, start/committed positions, publication expectations, optimizer-attempt flag, `initialize`, `note_optimizer_attempt`, `publication_kwargs`, `record_commit` and `should_publish` (133 lines). | `trainer/train_pretrain.py`, `trainer/train_full_sft.py`, `tests/integration/test_resume_parity.py`, `trainer/test_p4_recovery.py`. |
+| `wameed/training/strategies/__init__.py` | Package docstring only (1 line). | Package parent for strategy imports. |
+| `wameed/training/strategies/base.py` | `TrainingStrategy` contract plus shared `prepare_datasets` and `build_run_metadata` (73 lines). | Subclassed by both concrete strategies; imported directly by `tests/integration/test_sft_base.py` and indirectly through both trainers. |
+| `wameed/training/strategies/pretrain.py` | Stateless `PretrainingStrategy` (36 lines): combined resume/warm-start refusal, managed-resume `init_from='none'`, `init_model` service delegation. | `trainer/train_pretrain.py` constructs `STRATEGY = PretrainingStrategy()` and calls its five methods; `tests/integration/test_sft_base.py`. |
+| `wameed/training/strategies/full_sft.py` | Stateless `FullSFTStrategy` (138 lines): base/data startup guards, output alias guard, base selection/legacy evidence/frozen cross-check, model loading/tokenizer identity, SFT metadata fields. | `trainer/train_full_sft.py` constructs `STRATEGY = FullSFTStrategy()` and calls its methods; `tests/integration/test_sft_base.py`. |
+| `tests/fixtures/synthetic_runs.py` | Test-only bounded worker rendezvous fixture for pause/recovery synchronization (284 lines); production trainers never import it. | `trainer/test_p4_resume.py` and its test-only worker rendezvous. |
+| `tests/integration/test_resume_parity.py` | 7 context/loop compatibility cases: explicit context state, independent in-process invocations, failed-save retry, commit advancement, scaler skip, old `train_epoch` signature and terminal resume (475 lines). | Directly run as a suite; imports both trainers and `TrainingContext`. |
+| `tests/integration/test_sft_base.py` | 17 strategy contract and entrypoint refusal cases (12 contract unit cases plus 5 real entrypoint/wiring cases; 660 lines). | Directly run as a suite; imports concrete strategies and launches both trainer entrypoints in isolated subprocesses. |
+
+### Modified tracked paths — 8
+
+| Path | P5.2 change | Compatibility retained |
+|---|---|---|
+| `trainer/session_manager.py` | Item 2 closes the request/reservation publication deadline gap: optional deadline on `atomic_replace`, `_PublicationDeadline`, `_atomic_write_json_before_deadline`, deadline rechecks before replace attempts, reconciliation after expiry, and ack completion once a request published. | Standard-library-only compatibility module; existing request/ack schemas, lock files, exit 13/14 payloads and stop priority remain. |
+| `trainer/train_pretrain.py` | Items 4–5 wire `TrainingContext`, `STRATEGY`/`_STAGE` and a `SimpleNamespace` of services; startup, model loading, dataset/validation preparation and run metadata delegate to `PretrainingStrategy`. | CLI flags/defaults, exit codes, Windows import order, module globals, old `train_epoch` signature and `train_epoch` batch loop remain. |
+| `trainer/train_full_sft.py` | Items 4–5 wire `TrainingContext`, `STRATEGY`/`_STAGE` and services; base/data guards, output alias guard, base selection/legacy/frozen logic, model loading/tokenizer identity, dataset/validation preparation and metadata delegate to `FullSFTStrategy`. | CLI/import order/hooks remain; `check_base_weight` and `check_training_data` stay in the trainer for the isolated corpus test; SFT `train_epoch` loop remains. |
+| `trainer/test_p4_control.py` | Item 2 adds 3 deadline-bounded publication/reconciliation cases (23 → 26). | All earlier cases and patch points remain. |
+| `trainer/test_p4_sessions.py` | Item 2 adds 1 pause/resume expiry-after-temp-preparation case (26 → 27). | All earlier concurrency/deadline cases remain. |
+| `trainer/test_p4_resume.py` | Item 1 makes pause/recovery holds deterministic at scoped run/attempt/epoch/batch points and adds 1 late-pause safe-boundary case (7 → 8). | All earlier resume cases, child cleanup and CLI checks remain. |
+| `trainer/test_p4_recovery.py` | Item 4 constructs `TrainingContext` in `SaveScheduleTests` and passes `ctx=ctx` to `train_epoch`. | All 8 cases and runpy trainer hooks remain. |
+| `tests/architecture/test_imports.py` | Item 3 hardens the scanner (11 → 16 cases): empty-scan refusal, nested legacy/alias imports, third-party imports in standard-library-only components and package initializers, runtime checkpoints/loading isolation, and dynamic imports reported as limitations. | Existing boundary/cycle checks remain; the current tree scan is clean. |
+
+### Responsibilities moved and retained
+
+| Responsibility | P5.2 implementation | Retained outside or boundary |
+|---|---|---|
+| Startup and output guards | `check_startup` refuses invalid stage startup before destinations/data/loading; SFT `check_output_paths` refuses output aliasing the base weight before destination binding and directory creation; pretraining refuses combined full resume and warm start. | Entrypoints still resolve destination paths, check destination binding, create directories, enforce fresh/overwrite rules and own managed-session setup. |
+| Base selection, loading and metadata | SFT `prepare_startup`/`load_model` own verified base selection, legacy opt-in/digest/absent-record rules, frozen `run.json` cross-checks, managed-resume fresh load with frozen weight digest, tokenizer identity refusal and SFT metadata fields; pretraining delegates `init_model_protected`; both share `build_run_metadata`. | `check_base_weight`, `check_training_data`, `inspect_completion_record`, `legacy_base_evidence`, `build_and_load_model` implementations stay in `trainer/train_full_sft.py` and `trainer/trainer_utils.py`; checkpoint/resume mechanics stay in trainers/services. |
+| Dataset and validation preparation | Shared `prepare_datasets` builds the training dataset through the injected factory, checks/builds opt-in independent validation data, logs bilingual status and sets session validation status. | Dataset order/classes, causal LM shift/padding, assistant-only SFT masking, loaders/samplers, validation schedule/evaluator and `train_epoch` batch iteration remain in `trainer/`, `dataset/` and `trainer/validation.py`. |
+| Attempt-local state | `TrainingContext` holds explicit attempt collaborators, positions, publication expectations and optimizer-attempt flag; `publication_kwargs` feeds `commit_generation`, `record_commit` advances expectations only after success, and `should_publish` reflects work attempted. | Model/tokenizer/optimizer/scaler references, plan/durable counters, session observer, filesystem/process effects, RNG/optimizer mutation and all loop mechanics remain in trainers/session; the context performs no direct I/O or global mutation. |
+| Dependency injection | Both trainers construct a `SimpleNamespace` service object explicitly. `wameed/training/context.py` imports nothing; strategy modules import only standard-library `os` and `wameed.training.strategies.base`; package initializers are docstrings only. | `wameed/` does not import `trainer`, `model`, `dataset`, `scripts` or `runtime.sessions`; all legacy imports in trainers and tests remain as compatibility paths. |
+
+### Compatibility paths and runtime dependencies retained
+
+- Both legacy entrypoints remain the active CLIs with unchanged flags, defaults, exit codes, root `sys.path` append and Windows import order (`datasets` before torch); module globals (`session`, `val_ds`, `args`, `model`, `optimizer`, `scaler`) and test patch points remain available. `train_epoch` accepts the old call signature and creates/initializes a compatibility `TrainingContext` when `ctx` is omitted; callers may pass an initialized `ctx`. `check_base_weight`/`check_training_data` remain local to `trainer/train_full_sft.py` for the isolated source test. `trainer/session_manager.py` remains the compatibility module. `trainer/trainer_utils.py`, `trainer/validation.py`, `model/`, `dataset/` and `scripts/` were not moved or changed in P5.2; no CLI flags, checkpoint keys/schema, ignore rules, cleanup or retention policy changed.
+- **Legacy Transformers imports versus target dependency rules:** the section 2 `model` row is the target rule for the planned `wameed/model/*` package (no project imports, standard library and torch only). The current legacy `model/model_wameed.py` still imports `transformers` (`ACT2FN`, `PreTrainedModel`, `GenerationMixin`, `PretrainedConfig`, `MoeCausalLMOutputWithPast`) and `torch`; `model/model_lora.py` uses `torch`; `requirements.txt` keeps `transformers==4.57.6`, `datasets==3.6.0` and the torch runtime dependency. P5.2 neither moved the model nor removed or silently altered any runtime dependency. Before future extraction to `wameed/model/*`, either the target rule or a separately approved dependency/packaging decision must cover the model's actual imports; the scanner's standard-library-only checks apply to `wameed` package initializers, `config`, `storage` and `runtime.sessions`, not to legacy `model/`.
+
+### Recomputed UTF-8 splitlines() metrics
+
+Method: list tracked `.py` paths from the commit tree (`git ls-tree -r --name-only <rev>`), read each blob, decode UTF-8 and count `str.splitlines()` (including an unterminated final line). The P5.1 snapshot at `d4cb6dc` is preserved in section 4; P5.2 snapshots are:
+
+| Revision | Python files | Non-test | Test | Non-test files over 400 lines | Test files over 500 lines |
+|---|---|---|---|---|---|
+| `d4cb6dc` (P5.1 start) | 51 | 41 | 10 | 13 | 8 |
+| `3ace9824` (P5.2 start) | 53 | 41 | 12 | 13 | 9 |
+| `12d4312` (P5.2 implementation end) | 63 | 48 | 15 | 13 | 10 |
+
+`3ace9824` already has 53 Python files, 13 non-test files over 400 lines and 9 test files over 500 lines compared with 51/13/8 before P5.1 (the added P5.1 files were two architecture tests and no non-test files). P5.2 adds 10 tracked Python files (7 package files and 3 test/fixture files), so at `12d4312` there are 63 Python files (48 non-test, 15 test), 13 non-test files over 400 lines and 10 test files over 500 lines.
+
+#### Non-test files over 400 lines at `12d4312` — 13
+
+| File | Lines |
+|---|---|
+| `trainer/trainer_utils.py` | 2,718 |
+| `trainer/session_manager.py` | 2,214 |
+| `dataset/build_sft_corpus.py` | 1,219 |
+| `scripts/training_session.py` | 982 |
+| `trainer/runtime_resolution.py` | 726 |
+| `dataset/build_arabic_corpus.py` | 718 |
+| `trainer/train_full_sft.py` | 554 |
+| `trainer/train_agent.py` | 485 |
+| `trainer/train_pretrain.py` | 470 |
+| `trainer/train_ppo.py` | 444 |
+| `dataset/fetch_wikipedia_ar.py` | 431 |
+| `scripts/web_demo.py` | 426 |
+| `dataset/arabic_extra.py` | 412 |
+
+#### Test files over 500 lines at `12d4312` — 10
+
+| File | Lines |
+|---|---|
+| `trainer/test_review_corrections.py` | 5,320 |
+| `trainer/test_p4_sessions.py` | 2,304 |
+| `tests/architecture/test_imports.py` | 1,643 |
+| `trainer/test_p4_control.py` | 1,449 |
+| `trainer/test_p4_validation.py` | 1,411 |
+| `trainer/test_p4_resume.py` | 1,349 |
+| `trainer/test_p1_protections.py` | 873 |
+| `tests/integration/test_sft_base.py` | 660 |
+| `trainer/test_p4_recovery.py` | 544 |
+| `trainer/test_p3_runtime.py` | 510 |
+
+**Thresholds remain review prompts:** the count of non-test files over 400 lines is unchanged at 13 while individual files moved (`trainer/session_manager.py` 2,061 → 2,214; `scripts/training_session.py` 966 → 982; `trainer/train_full_sft.py` 601 → 554; `trainer/train_pretrain.py` 459 → 470); `context.py` (133) and the strategies stay below 400. Test files over 500 lines rose from 8 to 10: `tests/architecture/test_imports.py` (1,643) and `tests/integration/test_sft_base.py` (660) join the list, while `trainer/test_p4_sessions.py` (1,664 → 2,304), `trainer/test_p4_control.py` (775 → 1,449), `trainer/test_p4_resume.py` (1,178 → 1,349) and `trainer/test_p4_recovery.py` (532 → 544) grew with new coverage. Each threshold triggers responsibility review; P5.2 does not split files to satisfy a line quota.
+
+### Remaining duplication and P5.3 handoff
+
+`train_epoch` remains the principal duplicated loop: at `12d4312` it is 145 lines in each trainer (`trainer/train_pretrain.py` L47–L191 and `trainer/train_full_sft.py` L47–L191) with textually identical 8,338-character bodies. The growth from 135 lines at `d4cb6dc` reflects explicit `TrainingContext` threading, not extraction. Other section 4 duplication remains because storage, checkpoint and session distribution is not part of P5.2: `sha256_file`, Windows atomic/fsync helpers and lock logic still have separate definitions. SFT base guards remain in one trainer file and are supplied to the strategy as services, avoiding a second authorization copy.
+
+P5.3 handoff (not started in P5.2):
+
+- Implement `TrainingEngine` (approved path `wameed/training/engine.py`) owning the one shared batch loop for pretraining and full SFT per section 3: accumulation window, forward/backward through the model with stage-prepared batches, clipping, scaler/optimizer step, logging/metrics values, and the safe-boundary order (metrics/progress, save, validation, control/ack settlement); return control on completion, pause, stop or failure.
+- Replace the duplicated `train_epoch` bodies in both trainers with compatibility calls into the engine while keeping both legacy entrypoints, old signatures, module globals/test patch points, CLI defaults/exit codes/import order and existing test hooks working. Error, session and checkpoint publication mechanics remain injected services; the engine must not import `runtime.sessions`, `trainer/`, `model/`, `dataset/` or `scripts/`.
+- Extend `TrainingContext` or its explicit handoff as needed for remaining attempt collaborators (model/tokenizer/optimizer/scaler references and plan counters) without adding filesystem writes, process control, session/control files, global state or silent RNG/optimizer mutation.
+- Keep stage policy in `PretrainingStrategy` and `FullSFTStrategy`; move remaining stage-specific batch/target rules that belong to strategy/engine boundaries (pretraining causal LM shift/padding and SFT assistant-only masking behavior) only through interfaces that preserve dataset order, causal shift/padding, assistant-only targets, validation opt-in/schedule, checkpoint keys/formats, save/validation schedules and resume parity.
+- Leave auxiliary trainers, `trainer/trainer_utils.py` storage/checkpoint distribution, session/control distribution, model/tokenizer/data split (including the Transformers dependency decision), evaluation/serving/export entrypoint extraction, test relocation, the P5.10 documentation split and retention/cleanup for their separately approved stages. Reconcile the planned test target paths without overwriting the new P5.2 integration files, as recorded in the [migration.md](migration.md) P5.2 record.
