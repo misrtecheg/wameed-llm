@@ -82,6 +82,10 @@ class _ControlLockDeadline(RuntimeError):
     """Internal signal that a caller-supplied deadline expired while acquiring the control lock."""
 
 
+class _PublicationDeadline(RuntimeError):
+    """Internal signal that a deadline expired before a request file was published."""
+
+
 def utc_now_iso():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
@@ -94,16 +98,21 @@ def _fsync_file(fh):
         pass
 
 
-def atomic_replace(tmp, path):
+def atomic_replace(tmp, path, deadline=None):
     """os.replace with bounded retries for transient Windows sharing violations.
 
     On Windows a concurrent status/watch reader can briefly hold the destination open;
     MoveFileEx then fails with access/sharing errors even though the rename is valid.
     Retrying the same replace keeps the write atomic and prevents a transient reader from
-    failing the training loop. / إعادة محاولة الاستبدال الذري عند تعارض قفل ويندوز المؤقت
+    failing the training loop.  When ``deadline`` is supplied, the remaining budget is
+    checked immediately before every still-uncommitted replace attempt and retry sleeps
+    are bounded by that remaining time; a successful replace always counts as published.
+    / إعادة محاولة الاستبدال الذري عند تعارض قفل ويندوز المؤقت
     """
     last = None
     for attempt in range(50):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _PublicationDeadline()
         try:
             os.replace(tmp, path)
             return
@@ -112,8 +121,44 @@ def atomic_replace(tmp, path):
             if not transient:
                 raise
             last = exc
-            time.sleep(min(0.005 * (attempt + 1), 0.05))
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _PublicationDeadline()
+                time.sleep(min(0.005 * (attempt + 1), 0.05, remaining))
+            else:
+                time.sleep(min(0.005 * (attempt + 1), 0.05))
     raise last
+
+
+def _atomic_write_json_before_deadline(path, payload, deadline):
+    """Prepare and fsync JSON, then publish it only before ``deadline``.
+
+    The admission point is the first successful ``os.replace`` onto ``path``.  The
+    temporary file is prepared first; the shared deadline is rechecked after that
+    preparation and immediately before each still-uncommitted replace attempt.
+    Expiry raises ``_PublicationDeadline`` after removing only this call's temporary
+    file, leaving any existing published request untouched for the caller to reconcile.
+    """
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = '%s.%s.%s.tmp' % (path, os.getpid(), uuid.uuid4().hex[:8])
+    data = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
+    try:
+        with open(tmp, 'wb') as fh:
+            fh.write(data)
+            _fsync_file(fh)
+        if time.monotonic() >= deadline:
+            raise _PublicationDeadline()
+        atomic_replace(tmp, path, deadline=deadline)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return path
 
 
 def atomic_write_json(path, payload):
@@ -679,7 +724,21 @@ def create_request(run_dir, run_id, command, target_attempt, request_id=None, ex
                     return existing
                 raise AdmissionExpired(run_id=run_id, command=command, request_id=request_id,
                                        target_attempt=target_attempt)
-            atomic_write_json(path, req)
+            if deadline is None:
+                atomic_write_json(path, req)
+            else:
+                try:
+                    _atomic_write_json_before_deadline(path, req, deadline)
+                except _PublicationDeadline:
+                    # Expired before the first successful replace onto the request path:
+                    # our own temporary file was removed; reconcile any existing match.
+                    existing = _existing_admission(layout, req, command, run_id,
+                                                   target_attempt, req_id)
+                    if existing is not None:
+                        return existing
+                    raise AdmissionExpired(run_id=run_id, command=command,
+                                           request_id=request_id,
+                                           target_attempt=target_attempt)
             _prune_control_history_locked(run_dir)
             return req
     except _ControlLockDeadline:
@@ -768,7 +827,20 @@ def reserve_restart_request(run_dir, run_id, request_id, target_attempt,
                                        % req_id, 2)
                 raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
                                        target_attempt=target_attempt)
-            atomic_write_json(req_path, req)
+            if deadline is None:
+                atomic_write_json(req_path, req)
+            else:
+                try:
+                    _atomic_write_json_before_deadline(req_path, req, deadline)
+                except _PublicationDeadline:
+                    # Expired before the request reservation was published: only our own
+                    # temporary file is removed and no ack is written for an unqueued request.
+                    if isinstance(read_json(req_path), dict) or isinstance(read_json(ack_path), dict):
+                        raise SessionError('request id %s is already bound / معرف الطلب مستخدم سابقًا'
+                                           % req_id, 2)
+                    raise AdmissionExpired(run_id=run_id, command='resume', request_id=req_id,
+                                           target_attempt=target_attempt)
+            # Once the request is published, finish the ack safely even if the deadline passed.
             atomic_write_json(ack_path, ack)
             _prune_control_history_locked(run_dir)
             return req, ack

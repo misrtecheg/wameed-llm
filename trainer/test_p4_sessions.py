@@ -70,6 +70,19 @@ if signal_prefix:
                         fh.write('failed')
         return ok
     sm.RunLock.acquire = _signalling_acquire
+slow_requests = os.environ.get('P4SLOWREQUEST')
+if slow_requests:
+    _orig_fsync = sm._fsync_file
+    def _slow_request_fsync(fh):
+        name = str(getattr(fh, 'name', '')).replace(chr(92), '/')
+        if '/control/requests/' in name:
+            marker = os.environ.get('P4PUBMARK')
+            if marker:
+                with open(marker, 'a', encoding='utf-8') as mf:
+                    mf.write(name + '\n')
+            time.sleep(float(slow_requests))
+        return _orig_fsync(fh)
+    sm._fsync_file = _slow_request_fsync
 start = os.environ.get('P4START')
 if start:
     ready = os.environ.get('P4READY') or (start + '.ready.' + str(os.getpid()))
@@ -1990,6 +2003,77 @@ class P4SessionTests(unittest.TestCase):
         self.assertEqual(sha256(ckpt2), before_hash2)
         self.assertEqual(self.read_status(rid2).get('attempt_id'), 'att-S')
         self.assertEqual(self.read_status(rid2).get('state'), 'stopped')
+
+    def test_pause_and_resume_expire_after_request_temp_preparation_before_admission(self):
+        rid, rdir, _run = sm.create_run(
+            self.runs, {'stage': 'pretrain',
+                        'paths': {'run_dir': os.path.join(self.runs, 'pub-deadline')}},
+            run_id='pub-deadline')
+        sm.write_status(self.runs, rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': rid, 'stage': 'pretrain',
+            'state': 'running', 'attempt_id': 'att-A'})
+        req_dir = os.path.join(rdir, 'control', 'requests')
+        ack_dir = os.path.join(rdir, 'control', 'acks')
+        marker_pause = os.path.join(self.tmp, 'pubmark-pause.txt')
+        p, calls = self.cli_wrapped(
+            'noop', 'pause', rid, '--runs-root', self.runs,
+            '--request-id', 'pub-pause', '--timeout', '0.5',
+            env_extra={'P4SLOWREQUEST': '1.0', 'P4PUBMARK': marker_pause})
+        self.assertEqual(calls, 0, p.stdout)
+        self.assertEqual(p.returncode, getattr(sm, 'ADMISSION_EXPIRED_EXIT', 14), p.stdout)
+        payload = json.loads(p.stdout)
+        self.assertEqual(payload['status'], 'expired_before_admission')
+        self.assertFalse(payload['admitted'])
+        self.assertFalse(payload['queued'])
+        self.assertNotIn('retrieve', payload)
+        self.assertEqual(payload['command'], 'pause')
+        self.assertEqual(payload['request_id'], 'pub-pause')
+        self.assertTrue(os.path.isfile(marker_pause),
+                        'slow request temp preparation was not reached')
+        self.assertFalse(os.path.exists(os.path.join(req_dir, 'pub-pause.json')))
+        self.assertIsNone(sm.read_ack(rdir, 'pub-pause'))
+        self.assertEqual([n for n in os.listdir(req_dir) if n.endswith('.tmp')], [])
+        self.assertEqual([n for n in os.listdir(ack_dir) if n.endswith('.tmp')]
+                         if os.path.isdir(ack_dir) else [], [])
+
+        sm.write_status(self.runs, rid, {
+            'schema': sm.STATUS_SCHEMA, 'run_id': rid, 'stage': 'pretrain',
+            'state': 'stopped', 'attempt_id': 'att-A', 'published_completion': False})
+        ckdir = os.path.join(rdir, 'checkpoints')
+        os.makedirs(ckdir, exist_ok=True)
+        ckpt = os.path.join(ckdir, 'latest.pth')
+        with open(ckpt, 'wb') as fh:
+            fh.write(b'verified-checkpoint-sentinel')
+        before_hash = sha256(ckpt)
+        count = os.path.join(self.tmp, 'spawn-count-pub-resume.txt')
+        marker_resume = os.path.join(self.tmp, 'pubmark-resume.txt')
+        env = self.env({'P4ROOT': ROOT, 'P4COUNT': count, 'P4SPAWN_MODE': 'noop',
+                        'P4SLOWREQUEST': '1.0', 'P4PUBMARK': marker_resume})
+        p = subprocess.run(
+            [PY, '-B', self.spawn_wrapper, 'resume', rid, '--runs-root', self.runs,
+             '--request-id', 'pub-resume', '--timeout', '0.5'],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace', timeout=60)
+        self.assertEqual(p.returncode, getattr(sm, 'ADMISSION_EXPIRED_EXIT', 14), p.stdout)
+        payload = json.loads(p.stdout)
+        self.assertEqual(payload['status'], 'expired_before_admission')
+        self.assertFalse(payload['admitted'])
+        self.assertFalse(payload['queued'])
+        self.assertNotIn('retrieve', payload)
+        self.assertEqual(payload['command'], 'resume')
+        self.assertEqual(payload['request_id'], 'pub-resume')
+        self.assertTrue(os.path.isfile(marker_resume),
+                        'slow reservation temp preparation was not reached')
+        self.assertFalse(os.path.exists(count))
+        self.assertIsNone(sm.read_request(rdir, 'pub-resume'))
+        self.assertIsNone(sm.read_ack(rdir, 'pub-resume'))
+        self.assertEqual([n for n in os.listdir(req_dir)
+                          if n.endswith('.tmp') or n.startswith('pub-resume')], [])
+        self.assertEqual([n for n in os.listdir(ack_dir)
+                          if n.endswith('.tmp') or n.startswith('pub-resume')], [])
+        self.assertEqual(sha256(ckpt), before_hash)
+        self.assertEqual(self.read_status(rid).get('attempt_id'), 'att-A')
+        self.assertEqual(self.read_status(rid).get('state'), 'stopped')
 
     def test_stop_priority_deadline_admission_with_sixty_four_nonstop(self):
         rid, rdir, _run = sm.create_run(self.runs, {'stage': 'pretrain'}, run_id='deadline-stop')
