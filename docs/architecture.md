@@ -1,8 +1,8 @@
 [العربية](architecture.ar.md)
 
-# Wameed architecture contract — P5.1 baseline and P5.2 implementation record
+# Wameed architecture contract — P5.1 baseline and P5.2–P5.3 implementation records
 
-**Status:** P5.1 documentation contract (23 December 2026), extended in P5.2 (24 December 2026) by the implementation record in section 6. This page defines the component boundaries, dependency directions, ownership and handoff rules, and reproducible measurements for the approved P5 tree. It pairs with the inventory in [migration.md](migration.md). P5.1 created documentation only and authorized no source move, package scaffolding, cleanup or retention change. P5.2 separately implements the bounded items in section 6 without moving legacy `trainer/`, `model/`, `dataset/` or `scripts/` paths, changing cleanup/retention or starting P5.3. The approved unified tree remains the destination authority; internal module APIs and the extraction order remain proposals for per-change review.
+**Status:** P5.1 documentation contract (23 December 2026), extended in P5.2 (24 December 2026) by the implementation record in section 6 and in P5.3 (24 December 2026) by the implementation record in section 7. This page defines the component boundaries, dependency directions, ownership and handoff rules, and reproducible measurements for the approved P5 tree. It pairs with the inventory in [migration.md](migration.md). P5.1 created documentation only and authorized no source move, package scaffolding, cleanup or retention change. P5.2 separately implements the bounded items in section 6 without moving legacy `trainer/`, `model/`, `dataset/` or `scripts/` paths, changing cleanup/retention or starting P5.3. P5.3 separately implements the bounded shared training engine items in section 7 without moving legacy paths, changing cleanup/retention or starting P5.4. The approved unified tree remains the destination authority; internal module APIs and the extraction order remain proposals for per-change review.
 
 ## 1. Approved destination and phase boundaries
 
@@ -265,3 +265,142 @@ P5.3 handoff (not started in P5.2):
 - Extend `TrainingContext` or its explicit handoff as needed for remaining attempt collaborators (model/tokenizer/optimizer/scaler references and plan counters) without adding filesystem writes, process control, session/control files, global state or silent RNG/optimizer mutation.
 - Keep stage policy in `PretrainingStrategy` and `FullSFTStrategy`; move remaining stage-specific batch/target rules that belong to strategy/engine boundaries (pretraining causal LM shift/padding and SFT assistant-only masking behavior) only through interfaces that preserve dataset order, causal shift/padding, assistant-only targets, validation opt-in/schedule, checkpoint keys/formats, save/validation schedules and resume parity.
 - Leave auxiliary trainers, `trainer/trainer_utils.py` storage/checkpoint distribution, session/control distribution, model/tokenizer/data split (including the Transformers dependency decision), evaluation/serving/export entrypoint extraction, test relocation, the P5.10 documentation split and retention/cleanup for their separately approved stages. Reconcile the planned test target paths without overwriting the new P5.2 integration files, as recorded in the [migration.md](migration.md) P5.2 record.
+
+## 7. P5.3 implementation record
+
+**Snapshot:** P5.3 starts at `0c1bbe8e3bbfb64985cedbc383de659f007ac79f` (after separately approved E1 work; 114 tracked files and 85 Python files at this starting point). Its three implementation commits are `b838b7aae2dc674dd2df3ed58ff45dbd13cdb3fd` (Item 1), `abe14118697ea6f3b65418f2f70eeda6a4fa88d6` (Item 2) and `479196ac2988572060b91fe95ecbbf83cd2f7fc0` (Item 3); Item 4 is this documentation change. Sections 1–6 remain the historical P5.1 contract and P5.2 implementation record, including the original 76-row map and E1 additions. P5.3 added 2 tracked files, modified 4 tracked files, and moved, renamed or deleted none.
+
+### Actual new paths and active callers — 2 tracked additions
+
+| Path | Role implemented in P5.3 | Active caller(s) |
+|---|---|---|
+| `wameed/training/optimization.py` | Shared `set_learning_rate` (applies the LR to every optimizer parameter group) and `accumulate_and_step` (scaled backward; at the one safe boundary unscale, clip, scaler step/update, `zero_grad(set_to_none=True)`, scale-drop detection and one `note_optimizer_attempt`; a non-boundary batch returns `(False, None)`; imports only `torch`; 38 lines). | `wameed/training/engine.py` calls both operations per batch; exercised through both legacy trainers and `tests/integration/test_resume_parity.py`. |
+| `wameed/training/engine.py` | `TrainingEngine` with explicit dependencies and the one shared batch loop: `run` (61 lines, L51–L111, one iterator loop), `_handle_save` (49 lines, L113–L161, two loop nodes), `_handle_validation` (14 lines, L163–L176), `_verify_boundary` (14 lines, L178–L191) and `_dispatch_boundary` (9 lines, L193–L201); 201 lines; imports only standard-library `time` and `wameed.training.optimization`. | The `train_epoch` compatibility wrappers in `trainer/train_pretrain.py` and `trainer/train_full_sft.py`; `tests/integration/test_resume_parity.py` `EngineForwardingTests`. |
+
+### Modified tracked paths — 4
+
+| Path | P5.3 change | Compatibility retained |
+|---|---|---|
+| `trainer/train_pretrain.py` | Item 2 routes optimizer accumulation/step through `optimization.py`; Item 3 replaces the 145-line `train_epoch` body with a 42-line forwarding wrapper (L48–L89) that constructs `TrainingEngine` from the currently bound trainer dependencies and calls `run` once (470 → 368 lines). | CLI flags/defaults, exit codes, Windows import order, module globals/test patch points, old `train_epoch` signature, implicit `None` return, runpy/monkeypatch hooks, outer epoch loop, loader/sampler, RNG handling and final publication remain in the entrypoint. |
+| `trainer/train_full_sft.py` | Same extraction and 42-line forwarding wrapper (L48–L89; 554 → 452 lines). SFT guard functions and local `check_base_weight`/`check_training_data` remain in place. | Same preserved entrypoint/hook surface as pretraining, including SFT base/data guards and metadata behavior. |
+| `wameed/training/strategies/base.py` | Ownership docstring updated to state that entry points own the outer epoch loop and shared `TrainingEngine` owns the batch loop (73 lines, unchanged count). | Strategy contract and shared dataset/metadata behavior unchanged. |
+| `tests/integration/test_resume_parity.py` | Item 1 adds 5 deterministic characterization/save-reuse cases (4 `CharacterizationTests` plus 1 `SaveReuseTests`; 7 → 12 cases, 475 → 1,447 lines); Item 3 adds 3 `EngineForwardingTests` (forwarding once with correct dependencies, actual verification rejection, thin wrappers with no batch loops; 12 → 15 cases, 1,647 lines). | All 7 earlier compatibility cases and direct script runners remain; tests work without temporary files or Git history. |
+
+### Ownership, active callers and wrapper compatibility
+
+- Active loop path: both legacy trainer entrypoints call their `train_epoch` wrapper once per epoch; each wrapper builds exactly one `TrainingEngine` and calls `run` once. The engine receives the strategy, attempt-local `TrainingContext`, effective plan, model/optimizer/scaler/autocast, optional session observer, validation dataset, effective paths/metadata and existing services explicitly. It owns one real batch iterator, performs no module namespace lookup inside the engine and imports nothing from `trainer/`, top-level `model/`, `dataset/`, `scripts/`, `runtime.sessions`, evaluation, serving or export.
+- Loop order and owners: the engine polls before computation (starting at `start_step + 1`), computes LR at `epoch * iters + step` for every group, runs forward/combined loss divided by the configured `accumulation_steps` under autocast, dispatches one safe-boundary decision to optimization and later dispatch, logs with existing cadence/fields/ETA and calls `on_batch` once per managed batch, then handles saves before validation and control dispatch. Prepared labels are forwarded unchanged: causal shift/padding and SFT assistant-only masking remain stage/dataset policy, and warm-start/certification logic remains in the strategies and entrypoints. Save mechanics remain in the injected checkpoint/session services: managed saves keep verified reuse without advancing the expected save, sandbox checks, `session_counters`, pair publication with publication kwargs, post-commit expectation update, model-mode restoration and `fail_save`; the unmanaged main-process branch keeps its call shape without a `session_counters` keyword. Validation is accessed lazily only when enabled and due, using the existing schedule and evaluator. `_verify_boundary` rejects a mismatched committed generation, reference position or context position with `ResumeError` code 10; `_dispatch_boundary` passes the original verification callback to `act_on_boundary`, skips `apply_save_requests` at the terminal boundary and lets exceptions propagate.
+- Wrapper compatibility: the exact signature `def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_step=0, wandb=None, ctx=None)` and its implicit `None` return are preserved. When `ctx` is omitted, the wrapper creates and initializes a compatibility `TrainingContext` from the currently bound module session/validation/paths/metadata at `(epoch, start_step)`; an explicit initialized context retains its session, validation data, paths, metadata, position and publication expectations across epochs. Both wrappers resolve currently bound trainer globals at call time, preserving module monkeypatches and runpy instrumentation (`get_lr`, `Logger`, `make_pair_payloads`, `commit_generation`, validation hooks and related names). Fixtures may omit `batch_size` when validation is disabled and may omit the tokenizer entirely; inactive collaborators are not accessed eagerly. Entry points retain CLI parsing, managed-session setup, destination checks, model/optimizer construction, outer epoch loop, loader/sampler creation, RNG restoration after iterator creation, distributed wrapping, final publication and exception handling. No CLI option/default/exit code, checkpoint key/format, training hyperparameter, data order, model math, session/checkpoint internal or auxiliary trainer changed.
+
+### Remaining duplication and deferred paths
+
+The duplicated `train_epoch` batch loop is removed; both wrappers are textually identical forwarding shims (42 lines, 1,684 characters, zero loop nodes each) and structural tests enforce the thin form. Remaining duplication from section 4 stays because storage, checkpoint and session distribution is not part of P5.3: `sha256_file`, Windows atomic replace/fsync helpers and lock logic still have separate definitions in `trainer/trainer_utils.py` and `trainer/session_manager.py`. SFT base authorization remains single-owner in `trainer/train_full_sft.py` and is supplied to the strategy as services.
+
+Still deferred to separately approved stages: `wameed/training/schedules.py`, `wameed/training/sampling.py`, `wameed/training/validation.py`, `wameed/config/training.py`, the other `wameed/*` component modules, storage/checkpoint distribution from `trainer/trainer_utils.py`, session/control distribution and CLI split, model/tokenization/data split (including the Transformers dependency decision), evaluation/serving/export entrypoint extraction, test relocation under `tests/**`, the P5.10 root README/documentation split and retention/cleanup. The planned test target paths `tests/integration/test_resume_parity.py` and `tests/integration/test_sft_base.py` remain occupied by the P5.2/P5.3 files and must not be overwritten by future relocation. The final-retry deadline fix in `trainer/session_manager.py` is excluded from P5.3 and remains a separate change.
+
+### Recomputed UTF-8 splitlines() metrics
+
+Method: list tracked `.py` paths from the commit tree (`git ls-tree -r --name-only <rev>`), read each blob, decode UTF-8 and count `str.splitlines()` (including an unterminated final line). Rows through `12d4312` preserve the historical P5.1/P5.2 records; P5.3 snapshots are:
+
+| Revision | Python files | Non-test | Test | Non-test files over 400 lines | Test files over 500 lines |
+|---|---|---|---|---|---|
+| `d4cb6dc` (P5.1 start) | 51 | 41 | 10 | 13 | 8 |
+| `3ace9824` (P5.2 start) | 53 | 41 | 12 | 13 | 9 |
+| `12d4312` (P5.2 implementation end) | 63 | 48 | 15 | 13 | 10 |
+| `0c1bbe8` (P5.3 start) | 85 | 60 | 25 | 21 | 15 |
+| `479196a` (P5.3 implementation end) | 87 | 62 | 25 | 20 | 16 |
+
+Between `12d4312` and `0c1bbe8`, separately approved E1 work added 22 tracked files (92 → 114; 22 Python files, 63 → 85; non-test 48 → 60, test 15 → 25; thresholds 13/10 → 21/15); those E1 additions remain in place and are not attributed to P5.3. P5.3 itself adds 2 tracked production Python files (85 → 87; non-test 60 → 62, test 25 unchanged). Non-test files over 400 lines drop from 21 to 20 because `trainer/train_pretrain.py` falls below the threshold (470 → 368), while `trainer/train_full_sft.py` stays above it (554 → 452) and the new `engine.py` (201) and `optimization.py` (38) are below; test files over 500 lines rise from 15 to 16 because `tests/integration/test_resume_parity.py` crosses it (475 → 1,647).
+
+#### Non-test files over 400 lines at `479196a` — 20
+
+| File | Lines |
+|---|---|
+| `trainer/trainer_utils.py` | 2,718 |
+| `trainer/session_manager.py` | 2,214 |
+| `wameed/evaluation/e1_workflow.py` | 1,298 |
+| `dataset/build_sft_corpus.py` | 1,219 |
+| `scripts/training_session.py` | 982 |
+| `wameed/evaluation/e1_scoring.py` | 808 |
+| `wameed/evaluation/e1_runtime.py` | 753 |
+| `trainer/runtime_resolution.py` | 726 |
+| `dataset/build_arabic_corpus.py` | 718 |
+| `wameed/evaluation/e1_metrics.py` | 661 |
+| `wameed/evaluation/e1_selection.py` | 641 |
+| `wameed/evaluation/e1_packets.py` | 616 |
+| `scripts/eval_e1.py` | 564 |
+| `trainer/train_agent.py` | 485 |
+| `trainer/train_full_sft.py` | 452 |
+| `trainer/train_ppo.py` | 444 |
+| `wameed/evaluation/e1_inputs.py` | 441 |
+| `dataset/fetch_wikipedia_ar.py` | 431 |
+| `scripts/web_demo.py` | 426 |
+| `dataset/arabic_extra.py` | 412 |
+
+#### Test files over 500 lines at `479196a` — 16
+
+| File | Lines |
+|---|---|
+| `trainer/test_review_corrections.py` | 5,320 |
+| `trainer/test_p4_sessions.py` | 2,304 |
+| `tests/integration/test_resume_parity.py` | 1,647 |
+| `tests/architecture/test_imports.py` | 1,643 |
+| `trainer/test_p4_control.py` | 1,449 |
+| `trainer/test_p4_validation.py` | 1,411 |
+| `trainer/test_p4_resume.py` | 1,349 |
+| `tests/evaluation/test_e1_runtime.py` | 934 |
+| `trainer/test_p1_protections.py` | 873 |
+| `tests/evaluation/test_e1_scoring.py` | 820 |
+| `tests/evaluation/test_e1_workflow_integration.py` | 694 |
+| `tests/integration/test_sft_base.py` | 660 |
+| `tests/evaluation/test_e1_packets.py` | 592 |
+| `trainer/test_p4_recovery.py` | 544 |
+| `tests/evaluation/test_e1_metrics.py` | 510 |
+| `trainer/test_p3_runtime.py` | 510 |
+
+**Thresholds remain review prompts:** no file was split to satisfy a line quota. The new engine and optimizer modules stay below the production threshold; `tests/integration/test_resume_parity.py` crossed the test threshold because it now holds characterization, save-reuse and engine-forwarding/verification cases, and is kept as one cohesive compatibility suite.
+
+### Measured before/after loop and file sizes
+
+| Item | At `0c1bbe8` (before) | At `479196a` (after) |
+|---|---|---|
+| `trainer/train_pretrain.py` | 470 lines | 368 lines |
+| `train_epoch` in `trainer/train_pretrain.py` | 145 lines, L47–L191; 8,338 chars; 4 AST loop nodes | 42 lines, L48–L89; 1,684 chars; 0 loop nodes |
+| `trainer/train_full_sft.py` | 554 lines | 452 lines |
+| `train_epoch` in `trainer/train_full_sft.py` | 145 lines, L47–L191; 8,338 chars; 4 AST loop nodes | 42 lines, L48–L89; 1,684 chars; 0 loop nodes |
+| `wameed/training/engine.py` | absent | 201 lines; `run` 61 lines L51–L111 (1 loop), `_handle_save` 49 lines L113–L161 (2 loops), `_handle_validation` 14, `_verify_boundary` 14, `_dispatch_boundary` 9 |
+| `wameed/training/optimization.py` | absent | 38 lines; `set_learning_rate` 5 lines L11–L15, `accumulate_and_step` 21 lines L18–L38 |
+| `wameed/training/strategies/base.py` | 73 lines | 73 lines (docstring updated) |
+| `wameed/training/context.py` | 133 lines | 133 lines |
+| `wameed/training/strategies/pretrain.py` / `full_sft.py` | 36 / 138 lines | 36 / 138 lines |
+| `tests/integration/test_resume_parity.py` | 475 lines, 7 cases | 1,647 lines, 15 cases (1,447 lines, 12 cases after Item 1) |
+| `tests/integration/test_sft_base.py` | 660 lines | 660 lines |
+| `tests/architecture/test_imports.py` | 1,643 lines | 1,643 lines |
+| `tests/architecture/test_compatibility.py` | 390 lines | 390 lines |
+
+### Test counts at P5.3 start and end
+
+| Suite | At `0c1bbe8` (P5.3 start) | At `479196a` (P5.3 end) | P5.3 change |
+|---|---|---|---|
+| `trainer/test_p1_protections.py` | 52 | 52 | unchanged |
+| `dataset/test_sft_corpus.py` | 11 | 11 | unchanged |
+| `trainer/test_p3_runtime.py` | 32 | 32 | unchanged |
+| `trainer/test_review_corrections.py` | 82 | 82 | unchanged |
+| `trainer/test_p4_recovery.py` | 8 | 8 | unchanged |
+| `trainer/test_p4_sessions.py` | 27 | 27 | unchanged |
+| `trainer/test_p4_progress.py` | 5 | 5 | unchanged |
+| `trainer/test_p4_control.py` | 26 | 26 | unchanged |
+| `trainer/test_p4_resume.py` | 8 | 8 | unchanged |
+| `trainer/test_p4_validation.py` | 14 | 14 | unchanged |
+| **Ten behavior suites total** | **265** | **265** | **unchanged** |
+| `tests/architecture/test_imports.py` | 16 | 16 | unchanged |
+| `tests/architecture/test_compatibility.py` | 8 | 8 | unchanged |
+| `tests/integration/test_resume_parity.py` | 7 | 15 | +8 (5 Item 1, 3 Item 3) |
+| `tests/integration/test_sft_base.py` | 17 | 17 | unchanged |
+| **All 14 listed suites total** | **313** | **321** | **+8** |
+
+The eight-file final gate (imports, compatibility, resume parity, SFT base, progress, recovery, resume and validation) therefore covers 83 starting cases plus 8 added cases = 91 at `479196a`, with the four targeted existing P1/review-correction cases run separately. E1 test files are outside this historical 14-suite list and were untouched by P5.3.
+
+### Verification record and limits
+
+Item 1 froze deterministic CPU traces for pretraining and full SFT outside Git: 10 batches, accumulation 4, save/evaluation interval 3, distinct pretrain and assistant-masked SFT labels, capturing sample order, per-batch LR/loss, optimizer attempts and applied updates, cleared gradients, save and validation positions, ordered session events and final FP32 model/optimizer/scaler/RNG state, plus a comparator that detects perturbed scalars, tensors and ordering. Item 3 compared each stage against its frozen pre-refactor trace after extraction: both stages matched with zero differences across tensors (values, dtypes, shapes), optimizer and RNG state, positions, counts and event order. Focused import, compatibility, parity and save-schedule checks passed on the implementation commits. The final P5.3 gate runs the eight required suites separately once on the final committed candidate, runs the four targeted existing cases separately as specified, reuses the deterministic P5.2 tests for early pause (0,4), late pause (0,8), crash recovery and fresh-process parity, confirms saves at 4/8/10 for 10 batches with accumulation 4/interval 3, validation at those positions for a one-epoch plan, and resume saves at 500/750/1000/1250 from batch 250 with interval 250/accumulation 1, and checks no warm-start reapplication, premature certification or terminal rewrite. The evidence is synthetic CPU only; GPU and multi-rank behavior were not exercised. Exact run results stay in operator evidence, not Git.
