@@ -32,23 +32,39 @@ from trainer.validation import (
     check_validation_data, build_validation_dataset, evaluate_validation,
     initial_validation_due, validation_due,
 )
+from wameed.training.context import TrainingContext
 
 warnings.filterwarnings('ignore')
 
-DID_WORK = False
-COMMIT_CTX = {'expected_gid': None, 'expected_owner': None, 'allow_new': False}
+_STAGE = 'full_sft'
 session = None
 val_ds = None
 
 
-def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_step=0, wandb=None):
-    global DID_WORK
+def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta,
+                start_step=0, wandb=None, ctx=None):
+    if ctx is None:
+        # Thin compatibility path for callers that still use the old signature.
+        ctx = TrainingContext(
+            _STAGE,
+            session=session,
+            val_dataset=val_ds,
+            weight_path=weight_path,
+            resume_path=resume_path,
+            run_meta=run_meta,
+        )
+        ctx.initialize(start_epoch=epoch, start_step=start_step)
+    work_session = ctx.session
+    val_dataset = ctx.val_dataset
+    weight_path = ctx.weight_path if ctx.weight_path is not None else weight_path
+    resume_path = ctx.resume_path if ctx.resume_path is not None else resume_path
+    run_meta = ctx.run_meta if ctx.run_meta is not None else run_meta
     start_time = time.time()
     next_save = next_epoch_save_step(start_step, args.save_interval)
     next_eval = initial_validation_due(start_step, args.eval_interval)
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
-        if session is not None:
-            session.poll_requests()
+        if work_session is not None:
+            work_session.poll_requests()
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
@@ -74,7 +90,7 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
             optimizer.zero_grad(set_to_none=True)
             # A skipped scaler step (overflow) must never be counted as an applied update.
             update_applied = True if scale_before is None else (scaler.get_scale() >= scale_before)
-            DID_WORK = True
+            ctx.note_optimizer_attempt()
 
         is_log = (step % args.log_interval == 0) or (step == iters)
         current_loss = None
@@ -92,36 +108,32 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
         # Save only at an accumulation-safe boundary; a save REQUESTED mid-accumulation is
         # coalesced to the next such boundary, and the final partial group is always kept.
         safe = (step % args.accumulation_steps == 0) or (step == iters)
-        if session is not None and safe:
-            session.poll_requests()
-        if session is not None:
-            session.on_batch(epoch, step, args.epochs, iters,
-                             loss=current_loss, aux_loss=current_aux_loss, lr=lr,
-                             optimizer_attempt=optimizer_attempt,
-                             update_applied=update_applied, boundary=safe, log=is_log)
+        if work_session is not None and safe:
+            work_session.poll_requests()
+        if work_session is not None:
+            work_session.on_batch(epoch, step, args.epochs, iters,
+                                  loss=current_loss, aux_loss=current_aux_loss, lr=lr,
+                                  optimizer_attempt=optimizer_attempt,
+                                  update_applied=update_applied, boundary=safe, log=is_log)
         save_info = {'epoch': int(epoch), 'batch': int(step)}
-        if safe and session is not None:
-            pending_before = session.has_pending('save', 'pause', 'stop')
+        if safe and work_session is not None:
+            pending_before = work_session.has_pending('save', 'pause', 'stop')
             periodic_due = (step >= next_save or step == iters)
             if periodic_due or pending_before:
                 try:
-                    if session.has_verified_save_at(epoch, step):
+                    if work_session.has_verified_save_at(epoch, step):
                         save_info['reused'] = True
                     else:
                         model.eval()
                         assert_within_sandbox(weight_path); assert_within_sandbox(resume_path)
                         weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb,
-                                                                    session_counters=session.counters_snapshot())
+                                                                    session_counters=work_session.counters_snapshot())
                         new_gid, _new_ref = commit_generation(
                             weight_path, resume_path, weight_obj, resume_data,
-                            allow_new_session=COMMIT_CTX['allow_new'],
-                            expected_prev_gid=COMMIT_CTX['expected_gid'],
-                            expected_owner_session=COMMIT_CTX['expected_owner'])
-                        COMMIT_CTX['expected_gid'] = new_gid
-                        COMMIT_CTX['expected_owner'] = None
-                        COMMIT_CTX['allow_new'] = False
+                            **ctx.publication_kwargs())
+                        ctx.record_commit(new_gid, epoch=epoch, step=step)
                         model.train()
-                        session.mark_verified_save(epoch, step, new_gid)
+                        work_session.mark_verified_save(epoch, step, new_gid)
                         save_info['gid'] = new_gid
                         while next_save <= step:
                             next_save += args.save_interval
@@ -130,7 +142,7 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
                         model.train()
                     except Exception:
                         pass
-                    session.fail_save(exc, epoch, step)
+                    work_session.fail_save(exc, epoch, step)
                     raise
         elif safe and is_main_process() and (step >= next_save or step == iters):
             model.eval()
@@ -138,42 +150,40 @@ def train_epoch(epoch, loader, iters, weight_path, resume_path, run_meta, start_
             weight_obj, resume_data = make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=wandb)
             new_gid, _new_ref = commit_generation(
                 weight_path, resume_path, weight_obj, resume_data,
-                allow_new_session=COMMIT_CTX['allow_new'],
-                expected_prev_gid=COMMIT_CTX['expected_gid'],
-                expected_owner_session=COMMIT_CTX['expected_owner'])
-            COMMIT_CTX['expected_gid'] = new_gid
-            COMMIT_CTX['expected_owner'] = None
-            COMMIT_CTX['allow_new'] = False
+                **ctx.publication_kwargs())
+            ctx.record_commit(new_gid, epoch=epoch, step=step)
             model.train()
             while next_save <= step:
                 next_save += args.save_interval
 
-        if safe and val_ds is not None:
+        if safe and val_dataset is not None:
             eval_due, next_eval = validation_due(
                 epoch, step, args.epochs, iters, args.accumulation_steps,
                 args.eval_interval, next_eval)
             if eval_due:
-                vres = evaluate_validation(model, val_ds, args.device, args.batch_size)
+                vres = evaluate_validation(model, val_dataset, args.device, args.batch_size)
                 Logger(f'[VAL] epoch {epoch + 1}/{args.epochs} batch {step}/{iters}: validation_loss: {vres["validation_loss"]:.6f} valid_targets: {vres["valid_target_tokens"]}')
-                if session is not None:
-                    session.set_validation_status('ok', vres['validation_loss'])
+                if work_session is not None:
+                    work_session.set_validation_status('ok', vres['validation_loss'])
                 if wandb:
                     wandb.log({'validation_loss': vres['validation_loss']})
 
-        if safe and session is not None:
+        if safe and work_session is not None:
             def _verify_boundary(_e=epoch, _s=step):
                 _w, _r, _ref = resolve_committed(weight_path, resume_path)
-                if not isinstance(_ref, dict) or _ref.get('gid') != COMMIT_CTX['expected_gid']:
+                if not isinstance(_ref, dict) or _ref.get('gid') != ctx.expected_gid:
                     raise ResumeError(10, '[SESSION] committed generation does not match the verified save / الجيل لا يطابق الحفظ الموثّق')
                 pos = _ref.get('position')
                 if not isinstance(pos, dict) or pos.get('epoch') != int(_e) or pos.get('step') != int(_s):
                     raise ResumeError(10, '[SESSION] committed position does not match the safe boundary / موضع الجيل لا يطابق')
+                if ctx.committed_position is not None and ctx.committed_position != (int(_e), int(_s)):
+                    raise ResumeError(10, '[SESSION] context position does not match the safe boundary / موضع السياق لا يطابق')
                 return True
             terminal = (epoch == args.epochs - 1 and step == iters)
-            session.act_on_boundary(epoch, step, args.epochs, iters,
-                                    verify_fn=_verify_boundary, terminal=terminal)
+            work_session.act_on_boundary(epoch, step, args.epochs, iters,
+                                         verify_fn=_verify_boundary, terminal=terminal)
             if not terminal:
-                session.apply_save_requests(save_info)
+                work_session.apply_save_requests(save_info)
 
         del input_ids, labels, res, loss
 
@@ -329,6 +339,8 @@ if __name__ == "__main__":
     out_resume_path = resolve_resume_path(args.resume_dir, args.save_weight, lm_config.hidden_size, lm_config.use_moe)
 
     try:
+        ctx = TrainingContext(
+            _STAGE, session=session, weight_path=out_weight_path, resume_path=out_resume_path)
         session_id = session.run_id if session is not None else new_session_id()
         _base_tokenizer_identity = None
 
@@ -352,7 +364,9 @@ if __name__ == "__main__":
             existing = os.path.exists(out_weight_path) or os.path.exists(out_resume_path) or (cur_committed['gid'] is not None)
             if (existing or rec_ok) and args.overwrite != 1:
                 raise ResumeError(7, f'[STOP] refusing to overwrite existing SFT output {out_weight_path} (final={rec_ok}: {rec_reason}); pass --overwrite 1 / أوقف الكتابة فوق مخرج موجود')
-            COMMIT_CTX.update(
+            ctx.initialize(
+                start_epoch=0, start_step=0,
+                committed_position=cur_committed.get('position') if args.overwrite == 1 else None,
                 expected_gid=cur_committed['gid'] if args.overwrite == 1 else None,
                 expected_owner=cur_committed['owner'] if args.overwrite == 1 else None,
                 allow_new=bool(args.overwrite == 1 and (cur_committed['gid'] is not None or cur_committed['owner'] is not None)))
@@ -461,6 +475,8 @@ if __name__ == "__main__":
             run_meta['base_weight_sha256'] = info['weight_sha256']
         run_meta['from_weight'] = args.from_weight
         run_meta['allow_legacy_base'] = bool(args.allow_legacy_base == 1)
+        ctx.run_meta = run_meta
+        ctx.val_dataset = val_ds
 
         wandb = None
         if args.use_wandb and is_main_process():
@@ -474,10 +490,7 @@ if __name__ == "__main__":
         resume_gid = None
         if args.from_resume == 1:
             _w_act, r_act, _ref = resolve_committed(out_weight_path, out_resume_path)
-            COMMIT_CTX.update(
-                expected_gid=_ref.get('gid') if isinstance(_ref, dict) else None,
-                expected_owner=_ref.get('owner_session') if isinstance(_ref, dict) and _ref.get('schema') == 'wameed.genref.v2' else None,
-                allow_new=False)
+            resume_expected_owner = _ref.get('owner_session') if isinstance(_ref, dict) and _ref.get('schema') == 'wameed.genref.v2' else None
             verified_payload = read_verified_member_bytes(r_act, _ref['resume'], 'resume') \
                 if isinstance(_ref, dict) and _ref.get('schema') == 'wameed.genref.v2' else None
             ckp = load_resume_strict(r_act, run_meta, require_scaler=scaler.is_enabled(),
@@ -488,8 +501,8 @@ if __name__ == "__main__":
                 raise ResumeError(5, '[RESUME] saved session identity missing / هوية الجلسة مفقودة')
             if session is not None and stored_sid != session.run_id:
                 raise ResumeError(10, f'[SESSION] checkpoint session {stored_sid!r} does not match managed run {session.run_id!r} / جلسة نقطة الاستئناف لا تطابق التشغيل')
-            if COMMIT_CTX['expected_owner'] is not None and COMMIT_CTX['expected_owner'] != stored_sid:
-                raise ResumeError(10, f'[RESUME] committed generation owner {COMMIT_CTX["expected_owner"]!r} != saved session {stored_sid!r} / مالك الجيل لا يطابق الجلسة')
+            if resume_expected_owner is not None and resume_expected_owner != stored_sid:
+                raise ResumeError(10, f'[RESUME] committed generation owner {resume_expected_owner!r} != saved session {stored_sid!r} / مالك الجيل لا يطابق الجلسة')
             validate_committed_loaded(_ref, out_weight_path, out_resume_path, _w_act, r_act, ckp)
             model.load_state_dict(ckp['model'], strict=True)
             optimizer.load_state_dict(ckp['optimizer'])
@@ -502,6 +515,11 @@ if __name__ == "__main__":
             start_epoch = int(ckp['epoch']); start_step = int(ckp['step'])
             resume_durable = (start_epoch, start_step)
             resume_gid = _ref.get('gid') if isinstance(_ref, dict) else None
+            ctx.initialize(
+                start_epoch=start_epoch, start_step=start_step,
+                committed_position=resume_durable,
+                expected_gid=resume_gid, expected_owner=resume_expected_owner,
+                allow_new=False)
             Logger(f'[RESUME] verified SFT state loaded from {r_act}: epoch={start_epoch}, batch-step={start_step}, world_size={ws}')
             if start_epoch >= args.epochs:
                 if session is not None:
@@ -561,12 +579,12 @@ if __name__ == "__main__":
                 resume_rng_state = None
             if skip > 0:
                 Logger(f'Epoch [{epoch + 1}/{args.epochs}]: skipping the first {start_step} batches, resuming from batch {start_step + 1} (informational only) / تخطي الدفعات والاستئناف')
-            train_epoch(epoch, loader_iter, iters, out_weight_path, out_resume_path, run_meta, skip, wandb)
+            train_epoch(epoch, loader_iter, iters, out_weight_path, out_resume_path, run_meta, skip, wandb, ctx=ctx)
         plan_completed = True
 
-        if is_main_process() and DID_WORK and plan_completed:
+        if is_main_process() and ctx.should_publish(plan_completed):
             publish_final_output(out_weight_path, out_resume_path, run_meta, stage='full_sft', session_id=session_id,
-                                 expected_gid=COMMIT_CTX['expected_gid'])
+                                 expected_gid=ctx.expected_gid)
             Logger(f'[FINAL] completion record published for {out_weight_path} / نُشرت شهادة الإكمال')
 
         if session is not None:
@@ -576,7 +594,7 @@ if __name__ == "__main__":
             if not done_ok:
                 raise ResumeError(10, f'[SESSION] final publication failed verification: {done_reason} / فشل التحقق من النشر')
             session.finish_completed({'weight_path': out_weight_path, 'stage': 'full_sft',
-                                      'published': bool(DID_WORK)})
+                                      'published': bool(ctx.work_attempted)})
 
         if dist.is_initialized():
             dist.barrier(); dist.destroy_process_group()

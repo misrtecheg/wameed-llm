@@ -24,6 +24,7 @@ for _p in (ROOT, HERE):
 import torch
 import trainer.trainer_utils as tu
 from model.model_wameed import WameedConfig, WameedForCausalLM
+from wameed.training.context import TrainingContext
 
 PY = sys.executable
 PRETRAIN = os.path.join(ROOT, 'trainer', 'train_pretrain.py')
@@ -369,7 +370,7 @@ class SaveScheduleTests(unittest.TestCase):
         _missing = object()
         old = {k: getattr(mod, k, _missing) for k in (
             'args', 'autocast_ctx', 'model', 'optimizer', 'scaler', 'is_main_process',
-            'assert_within_sandbox', 'make_pair_payloads', 'commit_generation')}
+            'assert_within_sandbox', 'make_pair_payloads', 'commit_generation', 'session', 'val_ds')}
         mod.model = StubModel()
         mod.optimizer = StubOptimizer()
         mod.scaler = StubScaler()
@@ -377,12 +378,18 @@ class SaveScheduleTests(unittest.TestCase):
         mod.assert_within_sandbox = lambda p: None
         mod.make_pair_payloads = fake_make_pair_payloads
         mod.commit_generation = fake_commit
-        mod.DID_WORK = False
+        mod.session = None
+        mod.val_ds = None
+        ctx = TrainingContext(
+            mod._STAGE, session=None, val_dataset=None,
+            weight_path='w.pth', resume_path='r.pth', run_meta={'session_id': 'sessA'})
+        ctx.initialize(start_epoch=0, start_step=start_step)
+        self.assertEqual(ctx.start_position, (0, start_step))
         try:
             loader = ((torch.zeros(1, dtype=torch.long), torch.zeros(1, dtype=torch.long))
                       for _ in range(start_step + 1, iters + 1))
             mod.train_epoch(0, loader, iters, 'w.pth', 'r.pth',
-                            {'session_id': 'sessA'}, start_step=start_step)
+                            {'session_id': 'sessA'}, start_step=start_step, ctx=ctx)
         finally:
             for k, v in old.items():
                 if v is _missing:
@@ -392,6 +399,11 @@ class SaveScheduleTests(unittest.TestCase):
                         pass
                 else:
                     setattr(mod, k, v)
+        self.assertTrue(ctx.work_attempted)
+        self.assertEqual(ctx.expected_gid, 'g%d' % len(positions))
+        self.assertIsNone(ctx.expected_owner)
+        self.assertFalse(ctx.allow_new)
+        self.assertEqual(ctx.committed_position, positions[-1])
         return [s for (_e, s) in positions]
 
     def test_resume_at_250_of_1250_saves_next_at_500_both_trainers(self):
