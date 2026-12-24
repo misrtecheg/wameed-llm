@@ -374,7 +374,9 @@ def freeze_evaluation(
     diagnostic_units = {
         "supplied_diagnostic": diagnostic_text_units(diagnostic_records),
     }
-    diagnostic_baseline = diagnostic_first_name_baseline(diagnostic_records)
+    diagnostic_baseline = diagnostic_first_name_baseline(
+        [record for record in diagnostic_records if record.get("task") == "pronoun"]
+    )
 
     hist_rows = read_jsonl_path(root / "dataset" / "eval_understanding.jsonl")
     hist_prov = read_jsonl_path(root / "dataset" / "eval_understanding.provenance.jsonl")
