@@ -17,7 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from wameed.storage.atomic import flush_and_fsync, replace_with_retry as _storage_replace_with_retry
 from wameed.storage.integrity import sha256_file
-from wameed.runtime.checkpoints import schema, validation
+from wameed.runtime.checkpoints import random_state, schema, validation
 
 
 def fsync_write_handle(fh):
@@ -113,12 +113,14 @@ def save_resume(lm_config, weight, model, optimizer, scaler, epoch, step, run_me
 
 
 def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None,
-                       session_counters=None, *, capture_rng_state_fn):
+                       session_counters=None, *, capture_rng_state_fn=None):
     """Build the FP16 export and the FP32 resume payload from ONE state_dict snapshot, with
     the optimizer update count, session id and a parameter trace that distinguishes
     updated, genuinely inactive/stateless, tied and frozen parameters, so the two files are
     one immutable generation.
     يبني التصدير FP16 وحالة FP32 وأثر المعاملات من لقطة واحدة لتشكل جيلاً واحدًا."""
+    if capture_rng_state_fn is None:
+        capture_rng_state_fn = random_state.capture_rng_state
     raw = model.module if isinstance(model, DistributedDataParallel) else model
     raw = getattr(raw, '_orig_mod', raw)
     sd = raw.state_dict()
