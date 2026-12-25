@@ -323,28 +323,40 @@ def acquire_checkpoint_lock(lock_path, timeout, stale_check, clock=time):
 
 
 def release_checkpoint_lock(lp, token=None, clock=time):
-    """Remove the lock ONLY when the caller owns it (matching acquisition token).
-    Returns True when removed; a non-owner attempt leaves the lock untouched."""
-    owner_pid = HELD_TOKEN_PIDS.get(lp)
-    if owner_pid is not None and owner_pid != os.getpid():
+    """Remove the lock only on positive local ownership evidence.
+
+    The current process must match the registered PID and acquisition token, an
+    explicit token is only an additional check, and the on-disk PID/token must
+    match under the stable guard before unlinking. Returns True when removed.
+    """
+    current_pid = os.getpid()
+    registered_pid = HELD_TOKEN_PIDS.get(lp)
+    registered_token = HELD_TOKEN_LOCKS.get(lp)
+    if registered_pid != current_pid or not registered_token:
         return False
-    expected = token if token is not None else HELD_TOKEN_LOCKS.get(lp)
-    if not expected:
+    expected = token if token is not None else registered_token
+    if expected != registered_token:
         return False
     guard = OwnershipGuard(checkpoint_lock_guard_path(lp))
     if not guard.acquire(deadline=clock.monotonic() + 10.0, clock=clock):
         return False
     try:
+        if (HELD_TOKEN_PIDS.get(lp) != current_pid
+                or HELD_TOKEN_LOCKS.get(lp) != registered_token):
+            return False
         obj, _raw = read_lock_file(lp)
-        if not isinstance(obj, dict) or obj.get('token') != expected:
+        if not isinstance(obj, dict) or obj.get('token') != registered_token:
+            return False
+        disk_pid = obj.get('pid')
+        if not _is_int(disk_pid) or disk_pid != current_pid:
             return False
         try:
             os.remove(lp)
         except OSError:
             return False
-        if HELD_TOKEN_LOCKS.get(lp) == expected:
+        if HELD_TOKEN_LOCKS.get(lp) == registered_token:
             HELD_TOKEN_LOCKS.pop(lp, None)
-        if owner_pid is not None:
+        if HELD_TOKEN_PIDS.get(lp) == current_pid:
             HELD_TOKEN_PIDS.pop(lp, None)
         return True
     finally:
