@@ -9,473 +9,132 @@ lock, durable control requests/acknowledgements, persistent status/metrics and p
 والحالة والتقدم. لا يحتوي منطق سلامة نقاط الاستئناف.
 """
 import atexit
-import hashlib
 import json
 import math
 import os
-import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPTS_DIR = os.path.join(REPO_ROOT, 'scripts')
-DEFAULT_RUNS_ROOT = os.path.join(REPO_ROOT, 'runs')
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
-from wameed.storage.locks import RunLock  # noqa: E402
-from wameed.storage.atomic import (  # noqa: E402
-    backoff_delay, flush_and_fsync, replace_with_retry,
-)
+from wameed.config import paths as _paths  # noqa: E402
+from wameed.runtime.sessions import registry as _registry  # noqa: E402
+from wameed.runtime.sessions import state as _state  # noqa: E402
 from wameed.storage.integrity import sha256_file  # noqa: E402
+from wameed.storage.locks import RunLock  # noqa: E402
 
-RUN_SCHEMA = 'wameed.run.v1'
-STATUS_SCHEMA = 'wameed.status.v1'
-REQUEST_SCHEMA = 'wameed.request.v1'
-ACK_SCHEMA = 'wameed.ack.v1'
-METRIC_SCHEMA = 'wameed.metric.v1'
-RESTART_OPERATION = 'resume_restart'
-RUN_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
-REQ_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,96}$')
-COMMANDS = ('save', 'pause', 'resume', 'stop')
-ACTIVE_STATES = ('starting', 'running', 'stopping', 'paused')
-TERMINAL_STATES = ('completed', 'stopped', 'failed', 'interrupted')
-TERMINAL_ACK_STATUSES = ('applied', 'rejected', 'error')
-UNRESOLVED_EXIT = 13
-ADMISSION_EXPIRED_EXIT = 14
-# Control-channel retention and admission policy:
-# - At most MAX_OUTSTANDING_NONSTOP requests without a terminal acknowledgement are
-#   admitted; stop requests are always admissible so an operator can always stop.
-# - Only settled history (a request paired with a terminal acknowledgement) beyond the
-#   newest CONTROL_HISTORY_RETAIN pairs is pruned, oldest first. Unread requests,
-#   unresolved (accepted/pending) acknowledgements and in-flight .tmp writes are never
-#   pruned. Evicted settled ids are no longer replayable; retained duplicate ids return
-#   the stored request/ack while stale-attempt requests are always rejected, never replayed.
-CONTROL_HISTORY_RETAIN = 128
-MAX_OUTSTANDING_NONSTOP = 64
-PORTABLE_TOKEN = ''
+SCRIPTS_DIR = _paths.SCRIPTS_DIR
+DEFAULT_RUNS_ROOT = _paths.DEFAULT_RUNS_ROOT
+RUN_ID_RE = _paths.RUN_ID_RE
+REQ_ID_RE = _paths.REQ_ID_RE
 
+RUN_SCHEMA = _state.RUN_SCHEMA
+STATUS_SCHEMA = _state.STATUS_SCHEMA
+REQUEST_SCHEMA = _state.REQUEST_SCHEMA
+ACK_SCHEMA = _state.ACK_SCHEMA
+METRIC_SCHEMA = _state.METRIC_SCHEMA
+RESTART_OPERATION = _state.RESTART_OPERATION
+COMMANDS = _state.COMMANDS
+ACTIVE_STATES = _state.ACTIVE_STATES
+TERMINAL_STATES = _state.TERMINAL_STATES
+TERMINAL_ACK_STATUSES = _state.TERMINAL_ACK_STATUSES
+UNRESOLVED_EXIT = _state.UNRESOLVED_EXIT
+ADMISSION_EXPIRED_EXIT = _state.ADMISSION_EXPIRED_EXIT
+CONTROL_HISTORY_RETAIN = _state.CONTROL_HISTORY_RETAIN
+MAX_OUTSTANDING_NONSTOP = _state.MAX_OUTSTANDING_NONSTOP
+PORTABLE_TOKEN = _state.PORTABLE_TOKEN
 
-class SessionError(RuntimeError):
-    """Concise managed-session error carrying a non-zero process exit code."""
-    def __init__(self, message, code=12):
-        super().__init__(message)
-        self.code = int(code)
-        self.msg = message
+SessionError = _state.SessionError
+AdmissionExpired = _state.AdmissionExpired
+_ControlLockDeadline = _state.ControlLockDeadline
+_PublicationDeadline = _state.PublicationDeadline
+StopTraining = _state.StopTraining
+PausedResume = _state.PausedResume
+utc_now_iso = _state.utc_now_iso
+new_attempt_id = _state.new_attempt_id
 
 
-class AdmissionExpired(SessionError):
-    """The command deadline expired before durable admission; nothing was queued."""
-    def __init__(self, run_id=None, command=None, request_id=None, target_attempt=None,
-                 reason=None):
-        reason = reason or ('command deadline expired before admission; nothing was queued / '
-                            'انتهت مهلة الأمر قبل القبول ولم يُرتَّب أي طلب')
-        super().__init__(reason, ADMISSION_EXPIRED_EXIT)
-        self.payload = {
-            'schema': ACK_SCHEMA, 'run_id': run_id, 'command': command,
-            'request_id': request_id, 'target_attempt': target_attempt,
-            'attempt_id': target_attempt,
-            'status': 'expired_before_admission',
-            'admitted': False, 'queued': False, 'unresolved': False,
-            'reason': reason,
-        }
+_fsync_file = _registry.default_fsync
 
 
-class _ControlLockDeadline(RuntimeError):
-    """Internal signal that a caller-supplied deadline expired while acquiring the control lock."""
-
-
-class _PublicationDeadline(RuntimeError):
-    """Internal signal that a deadline expired before a request file was published."""
-
-
-def utc_now_iso():
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-
-
-def _fsync_file(fh):
-    flush_and_fsync(fh)
+def _json_store(reader=None):
+    """Bind the session module's active clock/OS/fsync/read seams at call time."""
+    return _registry.JsonPersistence(clock=time, os_module=os, fsync_file=_fsync_file,
+                                     reader=reader)
 
 
 def atomic_replace(tmp, path, deadline=None):
-    """os.replace with bounded retries for transient Windows sharing violations.
-
-    On Windows a concurrent status/watch reader can briefly hold the destination open;
-    MoveFileEx then fails with access/sharing errors even though the rename is valid.
-    Retrying the same replace keeps the write atomic and prevents a transient reader from
-    failing the training loop.  When ``deadline`` is supplied, the remaining budget is
-    checked immediately before every still-uncommitted replace attempt and retry sleeps
-    are bounded by that remaining time; a successful replace always counts as published.
-    / إعادة محاولة الاستبدال الذري عند تعارض قفل ويندوز المؤقت
-    """
-    def transient(exc):
-        return isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32)
-
-    return replace_with_retry(
-        tmp, path, attempts=50, transient=transient, clock=time,
-        deadline=deadline, deadline_error=_PublicationDeadline,
-        replace=lambda src, dst: os.replace(src, dst))
+    return _json_store().atomic_replace(tmp, path, deadline=deadline)
 
 
 def _atomic_write_json_before_deadline(path, payload, deadline):
-    """Prepare and fsync JSON, then publish it only before ``deadline``.
-
-    The admission point is the first successful ``os.replace`` onto ``path``.  The
-    temporary file is prepared first; the shared deadline is rechecked after that
-    preparation and immediately before each still-uncommitted replace attempt.
-    Expiry raises ``_PublicationDeadline`` after removing only this call's temporary
-    file, leaving any existing published request untouched for the caller to reconcile.
-    """
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = '%s.%s.%s.tmp' % (path, os.getpid(), uuid.uuid4().hex[:8])
-    data = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
-    try:
-        with open(tmp, 'wb') as fh:
-            fh.write(data)
-            _fsync_file(fh)
-        if time.monotonic() >= deadline:
-            raise _PublicationDeadline()
-        atomic_replace(tmp, path, deadline=deadline)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-    return path
+    return _json_store().atomic_write_json_before_deadline(path, payload, deadline)
 
 
 def atomic_write_json(path, payload):
-    """Write JSON atomically in the same directory (tmp + fsync + replace)."""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = '%s.%s.%s.tmp' % (path, os.getpid(), uuid.uuid4().hex[:8])
-    data = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
-    try:
-        with open(tmp, 'wb') as fh:
-            fh.write(data)
-            _fsync_file(fh)
-        atomic_replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-    return path
+    return _json_store().atomic_write_json(path, payload)
 
 
 def read_json(path, default=None):
-    """Read JSON tolerating transient Windows sharing locks during atomic replace.
-
-    Only transient access/sharing errors are retried briefly; missing files and invalid
-    JSON still fall back to the default immediately. / قراءة JSON مع تحمّل أقفال ويندوز المؤقتة
-    """
-    for attempt in range(50):
-        try:
-            with open(path, 'r', encoding='utf-8') as fh:
-                return json.load(fh)
-        except ValueError:
-            return default
-        except OSError as exc:
-            transient = os.name == 'nt' and (
-                isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33))
-            if not transient:
-                return default
-            time.sleep(backoff_delay(attempt, clock=time))
-    return default
+    return _json_store().read_json(path, default)
 
 
-def file_identity(path):
-    path = os.path.abspath(path)
-    if not os.path.isfile(path):
-        return None
-    return {'path': path, 'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
+file_identity = _registry.file_identity
+directory_identity = _registry.directory_identity
+count_data_rows = _registry.count_data_rows
+canonical_path = _registry.canonical_path
+validate_run_id = _registry.validate_run_id
+validate_request_id = _registry.validate_request_id
+runs_root_path = _registry.runs_root_path
+run_path = _registry.run_path
+new_run_id = _registry.new_run_id
 
 
-def directory_identity(path, names=None):
-    path = os.path.abspath(path)
-    if not os.path.isdir(path):
-        return None
-    files = []
-    if names is None:
-        for name in sorted(os.listdir(path)):
-            full = os.path.join(path, name)
-            if os.path.isfile(full):
-                files.append(file_identity(full))
-    else:
-        for name in names:
-            full = os.path.join(path, name)
-            if os.path.isfile(full):
-                files.append(file_identity(full))
-    blob = json.dumps([{'sha256': f['sha256'], 'bytes': f['bytes'],
-                        'name': os.path.basename(f['path'])} for f in files],
-                      sort_keys=True, ensure_ascii=False, separators=(',', ':'))
-    return {'path': path, 'files': files,
-            'sha256': hashlib.sha256(blob.encode('utf-8')).hexdigest()}
-
-
-def count_data_rows(path):
-    n = 0
-    with open(path, 'r', encoding='utf-8') as fh:
-        for line in fh:
-            if line.strip():
-                n += 1
-    return n
-
-
-def canonical_path(value, must_exist=False, repo_root=None):
-    """Resolve a user path consistently from repo root, scripts/ and cwd."""
-    if value is None:
-        return None
-    root = os.path.abspath(repo_root or REPO_ROOT)
-    raw = os.path.expanduser(str(value))
-    if os.path.isabs(raw):
-        resolved = os.path.normpath(raw)
-    else:
-        candidates = [os.path.join(root, raw),
-                      os.path.join(root, 'scripts', raw),
-                      os.path.abspath(raw)]
-        resolved = None
-        for cand in candidates:
-            if os.path.exists(cand):
-                resolved = os.path.normpath(cand)
-                break
-        if resolved is None:
-            resolved = os.path.normpath(os.path.join(root, raw))
-    resolved = os.path.abspath(resolved)
-    if must_exist and not os.path.exists(resolved):
-        raise SessionError('path does not exist: %s / المسار غير موجود' % resolved, 2)
-    return resolved
-
-
-def validate_run_id(run_id):
-    if not isinstance(run_id, str) or not RUN_ID_RE.match(run_id) or '..' in run_id:
-        raise SessionError('invalid run id %r / معرّف تشغيل غير صالح' % (run_id,), 2)
-    return run_id
-
-
-def validate_request_id(request_id):
-    if not isinstance(request_id, str) or not REQ_ID_RE.match(request_id):
-        raise SessionError('invalid request id / معرّف طلب غير صالح', 2)
-    return request_id
-
-
-def runs_root_path(runs_root=None):
-    root = runs_root or os.environ.get('WAMEED_RUNS_ROOT') or DEFAULT_RUNS_ROOT
-    return os.path.abspath(root)
-
-
-def run_path(runs_root, run_id):
-    validate_run_id(run_id)
-    root = os.path.abspath(runs_root_path(runs_root))
-    cand = os.path.abspath(os.path.join(root, run_id))
-    if os.path.dirname(cand) != root or not cand.startswith(root + os.sep):
-        raise SessionError('run path escapes the runs root / مسار التشغيل خارج جذر التشغيل', 2)
-    return cand
-
-
-def new_run_id():
-    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
-    return 'run-%s-%s' % (stamp, uuid.uuid4().hex[:8])
-
-
-def new_attempt_id():
-    return 'att-%s-%s' % (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S'), uuid.uuid4().hex[:10])
-
-
-def lock_probe(path):
-    """Return True when no writer currently holds the lock (probe then release)."""
-    lock = RunLock(path)
-    ok = lock.acquire()
-    if ok:
-        lock.release()
-    return ok
-
-
-def run_layout(run_dir):
-    return {
-        'run_dir': run_dir,
-        'run_json': os.path.join(run_dir, 'run.json'),
-        'status_json': os.path.join(run_dir, 'status.json'),
-        'metrics_jsonl': os.path.join(run_dir, 'metrics.jsonl'),
-        'logs_dir': os.path.join(run_dir, 'logs'),
-        'checkpoints_dir': os.path.join(run_dir, 'checkpoints'),
-        'exports_dir': os.path.join(run_dir, 'exports'),
-        'control_dir': os.path.join(run_dir, 'control'),
-        'requests_dir': os.path.join(run_dir, 'control', 'requests'),
-        'acks_dir': os.path.join(run_dir, 'control', 'acks'),
-        'writer_lock': os.path.join(run_dir, 'writer.lock'),
-        'writer_json': os.path.join(run_dir, 'writer.json'),
-    }
-
-
-def _reserve_run_directory(runs_root, run_id=None):
-    """Exclusively reserve a new empty run directory before any metadata is published."""
-    root = os.path.abspath(runs_root_path(runs_root))
-    os.makedirs(root, exist_ok=True)
-    run_id = validate_run_id(run_id or new_run_id())
-    rdir = run_path(root, run_id)
-    try:
-        os.mkdir(rdir)
-    except FileExistsError:
-        raise SessionError('run id already exists: %s / معرّف التشغيل موجود' % run_id, 2)
-    return run_id, rdir
-
-
-def _create_run_layout(rdir):
-    layout = run_layout(rdir)
-    for key in ('logs_dir', 'checkpoints_dir', 'exports_dir', 'requests_dir', 'acks_dir'):
-        os.makedirs(layout[key], exist_ok=True)
-    return layout
+lock_probe = _registry.lock_probe
+run_layout = _registry.run_layout
+_reserve_run_directory = _registry._reserve_run_directory
+_create_run_layout = _registry._create_run_layout
 
 
 def _publish_run_metadata(rdir, run_id, run_payload):
-    layout = run_layout(rdir)
-    payload = dict(run_payload)
-    payload.update({'schema': RUN_SCHEMA, 'run_id': run_id, 'session_id': run_id,
-                    'created_at': utc_now_iso()})
-    atomic_write_json(layout['run_json'], payload)
-    with open(layout['metrics_jsonl'], 'a', encoding='utf-8'):
-        pass
-    return payload
+    return _registry._publish_run_metadata(rdir, run_id, run_payload,
+                                           store=_json_store(reader=read_json))
 
 
-def _unwind_reserved_run(rdir, lock_path=None):
-    """Remove only the known reservation resources created by this launch."""
-    layout = run_layout(rdir)
-    for key in ('run_json', 'status_json', 'metrics_jsonl'):
-        try:
-            os.remove(layout[key])
-        except OSError:
-            pass
-    if lock_path:
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
-    for key in ('requests_dir', 'acks_dir', 'control_dir', 'logs_dir',
-                'checkpoints_dir', 'exports_dir'):
-        try:
-            os.rmdir(layout[key])
-        except OSError:
-            pass
-    try:
-        os.rmdir(rdir)
-    except OSError:
-        pass
+_unwind_reserved_run = _registry._unwind_reserved_run
 
 
 def create_run(runs_root, run_payload, run_id=None):
-    """Create runs/<run_id>/ with immutable run.json and required subdirectories."""
-    run_id, rdir = _reserve_run_directory(runs_root, run_id)
-    _create_run_layout(rdir)
-    payload = _publish_run_metadata(rdir, run_id, run_payload)
-    return run_id, rdir, payload
+    return _registry.create_run(runs_root, run_payload, run_id=run_id,
+                                store=_json_store(reader=read_json))
 
 
 def create_initial_run(runs_root, run_payload, run_id=None, initial_status=None):
-    """Reserve, lock and publish a new run before launch or readiness checks.
-
-    The spawn lock is acquired while the directory is still empty and held until the
-    caller finishes its launch/readiness decision.  A failed initial acquisition fails
-    closed without launching, writing metadata/status, deleting or releasing a foreign
-    lock. / حجز التشغيل الأولي وقفله قبل نشر البيانات الوصفية
-    """
-    run_id, rdir = _reserve_run_directory(runs_root, run_id)
-    lock_path = os.path.join(rdir, 'control', 'spawn.lock')
-    spawn_lock = RunLock(lock_path)
-    try:
-        acquired = spawn_lock.acquire()
-    except BaseException:
-        try:
-            os.rmdir(rdir)
-        except OSError:
-            pass
-        raise
-    if not acquired:
-        try:
-            os.rmdir(rdir)
-        except OSError:
-            pass
-        raise SessionError('another resume/start is already in progress / عملية بدء أخرى جارية', 12)
-    try:
-        _create_run_layout(rdir)
-        payload = _publish_run_metadata(rdir, run_id, run_payload)
-        if initial_status is not None:
-            write_status(runs_root, run_id, initial_status)
-        return run_id, rdir, payload, spawn_lock
-    except BaseException:
-        try:
-            spawn_lock.release()
-        except Exception:
-            pass
-        _unwind_reserved_run(rdir, lock_path)
-        raise
+    return _registry.create_initial_run(
+        runs_root, run_payload, run_id=run_id, initial_status=initial_status,
+        store=_json_store(reader=read_json), status_writer=write_status)
 
 
 def load_run(runs_root, run_id):
-    rdir = run_path(runs_root, run_id)
-    run = read_json(os.path.join(rdir, 'run.json'))
-    if not isinstance(run, dict) or run.get('schema') != RUN_SCHEMA:
-        raise SessionError('run %s has no valid immutable run.json / ملف التشغيل غير صالح' % run_id, 2)
-    if run.get('run_id') != run_id or run.get('session_id') != run_id:
-        raise SessionError('run identity mismatch for %s / هوية التشغيل غير متطابقة' % run_id, 2)
-    return run
+    return _registry.load_run(runs_root, run_id, store=_json_store(reader=read_json))
 
 
 def load_status(runs_root, run_id):
-    rdir = run_path(runs_root, run_id)
-    status = read_json(os.path.join(rdir, 'status.json'))
-    if not isinstance(status, dict):
-        status = {'schema': STATUS_SCHEMA, 'run_id': run_id, 'state': 'unknown',
-                  'attempt_id': None, 'last_status_update': None}
-    return status
+    return _registry.load_status(runs_root, run_id, store=_json_store(reader=read_json))
 
 
 def write_status(runs_root, run_id, status):
-    rdir = run_path(runs_root, run_id)
-    payload = dict(status)
-    payload['schema'] = STATUS_SCHEMA
-    payload['run_id'] = run_id
-    atomic_write_json(os.path.join(rdir, 'status.json'), payload)
-    return payload
+    return _registry.write_status(runs_root, run_id, status,
+                                  store=_json_store(reader=read_json))
 
 
 def list_runs(runs_root=None):
-    root = os.path.abspath(runs_root_path(runs_root))
-    out = []
-    if not os.path.isdir(root):
-        return out
-    for name in sorted(os.listdir(root)):
-        if not RUN_ID_RE.match(name):
-            continue
-        rdir = os.path.join(root, name)
-        if not os.path.isdir(rdir):
-            continue
-        run = read_json(os.path.join(rdir, 'run.json'))
-        status = read_json(os.path.join(rdir, 'status.json'), {}) or {}
-        if not isinstance(run, dict):
-            continue
-        out.append({
-            'run_id': name, 'stage': run.get('stage'),
-            'state': status.get('state', 'starting'),
-            'attempt_id': status.get('attempt_id'),
-            'epoch': status.get('epoch'), 'batch': status.get('batch'),
-            'global_completed_batches': status.get('global_completed_batches'),
-            'remaining_batches': status.get('remaining_batches'),
-            'last_verified_save': status.get('last_verified_save'),
-            'last_status_update': status.get('last_status_update'),
-            'published_completion': bool(status.get('published_completion')),
-        })
-    return out
+    return _registry.list_runs(runs_root, store=_json_store(reader=read_json))
 
 
 # ---------------------------------------------------------------------------
@@ -987,98 +646,13 @@ ENV_ATTEMPT_ID = 'WAMEED_ATTEMPT_ID'
 ENV_RUNS_ROOT = 'WAMEED_RUNS_ROOT'
 ENV_STAGE = 'WAMEED_SESSION_STAGE'
 
-_PATH_KEYS = {'data_path', 'val_data_path', 'tokenizer_json', 'tokenizer_path',
-              'save_dir', 'resume_dir', 'base_dir'}
-_INT_KEYS = {'epochs', 'batch_size', 'num_workers', 'accumulation_steps', 'log_interval',
-             'save_interval', 'hidden_size', 'num_hidden_layers', 'max_seq_len', 'seed',
-             'use_moe', 'use_compile', 'allow_legacy_base', 'eval_interval'}
-_FLOAT_KEYS = {'learning_rate', 'warmup_ratio', 'grad_clip'}
-_BOOL_KEYS = {'use_wandb'}
-
-
-def _norm_option(key, value):
-    if key in _PATH_KEYS and value not in (None, ''):
-        return os.path.normcase(os.path.abspath(str(value)))
-    if key in _INT_KEYS:
-        return int(value) if value is not None else None
-    if key in _FLOAT_KEYS:
-        return float(value) if value is not None else None
-    if key in _BOOL_KEYS:
-        return bool(value)
-    if key == 'legacy_base_sha256':
-        return (str(value or '')).strip().lower()
-    return value
-
-
-def validate_frozen_identities(run, args):
-    """Reject training if data/tokenizer/validation content no longer matches run.json."""
-    ids = run.get('identities') or {}
-    data_id = ids.get('data') or {}
-    if isinstance(data_id, dict) and data_id.get('sha256'):
-        dp = getattr(args, 'data_path', None)
-        if not dp or not os.path.isfile(dp):
-            raise SessionError('training data path is missing for frozen run / بيانات التدريب مفقودة', 5)
-        if os.path.getsize(dp) != data_id.get('bytes') or sha256_file(dp) != data_id['sha256']:
-            raise SessionError('training data changed versus frozen run identity / تغيّرت بيانات التدريب', 5)
-    tok = ids.get('tokenizer') or {}
-    if isinstance(tok, dict):
-        tj = tok.get('tokenizer_json')
-        tjp = getattr(args, 'tokenizer_json', None)
-        if isinstance(tj, dict) and tj.get('sha256'):
-            if not tjp or not os.path.isfile(tjp) or os.path.getsize(tjp) != tj.get('bytes') \
-                    or sha256_file(tjp) != tj['sha256']:
-                raise SessionError('tokenizer json changed versus frozen run identity / تغيّر ملف المجزّئ', 5)
-        td = tok.get('tokenizer_path')
-        tdp = getattr(args, 'tokenizer_path', None)
-        if isinstance(td, dict) and td.get('sha256'):
-            cur = directory_identity(tdp) if tdp else None
-            if not cur or cur.get('sha256') != td['sha256']:
-                raise SessionError('tokenizer directory changed versus frozen run identity / تغيّر مجلد المجزّئ', 5)
-    val = ids.get('validation')
-    if isinstance(val, dict) and val.get('sha256'):
-        vp = getattr(args, 'val_data_path', None)
-        if not vp or not os.path.isfile(vp) or os.path.getsize(vp) != val.get('bytes') \
-                or sha256_file(vp) != val['sha256']:
-            raise SessionError('validation data changed versus frozen run identity / تغيّرت بيانات التحقق', 5)
-    return True
-
-
-def validate_args_against_run(run, args, stage):
-    """Reject any conflicting override against the frozen run.json settings."""
-    if run.get('stage') != stage:
-        raise SessionError('managed run stage %r does not match trainer stage %r / مرحلة غير مطابقة'
-                           % (run.get('stage'), stage), 2)
-    frozen = run.get('trainer_options') or {}
-    for key, expected in frozen.items():
-        if key in ('from_resume', 'overwrite'):
-            continue
-        actual = getattr(args, key, None)
-        if _norm_option(key, actual) != _norm_option(key, expected):
-            raise SessionError('frozen setting mismatch for %s: run=%r now=%r / إعداد مجمّد غير مطابق'
-                               % (key, expected, actual), 5)
-    validate_frozen_identities(run, args)
-    # Every output destination is contained in the managed run directory.
-    rdir = os.path.abspath(run.get('paths', {}).get('run_dir', ''))
-    for key in ('save_dir', 'resume_dir'):
-        val = getattr(args, key, None)
-        if val is None:
-            raise SessionError('managed trainer requires --%s / مجلد مخرجات مفقود' % key, 2)
-        cand = os.path.abspath(str(val))
-        if not cand.startswith(rdir + os.sep):
-            raise SessionError('managed --%s %s is outside the run directory / مجلد خارج التشغيل'
-                               % (key, cand), 2)
-    return True
-
-
-class StopTraining(Exception):
-    """Raised at a safe boundary after a cooperative stop was verified and acknowledged."""
-    def __init__(self, reason='stop'):
-        super().__init__(reason)
-        self.reason = reason
-
-
-class PausedResume(Exception):
-    """Internal marker (not raised out of session)."""
+_PATH_KEYS = _registry.PATH_KEYS
+_INT_KEYS = _registry.INT_KEYS
+_FLOAT_KEYS = _registry.FLOAT_KEYS
+_BOOL_KEYS = _registry.BOOL_KEYS
+_norm_option = _registry.norm_option
+validate_frozen_identities = _registry.validate_frozen_identities
+validate_args_against_run = _registry.validate_args_against_run
 
 
 def counters_from_checkpoint(payload):
@@ -1411,16 +985,8 @@ class ManagedSession:
 
     # ---- save / transition state ----
     def _transition_record(self, command, request_ids=None, epoch=None, batch=None, **extra):
-        rec = {
-            'command': command, 'attempt_id': self.attempt_id,
-            'request_ids': list(request_ids or []), 'at': utc_now_iso(),
-        }
-        if epoch is not None:
-            rec['epoch'] = int(epoch)
-        if batch is not None:
-            rec['batch'] = int(batch)
-        rec.update(extra)
-        return rec
+        return _state.transition_record(command, self.attempt_id, request_ids=request_ids,
+                                        epoch=epoch, batch=batch, **extra)
 
     def _set_transition(self, command, request_ids=None, epoch=None, batch=None, **extra):
         rec = self._transition_record(command, request_ids, epoch, batch, **extra)
