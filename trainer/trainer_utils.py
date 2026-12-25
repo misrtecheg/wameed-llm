@@ -24,6 +24,7 @@ from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_wameed import WameedForCausalLM
 from wameed.storage.atomic import flush_and_fsync, replace_with_retry
+from wameed.storage.integrity import sha256_file
 from wameed.storage.locks import (
     HELD_TOKEN_LOCKS, HELD_TOKEN_PIDS, acquire_checkpoint_lock,
     checkpoint_lock_guard_path, lock_is_stale, pid_is_alive, read_lock_file,
@@ -388,14 +389,6 @@ def ensure_utf8_console():
                 _s.reconfigure(encoding='utf-8', errors='replace')
         except Exception:
             pass
-
-
-def sha256_file(path, chunk=1 << 20):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for b in iter(lambda: f.read(chunk), b''):
-            h.update(b)
-    return h.hexdigest()
 
 
 # ---- P1-R1: completion-record schema, session, tokenizer identity, pair check ----

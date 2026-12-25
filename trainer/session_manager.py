@@ -31,6 +31,7 @@ from wameed.storage.locks import RunLock  # noqa: E402
 from wameed.storage.atomic import (  # noqa: E402
     backoff_delay, flush_and_fsync, replace_with_retry,
 )
+from wameed.storage.integrity import sha256_file  # noqa: E402
 
 RUN_SCHEMA = 'wameed.run.v1'
 STATUS_SCHEMA = 'wameed.status.v1'
@@ -190,14 +191,6 @@ def read_json(path, default=None):
                 return default
             time.sleep(backoff_delay(attempt, clock=time))
     return default
-
-
-def sha256_file(path, chunk=1 << 20):
-    h = hashlib.sha256()
-    with open(path, 'rb') as fh:
-        for block in iter(lambda: fh.read(chunk), b''):
-            h.update(block)
-    return h.hexdigest()
 
 
 def file_identity(path):

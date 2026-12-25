@@ -1,4 +1,5 @@
 """Unit tests for shared standard-library storage primitives."""
+import hashlib
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import wameed.storage.atomic as storage_atomic  # noqa: E402
+import wameed.storage.integrity as storage_integrity  # noqa: E402
 import wameed.storage.locks as storage_locks  # noqa: E402
 from trainer import session_manager as sm  # noqa: E402
 from wameed.storage.atomic import (  # noqa: E402
@@ -533,6 +535,75 @@ class SharedAtomicMechanicTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [0.005, 0.01])
         self.assertEqual(sm.read_json(os.path.join(self.tmp, 'missing.json'),
                                       {'fallback': True}), {'fallback': True})
+
+
+class SharedIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55_integrity_unit_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_streaming_sha256_and_legacy_signature(self):
+        self.assertIs(sm.sha256_file, storage_integrity.sha256_file)
+        cases = {
+            'empty.bin': b'',
+            'binary.bin': b'\x00\x01\x02binary\xff\xfe',
+            'multi.bin': bytes(range(256)) * 7 + b'tail',
+            'ملف عربي.txt': 'محتوى عربي\n'.encode('utf-8'),
+        }
+        for name, data in cases.items():
+            path = os.path.join(self.tmp, name)
+            with open(path, 'wb') as fh:
+                fh.write(data)
+            expected = hashlib.sha256(data).hexdigest()
+            self.assertEqual(storage_integrity.sha256_file(path), expected, name)
+            self.assertEqual(sm.sha256_file(path), expected, name)
+            self.assertEqual(sm.sha256_file(path, 1), expected, name)
+            self.assertEqual(sm.sha256_file(path, chunk=7), expected, name)
+
+        missing = os.path.join(self.tmp, 'missing.bin')
+        with self.assertRaises(FileNotFoundError):
+            storage_integrity.sha256_file(missing)
+        with self.assertRaises(FileNotFoundError):
+            sm.sha256_file(missing, chunk=3)
+
+    def test_file_and_directory_identity_schema_and_explicit_order(self):
+        d = os.path.join(self.tmp, 'identity')
+        os.makedirs(d)
+        contents = {'a.txt': b'alpha', 'b.bin': b'\x00\xffbeta', 'c.txt': b'gamma'}
+        for name, data in contents.items():
+            with open(os.path.join(d, name), 'wb') as fh:
+                fh.write(data)
+
+        a_path = os.path.join(d, 'a.txt')
+        self.assertEqual(sm.file_identity(a_path), {
+            'path': os.path.abspath(a_path),
+            'sha256': hashlib.sha256(contents['a.txt']).hexdigest(),
+            'bytes': len(contents['a.txt']),
+        })
+        self.assertIsNone(sm.file_identity(os.path.join(d, 'missing.bin')))
+
+        sorted_id = sm.directory_identity(d)
+        self.assertEqual(sorted_id['path'], os.path.abspath(d))
+        self.assertEqual([os.path.basename(f['path']) for f in sorted_id['files']],
+                         ['a.txt', 'b.bin', 'c.txt'])
+        for entry in sorted_id['files']:
+            name = os.path.basename(entry['path'])
+            self.assertEqual(set(entry), {'path', 'sha256', 'bytes'})
+            self.assertEqual(entry['sha256'], hashlib.sha256(contents[name]).hexdigest())
+            self.assertEqual(entry['bytes'], len(contents[name]))
+
+        explicit = sm.directory_identity(
+            d, names=['c.txt', 'missing.bin', 'b.bin', 'a.txt'])
+        self.assertEqual([os.path.basename(f['path']) for f in explicit['files']],
+                         ['c.txt', 'b.bin', 'a.txt'])
+        blob = json.dumps([
+            {'sha256': f['sha256'], 'bytes': f['bytes'],
+             'name': os.path.basename(f['path'])} for f in explicit['files']
+        ], sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+        self.assertEqual(explicit['sha256'],
+                         hashlib.sha256(blob.encode('utf-8')).hexdigest())
+        self.assertNotEqual(sorted_id['sha256'], explicit['sha256'])
+        self.assertIsNone(sm.directory_identity(os.path.join(d, 'absent')))
 
 
 if __name__ == '__main__':

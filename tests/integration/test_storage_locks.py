@@ -650,5 +650,34 @@ class AtomicPublicationPolicyTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.dirname(dst))), ['copy_dst.bin'])
 
 
+class IntegrityLegacySignatureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55_integrity_int_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_trainer_utils_sha256_signature_matches_shared_integrity(self):
+        import hashlib
+        import trainer.session_manager as sm
+        import trainer.trainer_utils as tu
+        import wameed.storage.integrity as storage_integrity
+        self.assertIs(tu.sha256_file, storage_integrity.sha256_file)
+        self.assertIs(sm.sha256_file, storage_integrity.sha256_file)
+        data = bytes(range(256)) * 3 + b'checkpoint-tail'
+        path = os.path.join(self.tmp, 'ملف_تحقق.bin')
+        with open(path, 'wb') as fh:
+            fh.write(data)
+        expected = hashlib.sha256(data).hexdigest()
+        self.assertEqual(tu.sha256_file(path), expected)
+        self.assertEqual(tu.sha256_file(path, 5), expected)
+        self.assertEqual(tu.sha256_file(path, chunk=13), expected)
+        self.assertEqual(tu._file_meta(path),
+                         {'sha256': expected, 'bytes': len(data)})
+        missing = os.path.join(self.tmp, 'missing.bin')
+        with self.assertRaises(FileNotFoundError):
+            tu.sha256_file(missing)
+        with self.assertRaises(FileNotFoundError):
+            tu.sha256_file(missing, chunk=4)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
