@@ -212,5 +212,44 @@ class LoraContractTests(unittest.TestCase):
         self.assertFalse(any('rect.lora' in k for k in saved))
 
 
+    def test_legacy_reexports_are_live_and_package_owner_works(self):
+        import wameed.model.lora as pkg
+        for name in ('LoRA', 'apply_lora', 'load_lora', 'save_lora', 'merge_lora'):
+            self.assertIs(getattr(ml, name), getattr(pkg, name), name)
+
+        cfg = lora_cfg()
+        torch.manual_seed(17)
+        model = WameedForCausalLM(cfg).eval()
+        with torch.no_grad():
+            base_logits = model(IDS).logits.clone()
+        pkg.apply_lora(model, rank=2, lora_alpha=6)
+        adapters = [(n, m.lora) for n, m in model.named_modules()
+                    if hasattr(m, 'lora')]
+        self.assertEqual([n for n, _ in adapters], [
+            'model.layers.0.self_attn.q_proj',
+            'model.layers.0.self_attn.o_proj'])
+        for _, adapter in adapters:
+            self.assertIsInstance(adapter, pkg.LoRA)
+            self.assertAlmostEqual(float(adapter.scaling), 3.0, places=6)
+        with torch.no_grad():
+            self.assertTrue(torch.equal(model(IDS).logits, base_logits))
+            for _, adapter in adapters:
+                aw, bw = adapter.A.weight, adapter.B.weight
+                aw.copy_(torch.linspace(-0.2, 0.2, aw.numel()).view_as(aw))
+                bw.copy_(torch.linspace(0.1, 0.7, bw.numel()).view_as(bw))
+            active_logits = model(IDS).logits
+        self.assertFalse(torch.equal(active_logits, base_logits))
+        path = os.path.join(self.tmp, 'package_adapter.pt')
+        pkg.save_lora(model, path)
+        reloaded_path = os.path.join(self.tmp, 'package_adapter_reload.pt')
+        pkg.load_lora(model, path)
+        pkg.save_lora(model, reloaded_path)
+        first = torch.load(path, map_location='cpu')
+        second = torch.load(reloaded_path, map_location='cpu')
+        self.assertEqual(sorted(first.keys()), sorted(second.keys()))
+        for key in first:
+            self.assertTrue(torch.equal(first[key], second[key]), key)
+
+
 if __name__ == '__main__':
     unittest.main()
