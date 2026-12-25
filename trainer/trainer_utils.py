@@ -40,6 +40,8 @@ from wameed.runtime.checkpoints import reader as ck_reader
 from wameed.runtime.checkpoints import optimizer as ck_optimizer
 from wameed.runtime.checkpoints import random_state as ck_random_state
 from wameed.runtime.checkpoints import resume as ck_resume
+from wameed.runtime.checkpoints import completion as ck_completion
+from wameed.runtime.checkpoints import legacy as ck_legacy
 
 # ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
 def load_tokenizer_vocab_size(tokenizer_json):
@@ -411,19 +413,7 @@ def _assert_pair_consistent(weight_file, resume_file):
 VerifiedSelection = ck_reader.VerifiedSelection
 
 
-class RecordResult:
-    """Typed completion-record inspection: state is one of 'absent', 'unreadable',
-    'invalid', 'valid'. Lets callers tell a genuine no-record output from a corrupt or
-    mismatched one. A valid result carries the immutable VerifiedSelection that every
-    loader must use instead of re-resolving aliases. حالة سجل نوعية لتمييز الغياب عن التلف."""
-    def __init__(self, state, ok, reason, record=None, selection=None):
-        self.state = state
-        self.ok = ok
-        self.reason = reason
-        self.record = record
-        self.selection = selection
-        self.weight_path = selection.weight_path if selection is not None else None
-        self.resume_path = selection.resume_path if selection is not None else None
+RecordResult = ck_completion.RecordResult
 
 
 resolve_base_weight_sha256 = ck_schema.resolve_base_weight_sha256
@@ -515,7 +505,7 @@ def write_atomic_text(path, text):
 # ---- recoverable generation commit / resolve (R1-E) ----
 # Deterministic test hooks; the shipped trainers never set them.
 _COMMIT_HOOK = ck_commit.COMMIT_HOOK
-_PUBLISH_HOOK = {'fail_before_record': False}
+_PUBLISH_HOOK = ck_completion.PUBLISH_HOOK
 
 
 _HELD_LOCKS = ck_ownership.HELD_LOCKS
@@ -676,182 +666,31 @@ def _validate_record_binding(record, ckp, w_act, r_act, inspected_weight_path=No
 
 
 def inspect_completion_record(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):
-    """Strict typed gate (R1-A). Validates schema/version, expected stage, a nonempty session,
-    a completed plan, BOTH file entries (recorded path, size, sha256), re-checks the FP16
-    export against the checkpoint model, and binds the record to the real checkpoint metadata
-    and terminal counters. Returns an immutable VerifiedSelection on success so callers load
-    the exact certified pair instead of re-resolving pointers/aliases.
-    بواب سجل صارم يميّز الغياب عن التلف ويعيد اختيارًا غير قابل للتغيير."""
-    rec_path = _record_path(weight_path)
-    if not os.path.exists(rec_path):
-        return RecordResult('absent', False, 'no completion record (intermediate or undocumented output)', None)
-    try:
-        with open(rec_path, encoding='utf-8') as fh:
-            record = json.loads(fh.read())
-    except Exception as exc:
-        return RecordResult('unreadable', False, f'unreadable completion record: {type(exc).__name__}', None)
-    if not isinstance(record, dict) or record.get('schema') != RECORD_SCHEMA:
-        return RecordResult('invalid', False, 'completion record schema/version mismatch', record)
-    if record.get('stage') not in ('pretrain', 'full_sft'):
-        return RecordResult('invalid', False, 'completion record stage missing or unknown', record)
-    if expected_stage is not None and record.get('stage') != expected_stage:
-        return RecordResult('invalid', False, f'record stage {record.get("stage")!r} != required {expected_stage!r}', record)
-    sid = record.get('session_id')
-    if not sid or not isinstance(sid, str):
-        return RecordResult('invalid', False, 'completion record has no session id', record)
-    if expected_session_id is not None and sid != expected_session_id:
-        return RecordResult('invalid', False, 'completion record session id mismatch', record)
-    if record.get('plan_complete') is not True:
-        return RecordResult('invalid', False, 'completion record plan is not marked complete', record)
-    files = record.get('files', {})
-    if not isinstance(files, dict) or 'weight' not in files or 'resume' not in files:
-        return RecordResult('invalid', False, 'record must bind BOTH weight and resume entries', record)
-    w, r = files['weight'], files['resume']
-    for name, ent in (('weight', w), ('resume', r)):
-        if not isinstance(ent, dict) or ent.get('sha256') is None or ent.get('bytes') is None \
-                or (not ent.get('path') and not ent.get('relpath')):
-            return RecordResult('invalid', False, f'{name} record entry is incomplete', record)
-    root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
-    w_ok, w_act = _entry_matches(w, root)
-    if not w_ok:
-        return RecordResult('invalid', False, 'weight content/path changed versus completion record', record)
-    r_ok, r_act = _entry_matches(r, root)
-    if not r_ok or r_act is None:
-        return RecordResult('invalid', False, 'resume file missing or changed versus completion record', record)
-    try:
-        _assert_pair_consistent(w_act, r_act)
-    except ResumeError as exc:
-        return RecordResult('invalid', False, f'weight/resume generation mismatch: {exc.msg}', record)
-    try:
-        ckp = torch.load(r_act, map_location='cpu', weights_only=True)
-    except Exception as exc:
-        return RecordResult('invalid', False, f'resume unreadable during record verification: {type(exc).__name__}', record)
-    b_ok, b_reason = _validate_record_binding(record, ckp, w_act, r_act, weight_path)
-    if not b_ok:
-        return RecordResult('invalid', False, b_reason, record)
-    gid = (record.get('generation') or {}).get('gid')
-    selection = VerifiedSelection(
-        weight_path=w_act, resume_path=r_act,
-        weight_sha256=w.get('sha256'), resume_sha256=r.get('sha256'),
-        weight_bytes=w.get('bytes'), resume_bytes=r.get('bytes'),
-        record=record, run_meta=ckp['run_meta'], gid=gid)
-    return RecordResult('valid', True, 'final output verified', record, selection=selection)
+    return ck_completion.inspect_completion_record(
+        weight_path, expected_stage=expected_stage,
+        expected_session_id=expected_session_id, artifacts_root=artifacts_root)
 
 
 def publish_final_output(weight_path, resume_path, run_meta, stage, session_id=None, artifacts_root=None,
                          expected_gid=None, allow_legacy_uncommitted=False):
-    """Certify the COMMITTED generation pair: resolve it, verify final counters + FP16-vs-
-    checkpoint tensor equality + finite values, then atomically publish a record binding both
-    entries and the run identity. Never certifies a scratch/mid-plan/absent-session state.
-    يوثّق الجيل المنشور بعد التحقق ثم ينشر سجلًا ذرّيًا."""
-    ensure_utf8_console()
-    if stage not in ('pretrain', 'full_sft'):
-        raise ResumeError(10, f'[FINAL] publish requires a known stage, got {stage!r} / مرحلة غير معروفة')
-    if not session_id or not isinstance(session_id, str):
-        raise ResumeError(6, '[FINAL] publish requires a nonempty session id / معرّف جلسة مفقود')
-    owner = _read_owner(weight_path)
-    if owner is not None:
-        if owner.get('schema') != OWNER_SCHEMA:
-            raise ResumeError(10, f'[FINAL] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
-        if owner.get('session_id') != session_id:
-            raise ResumeError(10, f'[FINAL] target is owned by session {owner.get("session_id")!r}, not {session_id!r} / جلسة أخرى تملك الهدف')
-    locks = _acquire_dest_locks(weight_path, resume_path)
-    try:
-        check_destination_targets(weight_path, resume_path,
-                                  allow_legacy_uncommitted=allow_legacy_uncommitted)
-        # Recheck ownership under the writer locks immediately before publication.
-        state, ref_now = _load_ref_readonly(weight_path)
-        if state == 'invalid':
-            raise ResumeError(10, f'[FINAL] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
-        owner_now = _read_owner(weight_path)
-        if owner_now is not None:
-            if owner_now.get('schema') != OWNER_SCHEMA:
-                raise ResumeError(10, f'[FINAL] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
-            if owner_now.get('session_id') != session_id:
-                raise ResumeError(10, f'[FINAL] target is owned by session {owner_now.get("session_id")!r}, not {session_id!r} / جلسة أخرى تملك الهدف')
-        if state == 'ok' and isinstance(ref_now, dict) and ref_now.get('schema') == GENREF_SCHEMA:
-            if ref_now.get('owner_session') is not None and ref_now.get('owner_session') != session_id:
-                raise ResumeError(10, f'[FINAL] committed generation owner {ref_now.get("owner_session")!r} != publisher {session_id!r} / مالك الجيل لا يطابق الناشر')
-        if expected_gid is not None:
-            gid_now = ref_now.get('gid') if isinstance(ref_now, dict) else None
-            if state != 'ok' or gid_now != expected_gid:
-                raise ResumeError(10, f'[FINAL] stale publisher: expected committed generation {expected_gid!r} but current is {gid_now!r} / ناشر متأخر')
-        w_act, r_act, _ref = resolve_committed(
-            weight_path, resume_path, allow_legacy_uncommitted=allow_legacy_uncommitted)
-        for p in (w_act, r_act):
-            if not os.path.exists(p):
-                raise ResumeError(6, f'[FINAL] required committed output missing: {p} / مخرج إلزامي مفقود')
-        _assert_pair_consistent(w_act, r_act)
-        ckp = torch.load(r_act, map_location='cpu', weights_only=True)
-        validate_committed_loaded(_ref, weight_path, resume_path, w_act, r_act, ckp,
-                                  allow_legacy=allow_legacy_uncommitted)
-        e, st = int(ckp['epoch']), int(ckp['step'])
-        rmeta = ckp.get('run_meta') or {}
-        E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
-        if not _is_int(E) or not _is_int(B) or not (e == E - 1 and st == B):
-            raise ResumeError(10, f'[FINAL] cannot certify an incomplete plan position (epoch={e}, step={st}, E={E}, B={B}) / الخطة غير مكتملة')
-        root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
-        if _PUBLISH_HOOK['fail_before_record']:
-            raise RuntimeError('[TEST] injected failure just before publication')
-        w_ent = _record_files_entry(w_act, root)
-        r_ent = _record_files_entry(r_act, root)
-        record = {
-            'schema': RECORD_SCHEMA, 'stage': stage, 'session_id': session_id,
-            'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            'plan_complete': True,
-            'final_position': {'epoch': e, 'step': st},
-            'artifacts_root': root,
-            'run_meta': run_meta,
-            'generation': {
-                'gid': _ref.get('gid') if isinstance(_ref, dict) else None,
-                'weight_relpath': w_ent['relpath'],
-                'resume_relpath': r_ent['relpath'],
-            },
-            'target': {
-                'weight': os.path.basename(os.path.abspath(weight_path)),
-                'resume': os.path.basename(os.path.abspath(resume_path)),
-            },
-            'files': {'weight': w_ent, 'resume': r_ent},
-        }
-        # Validate the FULL candidate record against the selected checkpoint under the
-        # held locks before replacing any previously valid completion record.
-        ok_bind, bind_reason = _validate_record_binding(record, ckp, w_act, r_act, weight_path)
-        if not ok_bind:
-            raise ResumeError(10, f'[FINAL] candidate completion record rejected: {bind_reason} / سجل إكمال مرفوض')
-        rec = write_atomic_text(_record_path(weight_path), json.dumps(record, ensure_ascii=False, indent=2))
-        return rec, record
-    finally:
-        for _lp in reversed(locks):
-            _release_lock(_lp)
+    return ck_completion.publish_final_output(
+        weight_path, resume_path, run_meta, stage, session_id=session_id,
+        artifacts_root=artifacts_root, expected_gid=expected_gid,
+        allow_legacy_uncommitted=allow_legacy_uncommitted,
+        acquire_dest_locks_fn=lambda w, r: _acquire_dest_locks(w, r),
+        release_lock_fn=lambda lock_path: _release_lock(lock_path),
+        write_text_fn=lambda path, text: write_atomic_text(path, text),
+        publish_hook=_PUBLISH_HOOK)
 
 
 def verify_final_output(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):
-    """Boolean gate over inspect_completion_record; returns (ok, reason, record). Rejects an
-    intermediate output, a wrong stage/session, a changed weight or a missing/tampered resume.
-    بوابة صح/خطأ فوق الفحص النوعي."""
-    rr = inspect_completion_record(weight_path, expected_stage, expected_session_id, artifacts_root)
-    return rr.ok, rr.reason, rr.record
+    return ck_completion.verify_final_output(
+        weight_path, expected_stage, expected_session_id, artifacts_root)
 
 
 
 def _load_legacy_pinned(weight_path, expected_sha256=None, label='weight'):
-    """Read a historical raw weight through the same bytes that are hashed; an
-    independently supplied expected digest, when given, must match exactly."""
-    try:
-        with open(weight_path, 'rb') as fh:
-            data = fh.read()
-    except OSError as exc:
-        raise ResumeError(6, f'[BASE] {label} missing/unreadable: {weight_path} ({type(exc).__name__}) / وزن مفقود')
-    actual = hashlib.sha256(data).hexdigest()
-    if expected_sha256:
-        exp = str(expected_sha256).strip().lower()
-        if actual != exp:
-            raise ResumeError(8, f'[BASE] legacy {label} digest mismatch: expected {exp} != actual {actual}; refusing / عدم تطابق بصمة الوزن القديم')
-    try:
-        obj = torch.load(io.BytesIO(data), map_location='cpu', weights_only=True)
-    except Exception as exc:
-        raise ResumeError(8, f'[BASE] legacy {label} payload unreadable: {type(exc).__name__}: {exc} / تعذّر قراءة الوزن القديم')
-    return obj, actual
+    return ck_legacy.load_legacy_pinned(weight_path, expected_sha256=expected_sha256, label=label)
 
 
 def _check_selection_config(selection, lm_config, tokenizer_identity_sha=None, token_len=None,
@@ -954,10 +793,4 @@ assert_within_sandbox = ck_schema.assert_within_sandbox
 
 
 def legacy_base_evidence(weight_path):
-    """Collect non-mutating evidence for a documented pre-record base weight: existence,
-    size and full SHA-256. Never opens for write, never creates a completion record.
-    يجمع أدلة وزن قديم موثّق دون تعديل أو إصدار شهادة."""
-    if not os.path.exists(weight_path):
-        return {'path': os.path.abspath(weight_path), 'exists': False}
-    return {'path': os.path.abspath(weight_path), 'exists': True,
-            'bytes': os.path.getsize(weight_path), 'sha256': sha256_file(weight_path)}
+    return ck_legacy.legacy_base_evidence(weight_path)
