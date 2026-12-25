@@ -57,14 +57,54 @@ if os.environ.get('P561_FAIL_STATUS'):
     sm.write_status = failing_status
 
 orig_write_status = sm.write_status
+if os.environ.get('P561_STATUS_FAULT_GATE'):
+    def gated_failing_status(runs_root, run_id, status):
+        emit('status_entered', run_id=run_id, attempt=(status or {}).get('attempt_id'))
+        wait_cmd('go')
+        raise OSError('P561_STATUS_FAULT')
+    sm.write_status = gated_failing_status
+
+_gate_state = {'done': False}
+def _gate_after_both_visible(rdir, run_id):
+    # The success rendezvous must fire only while the spawn lock is held and both
+    # run.json and status.json are visible, regardless of their publication order.
+    if _gate_state['done']:
+        return
+    if not (os.path.isfile(os.path.join(rdir, 'run.json'))
+            and os.path.isfile(os.path.join(rdir, 'status.json'))):
+        return
+    _gate_state['done'] = True
+    status = sm.read_json(os.path.join(rdir, 'status.json'), {}) or {}
+    emit('status_published', run_id=run_id, attempt=status.get('attempt_id'))
+    wait_cmd('go')
+    emit('status_released')
+
 if os.environ.get('P561_GATE_STATUS'):
     def gated_write_status(runs_root, run_id, status):
         result = orig_write_status(runs_root, run_id, status)
-        emit('status_published', run_id=run_id, attempt=status.get('attempt_id'))
-        wait_cmd('go')
-        emit('status_released')
+        rdir = sm._registry.run_path(runs_root, run_id)
+        _gate_after_both_visible(rdir, run_id)
         return result
     sm.write_status = gated_write_status
+    orig_publish_run_metadata = sm._registry._publish_run_metadata
+    def gated_publish_run_metadata(rdir, run_id, run_payload, store=None):
+        result = orig_publish_run_metadata(rdir, run_id, run_payload, store=store)
+        _gate_after_both_visible(rdir, run_id)
+        return result
+    sm._registry._publish_run_metadata = gated_publish_run_metadata
+
+if os.environ.get('P561_GATE_LOAD_RUN'):
+    orig_load_run = sm.load_run
+    _load_gate_state = {'done': False}
+    def gated_load_run(*args, **kwargs):
+        result = orig_load_run(*args, **kwargs)
+        if not _load_gate_state['done']:
+            _load_gate_state['done'] = True
+            emit('run_loaded', run_id=(result or {}).get('run_id'))
+            wait_cmd('go')
+            emit('run_loaded_released')
+        return result
+    sm.load_run = gated_load_run
 
 orig_acquire = sm.RunLock.acquire
 def launch_acquire(self):
@@ -85,7 +125,13 @@ orig_release = sm.RunLock.release
 def launch_release(self):
     if os.environ.get('P561_FORCE_ACQUIRE_FAIL') and os.path.basename(self.path) == 'spawn.lock':
         record('release', {'path': self.path, 'pid': os.getpid()})
-    return orig_release(self)
+    was_spawn_lock = os.path.basename(self.path) == 'spawn.lock'
+    result = orig_release(self)
+    if was_spawn_lock and os.environ.get('P561_GATE_RELEASE'):
+        emit('spawn_lock_released', path=self.path)
+        wait_cmd('go')
+        emit('release_resumed')
+    return result
 sm.RunLock.release = launch_release
 
 def spawn(run, attempt_id, resume=False, extra_env=None):
@@ -163,6 +209,22 @@ class _Child:
                 raise AssertionError('process exited before %s' % wanted)
             if payload.get('kind') == wanted:
                 return payload
+
+    def wait_event_or_eof(self, wanted, timeout=30.0):
+        """Wait for one bounded coordination event or the process exit."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError('timed out waiting for %s or exit' % wanted)
+            if self.eof_seen:
+                return 'eof', None
+            kind, payload = self.events.get(timeout=remaining)
+            if kind == 'eof':
+                self.eof_seen = True
+                return 'eof', None
+            if payload.get('kind') == wanted:
+                return 'event', payload
 
     def wait_eof(self, timeout=30.0):
         if not self.eof_seen:
@@ -390,6 +452,99 @@ class SessionLaunchTests(unittest.TestCase):
         retry = self.run_blocking(self.start_args(cleanup_rid), role='start')
         self.assertEqual(retry.returncode, 0, retry.stdout)
         self.assertTrue(any(r['role'] == 'start' for r in self.spawn_records()))
+
+    def test_failed_status_publication_before_cleanup_never_authorizes_resume(self):
+        rid = 'abort-release-gate'
+        starter = self.start_child(
+            self.start_args(rid), role='start',
+            extra={'P561_FAIL_STATUS': '1', 'P561_GATE_RELEASE': '1'})
+        starter.wait_event('spawn_lock_released', timeout=60)
+        run_dir = os.path.join(self.runs, rid)
+        try:
+            resumer = self.start_child(
+                ['resume', rid, '--runs-root', self.runs, '--timeout', '30'],
+                role='resume', extra={'P561_HOLD_RESUME': '1'})
+            kind, decision = resumer.wait_decision(timeout=60)
+            if kind == 'spawn':
+                # Defect: the released lock and still-visible run.json admitted a resume
+                # launch from an initial creation whose status publication failed.
+                resumer.send('finish')
+                resumer.wait_eof(timeout=60)
+                resumer_code = resumer.proc.returncode
+                starter.send('go')
+                starter.wait_eof(timeout=60)
+                self.fail('resume launched from an aborted initial run: resume_rc=%s records=%s'
+                          % (resumer_code, self.spawn_records()))
+            resumer.wait_eof(timeout=60)
+            self.assertEqual(resumer.proc.returncode, 2, resumer.output())
+        finally:
+            if not starter.eof_seen and starter.proc.poll() is None:
+                starter.send('go')
+        self.assertEqual(starter.wait_eof(timeout=60), 1, starter.output())
+        self.assertIn('P561_STATUS_FAULT', starter.output())
+        self.assertEqual([r for r in self.spawn_records() if r['role'] == 'resume'], [])
+        self.assertEqual([r for r in self.spawn_records() if r['role'] == 'start'], [])
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'run.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'status.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'metrics.jsonl')))
+
+        retry = self.start_child(self.start_args(rid), role='start')
+        self.assertEqual(retry.wait_eof(timeout=60), 0, retry.output())
+        starts = [r for r in self.spawn_records() if r['role'] == 'start']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual([r for r in self.spawn_records() if r['role'] == 'resume'], [])
+        status = sm.read_json(os.path.join(run_dir, 'status.json'), {}) or {}
+        self.assertEqual(status.get('state'), 'completed')
+        self.assertTrue(sm.lock_probe(os.path.join(run_dir, 'control', 'spawn.lock')))
+
+    def test_resume_snapshot_before_publication_failure_never_launches(self):
+        rid = 'abort-reader-gate'
+        starter = self.start_child(
+            self.start_args(rid), role='start',
+            extra={'P561_STATUS_FAULT_GATE': '1'})
+        starter.wait_event('status_entered', timeout=60)
+        run_dir = os.path.join(self.runs, rid)
+        resumer = self.start_child(
+            ['resume', rid, '--runs-root', self.runs, '--timeout', '30'],
+            role='resume', extra={'P561_GATE_LOAD_RUN': '1', 'P561_HOLD_RESUME': '1'})
+        kind, _payload = resumer.wait_event_or_eof('run_loaded', timeout=60)
+        if kind == 'event':
+            # Defect: run.json was published before the required initial status succeeded,
+            # so a reader froze a snapshot that the aborted creation then rolled back.
+            starter.send('go')
+            starter.wait_eof(timeout=60)
+            self.assertEqual(starter.proc.returncode, 1, starter.output())
+            self.assertIn('P561_STATUS_FAULT', starter.output())
+            self.assertFalse(os.path.exists(os.path.join(run_dir, 'run.json')))
+            resumer.send('go')
+            decision, _spawn = resumer.wait_event_or_eof('spawn', timeout=60)
+            if decision == 'event':
+                resumer.send('finish')
+                resumer.wait_eof(timeout=60)
+                self.fail('stale resume snapshot launched after rollback: records=%s'
+                          % (self.spawn_records(),))
+            resumer.wait_eof(timeout=60)
+            self.fail('reader paused on a run.json that an aborted creation should never publish')
+        # Fixed path: no run.json is visible while status publication is pending, so the
+        # reader refuses with code 2 before taking any lock or recording a launch.
+        self.assertEqual(resumer.wait_eof(timeout=60), 2, resumer.output())
+        self.assertEqual(self.spawn_records(), [])
+        starter.send('go')
+        self.assertEqual(starter.wait_eof(timeout=60), 1, starter.output())
+        self.assertIn('P561_STATUS_FAULT', starter.output())
+        self.assertEqual(self.spawn_records(), [])
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'run.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'status.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'metrics.jsonl')))
+
+        retry = self.start_child(self.start_args(rid), role='start')
+        self.assertEqual(retry.wait_eof(timeout=60), 0, retry.output())
+        starts = [r for r in self.spawn_records() if r['role'] == 'start']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual([r for r in self.spawn_records() if r['role'] == 'resume'], [])
+        status = sm.read_json(os.path.join(run_dir, 'status.json'), {}) or {}
+        self.assertEqual(status.get('state'), 'completed')
+        self.assertTrue(sm.lock_probe(os.path.join(run_dir, 'control', 'spawn.lock')))
 
 
 if __name__ == '__main__':

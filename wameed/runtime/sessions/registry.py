@@ -243,20 +243,27 @@ def _publish_run_metadata(rdir, run_id, run_payload, store=None):
     payload = dict(run_payload)
     payload.update({'schema': state.RUN_SCHEMA, 'run_id': run_id, 'session_id': run_id,
                     'created_at': state.utc_now_iso()})
-    (store or JsonPersistence()).atomic_write_json(layout['run_json'], payload)
     with open(layout['metrics_jsonl'], 'a', encoding='utf-8'):
         pass
+    # run.json is the last publication: its presence authorizes resume admission.
+    (store or JsonPersistence()).atomic_write_json(layout['run_json'], payload)
     return payload
 
 
-def _unwind_reserved_run(rdir, lock_path=None):
-    """Remove only the known reservation resources created by this launch."""
+def _remove_run_metadata(rdir):
+    """Remove only the known run metadata files created for this reservation."""
     layout = run_layout(rdir)
     for key in ('run_json', 'status_json', 'metrics_jsonl'):
         try:
             os.remove(layout[key])
         except OSError:
             pass
+
+
+def _unwind_reserved_run(rdir, lock_path=None):
+    """Remove only the known reservation resources created by this launch."""
+    layout = run_layout(rdir)
+    _remove_run_metadata(rdir)
     if lock_path:
         try:
             os.remove(lock_path)
@@ -310,14 +317,19 @@ def create_initial_run(runs_root, run_payload, run_id=None, initial_status=None,
         raise state.SessionError('another resume/start is already in progress / عملية بدء أخرى جارية', 12)
     try:
         _create_run_layout(rdir)
-        payload = _publish_run_metadata(rdir, run_id, run_payload, store=store)
+        # Required initial files are published before run.json.  run.json is the single
+        # visibility gate that authorizes a resume to consider this run existing.
         if initial_status is not None:
             if status_writer is not None:
                 status_writer(runs_root, run_id, initial_status)
             else:
                 write_status(runs_root, run_id, initial_status, store=store)
+        payload = _publish_run_metadata(rdir, run_id, run_payload, store=store)
         return run_id, rdir, payload, spawn_lock
     except BaseException:
+        # Revoke visibility while still holding the spawn lock so no resume can observe
+        # metadata from an aborted creation; only then release and tear down.
+        _remove_run_metadata(rdir)
         try:
             spawn_lock.release()
         except Exception:

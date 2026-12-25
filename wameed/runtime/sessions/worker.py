@@ -806,6 +806,12 @@ def resume_command(args, deadline, services):
         if clock.monotonic() >= deadline:
             raise state.AdmissionExpired(run_id=args.run_id, command='resume',
                                          request_id=request_id, target_attempt=None)
+        # Re-read the immutable run under the spawn lock: an aborted or replaced
+        # reservation must never authorize a restart from an earlier snapshot.
+        current_run = services.load_run(runs_root, args.run_id)
+        if current_run != run:
+            raise state.SessionError('run %s changed before resume admission; refusing a stale snapshot / تغيّر التشغيل قبل قبول الاستئناف' % args.run_id, 2)
+        run = current_run
         writer_lock = services.run_lock(os_mod.path.join(rdir, 'writer.lock'))
         live = not writer_lock.acquire()
         # Probe only: release immediately so a spawned resume process can take ownership.
