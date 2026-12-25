@@ -23,7 +23,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_wameed import WameedForCausalLM
-from wameed.storage.locks import OwnershipGuard
+from wameed.storage.locks import (
+    HELD_TOKEN_LOCKS, HELD_TOKEN_PIDS, acquire_checkpoint_lock,
+    checkpoint_lock_guard_path, lock_is_stale, pid_is_alive, read_lock_file,
+    release_checkpoint_lock, try_acquire_under_guard, write_lock_owner,
+)
 
 # ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
 def load_tokenizer_vocab_size(tokenizer_json):
@@ -1358,7 +1362,7 @@ def _lock_path(base_path):
 
 
 def _lock_guard_path(lp):
-    return os.path.abspath(lp) + '.guard'
+    return checkpoint_lock_guard_path(lp)
 
 
 def _replace_with_retry(tmp, path, attempts=50):
@@ -1403,112 +1407,28 @@ _COMMIT_HOOK = {'fail_after': None}          # raise after N durable generation 
 _PUBLISH_HOOK = {'fail_before_record': False}
 
 
-_HELD_LOCKS = {}
-_HELD_LOCK_PIDS = {}
+_HELD_LOCKS = HELD_TOKEN_LOCKS
+_HELD_LOCK_PIDS = HELD_TOKEN_PIDS
 
 
 def _pid_alive(pid):
-    """True when a process with this pid exists. On Windows os.kill(pid, 0) would
-    TERMINATE the process, so the Win32 API is used instead; fail closed on doubt."""
-    if not _is_int(pid) or pid <= 0:
-        return False
-    if pid == os.getpid():
-        return True
-    if os.name == 'nt':
-        try:
-            import ctypes
-            from ctypes import wintypes
-            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k32.WaitForSingleObject.restype = wintypes.DWORD
-            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-            k32.CloseHandle.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            h = k32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
-            if not h:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> exists
-            try:
-                return k32.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT -> alive
-            finally:
-                k32.CloseHandle(h)
-        except Exception:
-            return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return True
+    return pid_is_alive(pid)
 
 
 def _read_lock(lp):
-    try:
-        with open(lp, 'rb') as f:
-            raw = f.read()
-    except OSError:
-        return None, None
-    if not raw:
-        return {}, raw
-    try:
-        obj = json.loads(raw.decode('utf-8'))
-    except Exception:
-        return None, raw
-    return (obj if isinstance(obj, dict) else None), raw
+    return read_lock_file(lp)
 
 
 def _lock_stale(lp):
-    """A lock is stale ONLY when its recorded owner process is gone (or the file is an
-    empty creation-race leftover). File age never steals a live owner's lock."""
-    obj, raw = _read_lock(lp)
-    if obj is None:
-        return False
-    if not obj:
-        try:
-            return (time.time() - os.path.getmtime(lp)) > 2.0
-        except OSError:
-            return False
-    pid = obj.get('pid')
-    if not _is_int(pid) or _pid_alive(pid):
-        return False
-    try:
-        return open(lp, 'rb').read() == raw
-    except OSError:
-        return False
+    return lock_is_stale(lp, clock=time, pid_check=_pid_alive)
 
 
 def _write_lock_owner(lp, token):
-    fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
-        os.write(fd, json.dumps({'pid': os.getpid(), 'token': token}).encode('utf-8'))
-    finally:
-        os.close(fd)
-    _HELD_LOCKS[lp] = token
-    _HELD_LOCK_PIDS[lp] = os.getpid()
+    return write_lock_owner(lp, token)
 
 
 def _try_acquire_under_guard(lp, token):
-    try:
-        _write_lock_owner(lp, token)
-        return True
-    except FileExistsError:
-        pass
-    if not _lock_stale(lp):
-        return False
-    try:
-        os.remove(lp)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return False
-    try:
-        _write_lock_owner(lp, token)
-        return True
-    except FileExistsError:
-        return False
+    return try_acquire_under_guard(lp, token, lambda path: _lock_stale(path))
 
 
 def _acquire_lock(base_path, timeout=None):
@@ -1521,51 +1441,17 @@ def _acquire_lock(base_path, timeout=None):
         except ValueError:
             timeout = 10.0
     lp = _lock_path(base_path)
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    token = uuid.uuid4().hex
-    guard = OwnershipGuard(_lock_guard_path(lp))
-    first = True
-    while True:
-        if guard.acquire(deadline=deadline, immediate=first, clock=time):
-            try:
-                if _try_acquire_under_guard(lp, token):
-                    return lp
-            finally:
-                guard.release()
-        first = False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ResumeError(10, '[SAVE] another writer holds the save lock; refusing a competing save / كاتب آخر يشغل القفل')
-        time.sleep(min(0.05, remaining))
+    token = acquire_checkpoint_lock(
+        lp, timeout, lambda path: _lock_stale(path), clock=time)
+    if token is None:
+        raise ResumeError(10, '[SAVE] another writer holds the save lock; refusing a competing save / كاتب آخر يشغل القفل')
+    return lp
 
 
 def _release_lock(lp, token=None):
     """Remove the lock ONLY when the caller owns it (matching acquisition token).
     Returns True when removed; a non-owner attempt leaves the lock untouched."""
-    owner_pid = _HELD_LOCK_PIDS.get(lp)
-    if owner_pid is not None and owner_pid != os.getpid():
-        return False
-    expected = token if token is not None else _HELD_LOCKS.get(lp)
-    if not expected:
-        return False
-    guard = OwnershipGuard(_lock_guard_path(lp))
-    if not guard.acquire(deadline=time.monotonic() + 10.0, clock=time):
-        return False
-    try:
-        obj, _raw = _read_lock(lp)
-        if not isinstance(obj, dict) or obj.get('token') != expected:
-            return False
-        try:
-            os.remove(lp)
-        except OSError:
-            return False
-        if _HELD_LOCKS.get(lp) == expected:
-            _HELD_LOCKS.pop(lp, None)
-        if owner_pid is not None:
-            _HELD_LOCK_PIDS.pop(lp, None)
-        return True
-    finally:
-        guard.release()
+    return release_checkpoint_lock(lp, token=token, clock=time)
 
 
 OWNER_SCHEMA = 'wameed.owner.v1'

@@ -1,12 +1,20 @@
-"""Short-lived standard-library exclusion guards for storage transitions.
+"""Short-lived standard-library exclusion guards and lock primitives.
 
 The guard is backed by a stable OS byte-range lock file that is never unlinked.
 It serializes cooperating processes and threads on the same normalized path and is
 automatically released by the operating system when its owner process dies.
+
+``RunLock`` is the lifetime OS lock used by managed sessions: ownership lives only
+in the live OS lock, never in a PID file, so process death releases it safely.
+Checkpoint locks use token ownership instead: a durable ``.wlock`` JSON file records
+pid + token, and a held-token registry authorizes release only in the acquiring
+process. Both primitives stay standard-library only and perform no import-time I/O.
 """
+import json
 import os
 import threading
 import time
+import uuid
 
 
 class OwnershipGuard:
@@ -104,3 +112,240 @@ class OwnershipGuard:
                 self._thread_lock.release()
             except RuntimeError:
                 pass
+
+
+class RunLock:
+    """One live writer lock held for the entire managed run lifetime, including pauses.
+
+    Uses a real OS byte-range/file lock.  A PID or a status file is never treated as
+    ownership evidence: only holding this lock authorizes a live writer.  If the process
+    dies the OS releases the lock, so stale attempts are detected safely without killing
+    any unrelated process.  قفل كاتب حي واحد يُحتجز طول عمر التشغيل بما فيه التوقف المؤقت.
+    """
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.fd = None
+
+    def acquire(self):
+        if self.fd is not None:
+            return True
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b'\0')
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.fd = fd
+            return True
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return False
+
+    def release(self):
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+# Checkpoint token ownership: shared authoritative registries across legacy adapters.
+HELD_TOKEN_LOCKS = {}
+HELD_TOKEN_PIDS = {}
+
+
+def checkpoint_lock_guard_path(lock_path):
+    return os.path.abspath(lock_path) + '.guard'
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def pid_is_alive(pid):
+    """True when a process with this pid exists. On Windows os.kill(pid, 0) would
+    TERMINATE the process, so the Win32 API is used instead; fail closed on doubt."""
+    if not _is_int(pid) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
+            if not h:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> exists
+            try:
+                return k32.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT -> alive
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def read_lock_file(lp):
+    try:
+        with open(lp, 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None, None
+    if not raw:
+        return {}, raw
+    try:
+        obj = json.loads(raw.decode('utf-8'))
+    except Exception:
+        return None, raw
+    return (obj if isinstance(obj, dict) else None), raw
+
+
+def lock_is_stale(lp, clock=time, pid_check=None):
+    """A lock is stale ONLY when its recorded owner process is gone (or the file is an
+    empty creation-race leftover). File age never steals a live owner's lock."""
+    obj, raw = read_lock_file(lp)
+    if obj is None:
+        return False
+    if not obj:
+        try:
+            return (clock.time() - os.path.getmtime(lp)) > 2.0
+        except OSError:
+            return False
+    pid = obj.get('pid')
+    check = pid_check or pid_is_alive
+    if not _is_int(pid) or check(pid):
+        return False
+    try:
+        with open(lp, 'rb') as f:
+            return f.read() == raw
+    except OSError:
+        return False
+
+
+def write_lock_owner(lp, token):
+    fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        os.write(fd, json.dumps({'pid': os.getpid(), 'token': token}).encode('utf-8'))
+    finally:
+        os.close(fd)
+    HELD_TOKEN_LOCKS[lp] = token
+    HELD_TOKEN_PIDS[lp] = os.getpid()
+
+
+def try_acquire_under_guard(lp, token, stale_check):
+    try:
+        write_lock_owner(lp, token)
+        return True
+    except FileExistsError:
+        pass
+    if not stale_check(lp):
+        return False
+    try:
+        os.remove(lp)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    try:
+        write_lock_owner(lp, token)
+        return True
+    except FileExistsError:
+        return False
+
+
+def acquire_checkpoint_lock(lock_path, timeout, stale_check, clock=time):
+    """Try to claim a checkpoint token lock until the monotonic timeout budget expires.
+
+    Returns the acquisition token on success, or ``None`` when the budget expires or
+    stale reclamation is still denied. The caller maps ``None`` to its domain error.
+    """
+    deadline = clock.monotonic() + max(0.0, float(timeout))
+    token = uuid.uuid4().hex
+    guard = OwnershipGuard(checkpoint_lock_guard_path(lock_path))
+    first = True
+    while True:
+        if guard.acquire(deadline=deadline, immediate=first, clock=clock):
+            try:
+                if try_acquire_under_guard(lock_path, token, stale_check):
+                    return token
+            finally:
+                guard.release()
+        first = False
+        remaining = deadline - clock.monotonic()
+        if remaining <= 0:
+            return None
+        clock.sleep(min(0.05, remaining))
+
+
+def release_checkpoint_lock(lp, token=None, clock=time):
+    """Remove the lock ONLY when the caller owns it (matching acquisition token).
+    Returns True when removed; a non-owner attempt leaves the lock untouched."""
+    owner_pid = HELD_TOKEN_PIDS.get(lp)
+    if owner_pid is not None and owner_pid != os.getpid():
+        return False
+    expected = token if token is not None else HELD_TOKEN_LOCKS.get(lp)
+    if not expected:
+        return False
+    guard = OwnershipGuard(checkpoint_lock_guard_path(lp))
+    if not guard.acquire(deadline=clock.monotonic() + 10.0, clock=clock):
+        return False
+    try:
+        obj, _raw = read_lock_file(lp)
+        if not isinstance(obj, dict) or obj.get('token') != expected:
+            return False
+        try:
+            os.remove(lp)
+        except OSError:
+            return False
+        if HELD_TOKEN_LOCKS.get(lp) == expected:
+            HELD_TOKEN_LOCKS.pop(lp, None)
+        if owner_pid is not None:
+            HELD_TOKEN_PIDS.pop(lp, None)
+        return True
+    finally:
+        guard.release()

@@ -291,6 +291,9 @@ class CheckpointLockIntegrationTests(unittest.TestCase):
 
     def test_real_dead_owner_recovery_and_partial_dual_lock_refusal(self):
         import trainer.trainer_utils as tu
+        import wameed.storage.locks as storage_locks
+        self.assertIs(tu._HELD_LOCKS, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertIs(tu._HELD_LOCK_PIDS, storage_locks.HELD_TOKEN_PIDS)
         before_held = set(tu._HELD_LOCKS)
 
         dead_base = os.path.join(self.out, 'dead.pth')

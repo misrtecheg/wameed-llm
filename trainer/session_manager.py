@@ -25,6 +25,9 @@ from datetime import datetime, timezone
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, 'scripts')
 DEFAULT_RUNS_ROOT = os.path.join(REPO_ROOT, 'runs')
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+from wameed.storage.locks import RunLock  # noqa: E402
 
 RUN_SCHEMA = 'wameed.run.v1'
 STATUS_SCHEMA = 'wameed.status.v1'
@@ -309,71 +312,6 @@ def new_run_id():
 
 def new_attempt_id():
     return 'att-%s-%s' % (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S'), uuid.uuid4().hex[:10])
-
-
-class RunLock:
-    """One live writer lock held for the entire managed run lifetime, including pauses.
-
-    Uses a real OS byte-range/file lock.  A PID or a status file is never treated as
-    ownership evidence: only holding this lock authorizes a live writer.  If the process
-    dies the OS releases the lock, so stale attempts are detected safely without killing
-    any unrelated process.  قفل كاتب حي واحد يُحتجز طول عمر التشغيل بما فيه التوقف المؤقت.
-    """
-    def __init__(self, path):
-        self.path = os.path.abspath(path)
-        self.fd = None
-
-    def acquire(self):
-        if self.fd is not None:
-            return True
-        parent = os.path.dirname(self.path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b'\0')
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.fd = fd
-            return True
-        except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            return False
-
-    def release(self):
-        if self.fd is None:
-            return
-        fd, self.fd = self.fd, None
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-    def __enter__(self):
-        return self.acquire()
-
-    def __exit__(self, *exc):
-        self.release()
-        return False
 
 
 def lock_probe(path):

@@ -1,4 +1,5 @@
 """Unit tests for shared standard-library storage primitives."""
+import json
 import os
 import shutil
 import sys
@@ -6,13 +7,18 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import wameed.storage.locks as storage_locks  # noqa: E402
 from trainer import session_manager as sm  # noqa: E402
-from wameed.storage.locks import OwnershipGuard  # noqa: E402
+from wameed.storage.locks import (  # noqa: E402
+    HELD_TOKEN_LOCKS, HELD_TOKEN_PIDS, OwnershipGuard, RunLock,
+    acquire_checkpoint_lock, lock_is_stale, release_checkpoint_lock,
+)
 
 
 class OwnershipGuardTests(unittest.TestCase):
@@ -215,6 +221,55 @@ class ControlLockUnwindTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(observed, [False])
         self.assertTrue(sm.lock_probe(lock_file))
+
+
+class SharedLockPrimitiveTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55_storage_shared_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_runlock_is_shared_and_probe_releases_successful_probe(self):
+        self.assertIs(sm.RunLock, RunLock)
+        path = os.path.join(self.tmp, 'writer.lock')
+        self.assertTrue(sm.lock_probe(path))
+        lock = RunLock(path)
+        self.assertTrue(lock.acquire())
+        try:
+            self.assertFalse(sm.lock_probe(path))
+        finally:
+            lock.release()
+        self.assertTrue(sm.lock_probe(path))
+        self.assertTrue(sm.lock_probe(path))
+
+    def test_checkpoint_token_roundtrip_registry_and_fork_guard(self):
+        lp = os.path.join(self.tmp, 'target.pth.wlock')
+        token = acquire_checkpoint_lock(lp, 2.0, lambda p: lock_is_stale(p))
+        self.assertIsNotNone(token)
+        try:
+            with open(lp, 'rb') as fh:
+                owner = json.loads(fh.read().decode('utf-8'))
+            self.assertEqual(owner['pid'], os.getpid())
+            self.assertEqual(owner['token'], token)
+            self.assertIs(HELD_TOKEN_LOCKS.get(lp), token)
+            self.assertEqual(HELD_TOKEN_PIDS.get(lp), os.getpid())
+            self.assertIsNone(acquire_checkpoint_lock(lp, 0.0, lambda p: lock_is_stale(p)))
+            self.assertFalse(release_checkpoint_lock(lp, token='wrong-token'))
+            self.assertTrue(os.path.exists(lp))
+            child_pid = os.getpid() + 100000
+            with mock.patch.object(storage_locks.os, 'getpid', return_value=child_pid):
+                self.assertFalse(release_checkpoint_lock(lp))
+                self.assertFalse(release_checkpoint_lock(lp, token=token))
+            self.assertTrue(os.path.exists(lp))
+            self.assertIs(HELD_TOKEN_LOCKS.get(lp), token)
+            self.assertEqual(HELD_TOKEN_PIDS.get(lp), os.getpid())
+        finally:
+            self.assertTrue(release_checkpoint_lock(lp))
+        self.assertFalse(os.path.exists(lp))
+        self.assertNotIn(lp, HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, HELD_TOKEN_PIDS)
+        reacquired = acquire_checkpoint_lock(lp, 0.0, lambda p: lock_is_stale(p))
+        self.assertIsNotNone(reacquired)
+        self.assertTrue(release_checkpoint_lock(lp, token=reacquired))
 
 
 if __name__ == '__main__':
