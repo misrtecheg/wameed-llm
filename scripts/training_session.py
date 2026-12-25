@@ -6,12 +6,14 @@ Run:  venv\\Scripts\\python.exe scripts\\training_session.py --help
 الاستئناف، الإيقاف الآمن، واسترجاع نتيجة الطلبات السابقة. لا تحتاج إلى منفذ شبكة أو خدمة نظام.
 Blocking control commands use one bounded monotonic --timeout. Unresolved outcomes exit 13
 with a machine-readable JSON payload and never cancel the queued request.
+Worker launch, readiness, handoff and command orchestration are owned by
+wameed.runtime.sessions.worker; this entrypoint keeps argument parsing, rendering,
+error-to-exit handling and lazy heavyweight validation/device adapters.
 """
 import argparse
 import json
 import math
 import os
-import subprocess
 import sys
 import time
 
@@ -21,8 +23,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from trainer import session_manager as sm  # noqa: E402
+from wameed.runtime.sessions import worker as _worker  # noqa: E402
 
-SYNTHETIC_PRETRAIN_PREFIXES = ('pretrain', 'pretrain_384', 'pretrain_256', 'pretrain_128')
+SYNTHETIC_PRETRAIN_PREFIXES = _worker.SYNTHETIC_PRETRAIN_PREFIXES
 
 
 def _emit(obj, code=0):
@@ -111,8 +114,52 @@ def _emit_startup_outcome(run_id, stage, attempt_id, outcome, proc, run_dir, ext
     raise sm.SessionError(summary, 1)
 
 
-def _resolve_runs_root(args):
-    return sm.runs_root_path(getattr(args, 'runs_root_sub', None) or getattr(args, 'runs_root', None))
+def _emit_ack(ack):
+    return _emit(ack, 0 if ack.get('status') == 'applied' else 1)
+
+
+def _render_watch(status, as_json):
+    if as_json:
+        return json.dumps(status, ensure_ascii=False, sort_keys=True)
+    return sm.ManagedSession.render_progress(status)
+
+
+def _emit_watch_line(line):
+    sm.safe_print(line + '\n', sys.stdout)
+
+
+def _startup_extra(result):
+    if not result.get('resumed'):
+        return None
+    extra = {'resumed': True, 'command': 'resume'}
+    if result.get('request_id'):
+        extra.update({
+            'request_id': result['request_id'],
+            'target_attempt': result['attempt_id'],
+            'retrieve': _retrieve_command(result['run_id'], result['request_id'],
+                                          result.get('runs_root')),
+        })
+    return extra
+
+
+def _render_worker_result(result):
+    kind = result.get('kind')
+    if kind == 'ack':
+        return _emit_ack(result['ack'])
+    if kind == 'unresolved':
+        return _emit(
+            _unresolved_payload(result['run_id'], result['request_id'],
+                                result['command'], result['attempt_id'],
+                                last_ack=result.get('last_ack'),
+                                reason=result.get('reason'),
+                                runs_root=result.get('runs_root')),
+            sm.UNRESOLVED_EXIT)
+    if kind == 'startup':
+        return _emit_startup_outcome(
+            result['run_id'], result['stage'], result['attempt_id'],
+            result['outcome'], result['proc'], result['run_dir'],
+            extra=_startup_extra(result))
+    return 0
 
 
 def _add_runs_root(p):
@@ -164,27 +211,6 @@ def _add_common_trainer_options(p, stage):
         p.add_argument('--base-dir', '--base_dir', dest='base_dir', default=None)
         p.add_argument('--base-run', '--base_run', dest='base_run', default=None,
                        help='explicit verified pretraining run id used as SFT base')
-
-
-def _validate_positive(values, names):
-    for name in names:
-        val = values.get(name)
-        if val is None:
-            continue
-        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
-            raise sm.SessionError('--%s must be a positive integer / يجب أن تكون قيمة %s موجبة'
-                                  % (name.replace('_', '-'), name), 2)
-
-
-def _git_revision():
-    try:
-        r = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, text=True, timeout=10)
-        if r.returncode == 0:
-            return r.stdout.strip()
-    except Exception:
-        pass
-    return None
 
 
 def _base_validation(runs_root, stage, values, explicit=None):
@@ -313,62 +339,13 @@ def _validate_validation_data(data_path, val_path):
     return identity
 
 
-def _build_trainer_options(args, stage, runs_root, run_dir, run_id):
-    v = {
-        'epochs': args.epochs, 'batch_size': args.batch_size,
-        'learning_rate': args.learning_rate, 'warmup_ratio': args.warmup_ratio,
-        'device': args.device, 'dtype': args.dtype, 'num_workers': args.num_workers,
-        'accumulation_steps': args.accumulation_steps, 'grad_clip': args.grad_clip,
-        'log_interval': args.log_interval, 'save_interval': args.save_interval,
-        'hidden_size': args.hidden_size, 'num_hidden_layers': args.num_hidden_layers,
-        'max_seq_len': args.max_seq_len, 'use_moe': args.use_moe, 'seed': args.seed,
-        'data_path': args.data_path, 'tokenizer_json': args.tokenizer_json,
-        'tokenizer_path': args.tokenizer_path, 'save_weight': args.save_weight,
-        'use_compile': args.use_compile, 'use_wandb': args.use_wandb,
-        'wandb_project': args.wandb_project, 'from_weight': args.from_weight,
-        'allow_legacy_base': args.allow_legacy_base,
-        'legacy_base_sha256': args.legacy_base_sha256,
-        'val_data_path': args.val_data_path, 'eval_interval': args.eval_interval,
-    }
-    if stage == 'full_sft':
-        v['base_dir'] = getattr(args, 'base_dir', None)
-        v['base_run'] = getattr(args, 'base_run', None)
-    # Defaults matching the supported trainers.
-    v['epochs'] = 2 if v['epochs'] is None else v['epochs']
-    v['batch_size'] = (32 if stage == 'pretrain' else 16) if v['batch_size'] is None else v['batch_size']
-    v['learning_rate'] = (5e-4 if stage == 'pretrain' else 1e-5) if v['learning_rate'] is None else v['learning_rate']
-    v['warmup_ratio'] = 0.0 if v['warmup_ratio'] is None else v['warmup_ratio']
-    v['device'] = ('cuda:0' if _torch_cuda_available() else 'cpu') if v['device'] is None else v['device']
-    v['dtype'] = 'bfloat16' if v['dtype'] is None else v['dtype']
-    v['num_workers'] = (0 if os.name == 'nt' else 8) if v['num_workers'] is None else v['num_workers']
-    v['accumulation_steps'] = (8 if stage == 'pretrain' else 1) if v['accumulation_steps'] is None else v['accumulation_steps']
-    v['grad_clip'] = 1.0 if v['grad_clip'] is None else v['grad_clip']
-    v['log_interval'] = (50 if stage == 'pretrain' else 100) if v['log_interval'] is None else v['log_interval']
-    v['save_interval'] = 1000 if v['save_interval'] is None else v['save_interval']
-    v['hidden_size'] = 384 if v['hidden_size'] is None else v['hidden_size']
-    v['num_hidden_layers'] = 6 if v['num_hidden_layers'] is None else v['num_hidden_layers']
-    v['max_seq_len'] = 340 if v['max_seq_len'] is None else v['max_seq_len']
-    v['use_moe'] = 0 if v['use_moe'] is None else v['use_moe']
-    v['seed'] = 42 if v['seed'] is None else v['seed']
-    v['save_weight'] = ('pretrain_real' if stage == 'pretrain' else 'full_sft') if v['save_weight'] is None else v['save_weight']
-    v['use_compile'] = 0 if v['use_compile'] is None else v['use_compile']
-    v['use_wandb'] = False if v['use_wandb'] is None else v['use_wandb']
-    v['allow_legacy_base'] = 0 if v['allow_legacy_base'] is None else v['allow_legacy_base']
-    v['legacy_base_sha256'] = v['legacy_base_sha256'] or ''
-    v['eval_interval'] = 0 if v['eval_interval'] is None else v['eval_interval']
-    if v['data_path'] is None:
-        v['data_path'] = ('../dataset/pretrain_real_arabic.jsonl' if stage == 'pretrain'
-                          else '../dataset/sft_real_arabic.jsonl')
-    if v['tokenizer_json'] is None:
-        v['tokenizer_json'] = '../dataset/wameed_tokenizer.json'
-    if v['tokenizer_path'] is None:
-        v['tokenizer_path'] = '../model'
-    if stage == 'pretrain':
-        v['from_weight'] = v['from_weight'] or 'none'
-        if v['save_weight'] in SYNTHETIC_PRETRAIN_PREFIXES:
-            raise sm.SessionError('managed pretraining must use a distinct real-corpus prefix such as pretrain_real / '
-                                  'استخدم بادئة pretrain_real', 2)
-    return v
+def _assert_training_split(data_path):
+    """Keep the existing dataset split guard lazy at the entrypoint."""
+    from dataset.lm_dataset import assert_training_split
+    try:
+        assert_training_split(data_path)
+    except ValueError as exc:
+        raise sm.SessionError(str(exc), 2)
 
 
 def _torch_cuda_available():
@@ -379,439 +356,133 @@ def _torch_cuda_available():
         return False
 
 
-def _canonicalize_options(v, stage, run_dir):
-    path_keys = ('data_path', 'tokenizer_json', 'tokenizer_path', 'base_dir', 'val_data_path')
-    for key in path_keys:
-        if v.get(key):
-            v[key] = sm.canonical_path(v[key], must_exist=(key != 'val_data_path'),
-                                       repo_root=ROOT)
-            if key == 'val_data_path' and not os.path.exists(v[key]):
-                raise sm.SessionError('validation file does not exist: %s / ملف التحقق غير موجود' % v[key], 2)
-    if stage == 'full_sft' and not v.get('base_dir'):
-        v['base_dir'] = sm.canonical_path('../out', repo_root=ROOT)
-    elif v.get('base_dir'):
-        v['base_dir'] = sm.canonical_path(v['base_dir'], repo_root=ROOT)
-    v['save_dir'] = os.path.join(run_dir, 'exports')
-    v['resume_dir'] = os.path.join(run_dir, 'checkpoints')
-    v['from_resume'] = 0
-    v['overwrite'] = 0
-    return v
+class _LateClock:
+    """Late-bound view of the CLI's active time seam."""
+
+    def monotonic(self):
+        return time.monotonic()
+
+    def time(self):
+        return time.time()
+
+    def sleep(self, seconds):
+        return time.sleep(seconds)
+
+
+class _LateOS:
+    """Late-bound view of the session manager's active OS seam."""
+
+    def __getattr__(self, name):
+        return getattr(sm.os, name)
+
+
+class _LateSubprocess:
+    """Late-bound view of the session manager's active subprocess seam."""
+
+    def __getattr__(self, name):
+        return getattr(sm.subprocess, name)
+
+
+def _worker_services():
+    """Bind active CLI/session-manager seams and lazy adapters for worker commands."""
+    return _worker.WorkerServices(
+        clock=_LateClock(), os_module=_LateOS(), subprocess_module=_LateSubprocess(),
+        repo_root=ROOT,
+        stale_threshold=lambda: sm.ManagedSession.STALE_THRESHOLD,
+        read_json=lambda path, default=None: sm.read_json(path, default),
+        lock_probe=lambda path: sm.lock_probe(path),
+        run_layout=lambda run_dir: sm.run_layout(run_dir),
+        canonical_path=lambda value, must_exist=False, repo_root=None: sm.canonical_path(
+            value, must_exist=must_exist, repo_root=repo_root),
+        runs_root_path=lambda path=None: sm.runs_root_path(path),
+        run_path=lambda runs_root, run_id: sm.run_path(runs_root, run_id),
+        new_run_id=lambda: sm.new_run_id(),
+        validate_run_id=lambda run_id: sm.validate_run_id(run_id),
+        validate_request_id=lambda request_id: sm.validate_request_id(request_id),
+        new_attempt_id=lambda: sm.new_attempt_id(),
+        file_identity=lambda path: sm.file_identity(path),
+        directory_identity=lambda path: sm.directory_identity(path),
+        count_data_rows=lambda path: sm.count_data_rows(path),
+        sha256_file=lambda path: sm.sha256_file(path),
+        create_initial_run=lambda runs_root, run_payload, run_id=None, initial_status=None: (
+            sm.create_initial_run(runs_root, run_payload, run_id=run_id,
+                                  initial_status=initial_status)),
+        load_run=lambda runs_root, run_id: sm.load_run(runs_root, run_id),
+        load_status=lambda runs_root, run_id: sm.load_status(runs_root, run_id),
+        list_runs=lambda runs_root=None: sm.list_runs(runs_root),
+        run_lock=lambda path: sm.RunLock(path),
+        spawn_trainer=lambda run, attempt_id, resume=False, extra_env=None: (
+            sm.spawn_trainer(run, attempt_id, resume=resume, extra_env=extra_env)),
+        attempt_start_outcome=lambda run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05,
+        deadline=None: sm.attempt_start_outcome(
+            run_dir, attempt_id, proc=proc, timeout=timeout, poll=poll, deadline=deadline),
+        create_request=lambda run_dir, run_id, command, target_attempt, request_id=None,
+        extra=None, deadline=None: sm.create_request(
+            run_dir, run_id, command, target_attempt, request_id=request_id,
+            extra=extra, deadline=deadline),
+        wait_existing_request=lambda rdir, run_id, request_id, command, deadline: (
+            sm.wait_existing_request(rdir, run_id, request_id, command, deadline)),
+        wait_for_terminal_ack=lambda rdir, request_id, deadline: (
+            sm.wait_for_terminal_ack(rdir, request_id, deadline)),
+        read_resume_operation=lambda rdir, run_id, request_id: (
+            sm.read_resume_operation(rdir, run_id, request_id)),
+        reserve_restart_request=lambda rdir, run_id, request_id, target_attempt,
+        previous_attempt=None, deadline=None: sm.reserve_restart_request(
+            rdir, run_id, request_id, target_attempt,
+            previous_attempt=previous_attempt, deadline=deadline),
+        settle_restart_request=lambda rdir, request_id, target_attempt, status, reason='',
+        **fields: sm.settle_restart_request(
+            rdir, request_id, target_attempt, status, reason, **fields),
+        settle_restart_from_outcome=lambda rdir, request_id, attempt_id, outcome,
+        proc=None, deadline=None: sm.settle_restart_from_outcome(
+            rdir, request_id, attempt_id, outcome, proc, deadline=deadline),
+        resolve_existing_resume=lambda rdir, run_id, request_id, op, deadline, probe: (
+            sm.resolve_existing_resume(rdir, run_id, request_id, op, deadline, probe)),
+        retrieve_result=lambda rdir, run_id, request_id, deadline, probe=None: (
+            sm.retrieve_result(rdir, run_id, request_id, deadline, probe)),
+        base_validation=_base_validation,
+        validate_validation_data=_validate_validation_data,
+        assert_training_split=_assert_training_split,
+        cuda_available=_torch_cuda_available,
+    )
 
 
 def cmd_start(args):
     deadline = _deadline(args)
-    runs_root = _resolve_runs_root(args)
-    stage = args.stage
-    if int(os.environ.get('WORLD_SIZE') or 1) > 1:
-        raise sm.SessionError('managed runs reject multi-rank distributed training before writing / '
-                              'التدريب الموزع غير مدعوم في الجلسات المُدارة', 2)
-    if stage == 'pretrain' and (getattr(args, 'base_run', None) or getattr(args, 'base_dir', None) is not None):
-        raise sm.SessionError('--base-run/--base-dir are only valid for full_sft / خيار الأساس للتدريب الموجه فقط', 2)
-    v = _build_trainer_options(args, stage, runs_root, '', args.run_id)
-    if stage == 'pretrain':
-        dp = str(v.get('data_path') or '')
-        if 't2t_mini' in os.path.basename(dp).casefold():
-            raise sm.SessionError('managed pretraining uses the real corpus; the synthetic sentence file is not accepted / '
-                                  'بيانات المتن الصناعي مرفوضة', 2)
-    _validate_positive(v, ('save_interval', 'log_interval', 'batch_size', 'accumulation_steps'))
-    if v.get('eval_interval') is not None and v['eval_interval'] < 0:
-        raise sm.SessionError('--eval-interval must be >= 0', 2)
-    # Strip stage-specific-only key before putting base_run into trainer options.
-    raw = dict(v)
-    run_id_preview = args.run_id or sm.new_run_id()
-    sm.validate_run_id(run_id_preview)
-    preview_dir = sm.run_path(runs_root, run_id_preview)
-    raw = _canonicalize_options(raw, stage, preview_dir)
-    explicit = {k: getattr(args, k, None) for k in
-                ('hidden_size', 'num_hidden_layers', 'use_moe', 'tokenizer_json', 'tokenizer_path')}
-    base_selection = _base_validation(runs_root, stage, raw, explicit=explicit)
-    from trainer import trainer_utils as tu
-    data_path = raw['data_path']
-    if not os.path.isfile(data_path):
-        raise sm.SessionError('training data does not exist: %s / بيانات التدريب غير موجودة' % data_path, 2)
-    if stage == 'full_sft':
-        from dataset.lm_dataset import assert_training_split
-        try:
-            assert_training_split(data_path)
-        except ValueError as exc:
-            raise sm.SessionError(str(exc), 2)
-        if 'sft_t2t_mini' in os.path.basename(data_path):
-            raise sm.SessionError('synthetic SFT file is reference only / ملف تدريب صناعي', 2)
-    val_identity = _validate_validation_data(data_path, raw.get('val_data_path')) \
-        if raw.get('val_data_path') else None
-    rows = sm.count_data_rows(data_path)
-    iters = max(1, (rows + int(raw['batch_size']) - 1) // int(raw['batch_size']))
-    total_batches = int(raw['epochs']) * iters
-    tok_json_id = sm.file_identity(raw['tokenizer_json'])
-    tok_dir_path = raw['tokenizer_path']
-    tok_dir_id = sm.directory_identity(tok_dir_path) if os.path.isdir(tok_dir_path) else None
-    combined_tok = sm.file_identity(os.path.join(tok_dir_path, 'tokenizer.json')) \
-        if os.path.isdir(tok_dir_path) else None
-    trainer_options = {k: val for k, val in raw.items() if val is not None}
-    # Never store secrets from environment; only reviewed trainer options are kept.
-    run_payload = {
-        'stage': stage,
-        'seed': raw['seed'],
-        'settings': {k: val for k, val in trainer_options.items()
-                     if k not in ('legacy_base_sha256',)},
-        'plan': {
-            'epochs': int(raw['epochs']), 'iters_per_epoch': iters,
-            'batch_size': int(raw['batch_size']),
-            'accumulation_steps': int(raw['accumulation_steps']),
-            'total_batches': total_batches,
-            'save_interval': int(raw['save_interval']),
-            'eval_interval': int(raw['eval_interval']),
-            'validation_enabled': bool(val_identity),
-        },
-        'trainer_options': trainer_options,
-        'paths': {
-            'repo_root': ROOT, 'run_dir': preview_dir,
-            'inputs': {
-                'data_path': raw['data_path'],
-                'tokenizer_json': raw['tokenizer_json'],
-                'tokenizer_path': raw['tokenizer_path'],
-                'base_dir': raw.get('base_dir'),
-                'base_weight': (base_selection or {}).get('weight_path'),
-                'val_data_path': raw.get('val_data_path'),
-            },
-            'outputs': {
-                'exports_dir': os.path.join(preview_dir, 'exports'),
-                'checkpoints_dir': os.path.join(preview_dir, 'checkpoints'),
-                'logs_dir': os.path.join(preview_dir, 'logs'),
-                'metrics_jsonl': os.path.join(preview_dir, 'metrics.jsonl'),
-                'status_json': os.path.join(preview_dir, 'status.json'),
-                'run_json': os.path.join(preview_dir, 'run.json'),
-                'save_dir': os.path.join(preview_dir, 'exports'),
-                'resume_dir': os.path.join(preview_dir, 'checkpoints'),
-            },
-        },
-        'identities': {
-            'data': {'path': data_path, 'sha256': sm.sha256_file(data_path),
-                     'bytes': os.path.getsize(data_path), 'rows': rows},
-            'tokenizer': {
-                'tokenizer_json': tok_json_id,
-                'tokenizer_path': tok_dir_id,
-                'tokenizer_json_in_dir': combined_tok,
-            },
-            'validation': val_identity,
-        },
-        'base_selection': base_selection,
-        'code_revision': _git_revision(),
-    }
-    run_id = raw.pop('_run_id', None) or run_id_preview
-    run_id = sm.validate_run_id(run_id_preview)
-    attempt_id = sm.new_attempt_id()
-    status = {
-        'schema': sm.STATUS_SCHEMA, 'run_id': run_id, 'stage': stage,
-        'attempt_id': attempt_id, 'state': 'starting', 'pid': None,
-        'epoch': 1, 'epochs': int(raw['epochs']), 'batch': 0,
-        'iters_per_epoch': iters, 'total_batches': total_batches,
-        'global_completed_batches': 0, 'durable_completed_batches': 0,
-        'remaining_batches': total_batches,
-        'optimizer_attempts': 0, 'successful_updates': 0,
-        'training_loss': None, 'aux_loss': None, 'lr': None,
-        'validation_loss': None,
-        'validation_status': 'unavailable (no validation file)' if not val_identity
-        else 'pending first evaluation',
-        'last_verified_save': None, 'published_completion': False,
-        'last_status_update': sm.utc_now_iso(), 'last_status_update_unix': time.time(),
-        'active_elapsed_seconds': 0.0, 'processed_batches_total': 0,
-    }
-    run_id, run_dir, run, spawn_lock = sm.create_initial_run(
-        runs_root, run_payload, run_id=run_id, initial_status=status)
-    try:
-        proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=False)
-        outcome = sm.attempt_start_outcome(run_dir, attempt_id, proc=proc, deadline=deadline)
-        return _emit_startup_outcome(run_id, stage, attempt_id, outcome, proc, run_dir)
-    finally:
-        spawn_lock.release()
-
-
-def _status_payload(runs_root, run_id):
-    run = sm.load_run(runs_root, run_id)
-    status = sm.load_status(runs_root, run_id)
-    now = time.time()
-    last_unix = status.get('last_status_update_unix')
-    age = round(now - float(last_unix), 3) if isinstance(last_unix, (int, float)) else None
-    if status.get('state') in sm.ACTIVE_STATES and age is not None and age > sm.ManagedSession.STALE_THRESHOLD:
-        status['stale'] = True
-    status.setdefault('stale', False)
-    status['run_json'] = {k: run.get(k) for k in ('stage', 'seed', 'plan', 'paths', 'base_selection', 'code_revision')}
-    status['last_status_age_seconds'] = age
-    return run, status
-
-
-def cmd_status(args):
-    runs_root = _resolve_runs_root(args)
-    _run, status = _status_payload(runs_root, args.run_id)
-    return _emit(status, 0)
+    result = _worker.start_command(args, deadline, _worker_services())
+    return _render_worker_result(result)
 
 
 def cmd_list(args):
-    runs_root = _resolve_runs_root(args)
-    return _emit({'runs': sm.list_runs(runs_root)}, 0)
+    return _emit(_worker.list_command(args, _worker_services()), 0)
+
+
+def cmd_status(args):
+    return _emit(_worker.status_command(args, _worker_services()), 0)
 
 
 def cmd_watch(args):
-    runs_root = _resolve_runs_root(args)
-    interval = max(0.05, float(args.interval))
-    last = None
-    try:
-        while True:
-            _run, status = _status_payload(runs_root, args.run_id)
-            if args.json:
-                line = json.dumps(status, ensure_ascii=False, sort_keys=True)
-            else:
-                line = sm.ManagedSession.render_progress(status)
-            if line != last:
-                sm.safe_print(line + '\n', sys.stdout)
-                last = line
-            if status.get('state') in sm.TERMINAL_STATES:
-                return 0
-            time.sleep(interval)
-    except KeyboardInterrupt:
-        # Closing watch must leave the trainer running and release nothing of its lock.
-        return 0
-
-
-def _emit_ack(ack):
-    return _emit(ack, 0 if ack.get('status') == 'applied' else 1)
-
-
-def _wait_existing_control(rdir, run_id, request_id, command, deadline, runs_root=None):
-    """Handle a duplicate request id without issuing a second action."""
-    result = sm.wait_existing_request(rdir, run_id, request_id, command, deadline)
-    if result is None:
-        return False, None
-    if result['terminal']:
-        return True, _emit_ack(result['ack'])
-    return True, _emit(
-        _unresolved_payload(run_id, request_id, command, result['target_attempt'],
-                            last_ack=result['ack'], runs_root=runs_root),
-        sm.UNRESOLVED_EXIT)
-
-
-def _read_resume_operation(rdir, run_id, request_id):
-    """Return an already-bound resume operation for request_id, or None."""
-    return sm.read_resume_operation(rdir, run_id, request_id)
-
-
-def _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome, proc=None,
-                                 deadline=None):
-    """Persist the terminal outcome for a reserved restart, if it is terminal."""
-    return sm.settle_restart_from_outcome(
-        rdir, request_id, attempt_id, outcome, proc, deadline=deadline)
-
-
-_RESTART_UNRESOLVED_REASON = (
-    'restart startup evidence unresolved; retry resume or result '
-    'with the same request id (no second worker was started) / '
-    'دليل بدء إعادة التشغيل غير محسوم ولم تبدأ عملية ثانية')
-
-
-def _wait_restart_operation(rdir, run_id, request_id, attempt_id, deadline, runs_root=None):
-    """Resolve a reserved restart from recorded request/ack and attempt evidence."""
-    result = sm.wait_restart_operation(
-        rdir, request_id, attempt_id, deadline, sm.attempt_start_outcome)
-    if result['terminal']:
-        return _emit_ack(result['ack'])
-    return _emit(
-        _unresolved_payload(run_id, request_id, 'resume', attempt_id,
-                            last_ack=result['ack'], reason=_RESTART_UNRESOLVED_REASON,
-                            runs_root=runs_root),
-        sm.UNRESOLVED_EXIT)
-
-
-def _resolve_existing_resume(rdir, run_id, request_id, op, deadline, runs_root=None):
-    result = sm.resolve_existing_resume(
-        rdir, run_id, request_id, op, deadline, sm.attempt_start_outcome)
-    if result['terminal']:
-        return _emit_ack(result['ack'])
-    reason = _RESTART_UNRESOLVED_REASON if op['restart'] else None
-    return _emit(
-        _unresolved_payload(run_id, request_id, 'resume', op['target_attempt'],
-                            last_ack=result['ack'], reason=reason, runs_root=runs_root),
-        sm.UNRESOLVED_EXIT)
+    return _worker.watch_command(args, _worker_services(),
+                                 _render_watch, _emit_watch_line)
 
 
 def cmd_control(args, command, deadline=None):
     if deadline is None:
         deadline = _deadline(args)
-    runs_root = _resolve_runs_root(args)
-    sm.load_run(runs_root, args.run_id)
-    rdir = sm.run_path(runs_root, args.run_id)
-    status = sm.load_status(runs_root, args.run_id)
-    attempt = status.get('attempt_id')
-    request_id = getattr(args, 'request_id', None)
-    if request_id:
-        sm.validate_request_id(request_id)
-        handled, code = _wait_existing_control(
-            rdir, args.run_id, request_id, command, deadline, runs_root)
-        if handled:
-            return code
-    if status.get('state') not in ('running', 'paused'):
-        raise sm.SessionError('run %s is %s; cannot %s / لا يمكن تنفيذ الأمر في الحالة %s'
-                              % (args.run_id, status.get('state'), command, status.get('state')), 2)
-    if not attempt:
-        raise sm.SessionError('run %s has no live attempt / لا توجد محاولة حية' % args.run_id, 2)
-    if time.monotonic() >= deadline:
-        raise sm.AdmissionExpired(run_id=args.run_id, command=command,
-                                  request_id=request_id, target_attempt=attempt)
-    try:
-        req = sm.create_request(rdir, args.run_id, command, attempt, request_id=request_id,
-                                deadline=deadline)
-    except sm.SessionError as exc:
-        if request_id and exc.code == 2:
-            # A concurrent submission may have created the same id first.
-            handled, code = _wait_existing_control(
-                rdir, args.run_id, request_id, command, deadline, runs_root)
-            if handled:
-                return code
-        raise
-    ack = sm.wait_for_terminal_ack(rdir, req['request_id'], deadline)
-    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return _emit_ack(ack)
-    return _emit(
-        _unresolved_payload(args.run_id, req['request_id'], command, attempt, last_ack=ack,
-                            runs_root=runs_root),
-        sm.UNRESOLVED_EXIT)
+    result = _worker.control_command(args, command, deadline, _worker_services())
+    return _render_worker_result(result)
 
 
 def cmd_result(args):
     deadline = _deadline(args)
-    runs_root = _resolve_runs_root(args)
-    sm.load_run(runs_root, args.run_id)
-    rdir = sm.run_path(runs_root, args.run_id)
-    result = sm.retrieve_result(
-        rdir, args.run_id, args.request_id, deadline, sm.attempt_start_outcome)
-    if result['terminal']:
-        return _emit_ack(result['ack'])
-    reason = _RESTART_UNRESOLVED_REASON if result.get('restart') else None
-    return _emit(
-        _unresolved_payload(args.run_id, args.request_id, result['command'],
-                            result['target_attempt'], last_ack=result['ack'], reason=reason,
-                            runs_root=runs_root),
-        sm.UNRESOLVED_EXIT)
+    result = _worker.result_command(args, deadline, _worker_services())
+    return _render_worker_result(result)
 
 
 def cmd_resume(args):
     deadline = _deadline(args)
-    runs_root = _resolve_runs_root(args)
-    if int(os.environ.get('WORLD_SIZE') or 1) > 1:
-        raise sm.SessionError('managed runs reject multi-rank distributed resume before writing / '
-                              'الاستئناف الموزّع غير مدعوم في الجلسات المُدارة', 2)
-    request_id = getattr(args, 'request_id', None)
-    if request_id:
-        sm.validate_request_id(request_id)
-    run = sm.load_run(runs_root, args.run_id)
-    rdir = sm.run_path(runs_root, args.run_id)
-    if request_id:
-        op = _read_resume_operation(rdir, args.run_id, request_id)
-        if op:
-            return _resolve_existing_resume(rdir, args.run_id, request_id, op,
-                                            deadline, runs_root)
-    if time.monotonic() >= deadline:
-        raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
-                                  request_id=request_id, target_attempt=None)
-    # Serialise spawn decisions with a short-lived spawn lock.
-    spawn_lock = sm.RunLock(os.path.join(rdir, 'control', 'spawn.lock'))
-    acquired = spawn_lock.acquire()
-    if not acquired and request_id:
-        # Allow a concurrent same-id submission to finish its durable reservation, then
-        # resolve that operation instead of spawning a duplicate or failing spuriously.
-        while not acquired and time.monotonic() < deadline:
-            op = _read_resume_operation(rdir, args.run_id, request_id)
-            if op:
-                return _resolve_existing_resume(rdir, args.run_id, request_id, op,
-                                                deadline, runs_root)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.01, remaining))
-            acquired = spawn_lock.acquire()
-        if not acquired and time.monotonic() >= deadline:
-            op = _read_resume_operation(rdir, args.run_id, request_id)
-            if op:
-                return _resolve_existing_resume(rdir, args.run_id, request_id, op,
-                                                deadline, runs_root)
-            raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
-                                      request_id=request_id, target_attempt=None)
-    if not acquired:
-        if time.monotonic() >= deadline:
-            raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
-                                      request_id=request_id, target_attempt=None)
-        raise sm.SessionError('another resume/start is already in progress / عملية بدء أخرى جارية', 12)
-    control_requested = False
-    try:
-        if request_id:
-            op = _read_resume_operation(rdir, args.run_id, request_id)
-            if op:
-                return _resolve_existing_resume(rdir, args.run_id, request_id, op,
-                                                deadline, runs_root)
-        if time.monotonic() >= deadline:
-            raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
-                                      request_id=request_id, target_attempt=None)
-        writer_lock = sm.RunLock(os.path.join(rdir, 'writer.lock'))
-        live = not writer_lock.acquire()
-        # Probe only: release immediately so a spawned resume process can take ownership.
-        writer_lock.release()
-        status = sm.load_status(runs_root, args.run_id)
-        state = status.get('state')
-        if state == 'completed':
-            raise sm.SessionError('run %s is already completed; resume is refused / التشغيل مكتمل' % args.run_id, 2)
-        if state == 'paused' and live:
-            # The process is genuinely alive and paused: resume it in memory.
-            control_requested = True
-        elif live:
-            raise sm.SessionError('run %s still has a live writer; refusing a second live writer / '
-                                  'يوجد كاتب حي بالفعل' % args.run_id, 12)
-        else:
-            # No live writer owns the lock: a stale/interrupted/stopped attempt (including a
-            # process that died while paused) is restarted in a fresh process from the
-            # committed generation; status.json is never trusted as checkpoint authority.
-            if time.monotonic() >= deadline:
-                raise sm.AdmissionExpired(run_id=args.run_id, command='resume',
-                                          request_id=request_id, target_attempt=None)
-            previous_attempt = status.get('attempt_id')
-            attempt_id = sm.new_attempt_id()
-            if request_id:
-                sm.reserve_restart_request(
-                    rdir, args.run_id, request_id, attempt_id,
-                    previous_attempt=previous_attempt, deadline=deadline)
-            try:
-                proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=True)
-            except Exception as exc:
-                if not request_id:
-                    raise
-                # spawn_trainer raises only before a child process exists (log/prepare or
-                # Popen failure): persist a definitive pre-launch error for the original
-                # request id and attempt; no retry re-executes or starts a worker.
-                reason = ('restart launch failed before any child process started: %s: %s'
-                          % (type(exc).__name__, exc))
-                settled = sm.settle_restart_request(
-                    rdir, request_id, attempt_id, 'error', reason,
-                    ready=False, outcome='launch_failed', state=state,
-                    pid=None, resumed=True)
-                if isinstance(settled, dict):
-                    return _emit_ack(settled)
-                raise
-            outcome = sm.attempt_start_outcome(rdir, attempt_id, proc=proc, deadline=deadline)
-            if request_id:
-                _settle_restart_from_outcome(
-                    rdir, request_id, attempt_id, outcome, proc, deadline=deadline)
-            extra = {'resumed': True, 'command': 'resume'}
-            if request_id:
-                extra.update({
-                    'request_id': request_id, 'target_attempt': attempt_id,
-                    'retrieve': _retrieve_command(args.run_id, request_id, runs_root),
-                })
-            return _emit_startup_outcome(args.run_id, run.get('stage'), attempt_id,
-                                         outcome, proc, rdir, extra=extra)
-    finally:
-        spawn_lock.release()
-    if control_requested:
-        return cmd_control(args, 'resume', deadline=deadline)
-    return 0
+    result = _worker.resume_command(args, deadline, _worker_services())
+    return _render_worker_result(result)
 
 
 def build_parser():

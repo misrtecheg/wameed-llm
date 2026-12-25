@@ -24,6 +24,7 @@ from wameed.runtime.sessions import control as _control  # noqa: E402
 from wameed.runtime.sessions import registry as _registry  # noqa: E402
 from wameed.runtime.sessions import session as _session  # noqa: E402
 from wameed.runtime.sessions import state as _state  # noqa: E402
+from wameed.runtime.sessions import worker as _worker  # noqa: E402
 from wameed.storage.integrity import sha256_file  # noqa: E402
 from wameed.storage.locks import RunLock  # noqa: E402
 
@@ -357,6 +358,13 @@ class _OSProxy:
         return getattr(os, name)
 
 
+class _SubprocessProxy:
+    """Late-bound view of the module's active subprocess seam."""
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+
 def _late_read_json(path, default=None):
     return read_json(path, default)
 
@@ -437,54 +445,10 @@ def safe_print(text, stream=None):
 
 def spawn_trainer(run, attempt_id, resume=False, extra_env=None):
     """Launch the actual trainer script for a managed run as a detached child process."""
-    stage = run.get('stage')
-    if stage == 'pretrain':
-        script = os.path.join(REPO_ROOT, 'trainer', 'train_pretrain.py')
-    elif stage == 'full_sft':
-        script = os.path.join(REPO_ROOT, 'trainer', 'train_full_sft.py')
-    else:
-        raise SessionError('unknown run stage %r' % (stage,), 2)
-    options = dict(run.get('trainer_options') or {})
-    options['from_resume'] = 1 if resume else 0
-    if not resume:
-        options.setdefault('overwrite', 0)
-    else:
-        options.pop('overwrite', None)
-    cmd = [sys.executable, '-B', script]
-    for key in sorted(options):
-        val = options[key]
-        if key in _BOOL_KEYS and isinstance(val, bool):
-            if val:
-                cmd.append('--' + key)
-            continue
-        if val is None or val == '':
-            continue
-        cmd += ['--' + key, str(val)]
-    rdir = os.path.abspath(run['paths']['run_dir'])
-    env = dict(os.environ)
-    for k in (ENV_RUN_DIR, ENV_RUN_ID, ENV_ATTEMPT_ID, ENV_STAGE, ENV_RUNS_ROOT):
-        env.pop(k, None)
-    env.update({
-        ENV_RUN_DIR: rdir, ENV_RUN_ID: run['run_id'], ENV_ATTEMPT_ID: attempt_id,
-        ENV_STAGE: stage, ENV_RUNS_ROOT: os.path.dirname(rdir),
-        'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1',
-    })
-    if extra_env:
-        env.update({k: str(v) for k, v in extra_env.items()})
-    log_path = os.path.join(rdir, 'logs', 'trainer.log')
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    with open(log_path, 'ab') as logf:
-        logf.write(('\n[SESSION] attempt=%s resume=%s at=%s\n' %
-                    (attempt_id, bool(resume), utc_now_iso())).encode('utf-8'))
-        logf.flush()
-        kwargs = {'cwd': REPO_ROOT, 'env': env, 'stdin': subprocess.DEVNULL,
-                  'stdout': logf, 'stderr': subprocess.STDOUT, 'close_fds': True}
-        if os.name == 'nt':
-            kwargs['creationflags'] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | NEW_PROCESS_GROUP
-        else:
-            kwargs['start_new_session'] = True
-        proc = subprocess.Popen(cmd, **kwargs)
-    return proc, log_path, cmd
+    return _worker.spawn_trainer(
+        run, attempt_id, resume=resume, extra_env=extra_env,
+        os_module=_OSProxy(), subprocess_module=_SubprocessProxy(),
+        repo_root=REPO_ROOT, bool_keys=_BOOL_KEYS)
 
 
 def attempt_start_outcome(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05,
@@ -497,85 +461,19 @@ def attempt_start_outcome(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.0
     holds the writer lock. An active state is ready only when status, writer.json and
     the OS writer lock all agree on this attempt.
     """
-    layout = run_layout(run_dir)
-    if deadline is None:
-        deadline = time.monotonic() + max(0.0, float(timeout))
-    while True:
-        writer = read_json(layout['writer_json'], {}) or {}
-        status = read_json(layout['status_json'], {}) or {}
-        attempt_status = status.get('attempt_id') == attempt_id
-        state = status.get('state') if attempt_status else None
-        writer_match = (writer.get('attempt_id') == attempt_id
-                        and not writer.get('released')
-                        and (status.get('run_id') is None
-                             or writer.get('run_id') == status.get('run_id')))
-        if attempt_status and state == 'completed' and status.get('published_completion'):
-            return {'outcome': 'completed', 'ready': True, 'success': True,
-                    'state': state, 'attempt_id': attempt_id, 'status': status,
-                    'returncode': proc.poll() if proc is not None else None,
-                    'error': None, 'reason': 'run completed and published'}
-        if attempt_status and state in ('failed', 'interrupted'):
-            return {'outcome': 'failed', 'ready': False, 'success': False,
-                    'state': state, 'attempt_id': attempt_id, 'status': status,
-                    'returncode': proc.poll() if proc is not None else None,
-                    'error': status.get('error'), 'reason': 'attempt failed'}
-        if attempt_status and state == 'stopped':
-            return {'outcome': 'stopped', 'ready': False, 'success': False,
-                    'state': state, 'attempt_id': attempt_id, 'status': status,
-                    'returncode': proc.poll() if proc is not None else None,
-                    'error': status.get('error'), 'reason': 'attempt stopped'}
-        if attempt_status and state in ('running', 'paused', 'stopping') and writer_match:
-            if not lock_probe(layout['writer_lock']):
-                return {'outcome': 'ready', 'ready': True, 'success': True,
-                        'state': state, 'attempt_id': attempt_id, 'status': status,
-                        'returncode': proc.poll() if proc is not None else None,
-                        'error': None, 'reason': 'matching live writer owns the lock'}
-        if proc is not None and proc.poll() is not None:
-            rc = proc.poll()
-            status = read_json(layout['status_json'], {}) or status
-            attempt_status = status.get('attempt_id') == attempt_id
-            state = status.get('state') if attempt_status else None
-            if attempt_status and state == 'completed' and status.get('published_completion'):
-                return {'outcome': 'completed', 'ready': True, 'success': True,
-                        'state': state, 'attempt_id': attempt_id, 'status': status,
-                        'returncode': rc, 'error': None,
-                        'reason': 'run completed and published'}
-            if attempt_status and state in ('failed', 'interrupted'):
-                return {'outcome': 'failed', 'ready': False, 'success': False,
-                        'state': state, 'attempt_id': attempt_id, 'status': status,
-                        'returncode': rc, 'error': status.get('error'),
-                        'reason': 'attempt failed'}
-            if attempt_status and state == 'stopped':
-                return {'outcome': 'stopped', 'ready': False, 'success': False,
-                        'state': state, 'attempt_id': attempt_id, 'status': status,
-                        'returncode': rc, 'error': status.get('error'),
-                        'reason': 'attempt stopped'}
-            return {'outcome': 'exited', 'ready': False, 'success': False,
-                    'state': state or 'unknown', 'attempt_id': attempt_id,
-                    'status': status, 'returncode': rc,
-                    'error': status.get('error') if attempt_status else None,
-                    'reason': 'process exited without matching ready or published completion evidence'}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {'outcome': 'unresolved', 'ready': False, 'success': False,
-                    'state': state or (status.get('state') if status else 'unknown'),
-                    'attempt_id': attempt_id, 'status': status,
-                    'returncode': proc.poll() if proc is not None else None,
-                    'error': None,
-                    'reason': 'startup evidence unresolved within deadline'}
-        time.sleep(min(poll, remaining))
+    return _worker.attempt_start_outcome(
+        run_dir, attempt_id, proc=proc, timeout=timeout, poll=poll, deadline=deadline,
+        clock=_ClockProxy(), read_json=read_json, lock_probe=lock_probe,
+        run_layout=run_layout)
 
 
 def wait_for_writer_ready(run_dir, attempt_id, proc=None, timeout=30.0, poll=0.05):
-    outcome = attempt_start_outcome(run_dir, attempt_id, proc=proc, timeout=timeout, poll=poll)
-    return bool(outcome.get('ready')), outcome.get('status', {})
+    return _worker.wait_for_writer_ready(
+        run_dir, attempt_id, proc=proc, timeout=timeout, poll=poll,
+        attempt_probe=lambda *args, **kwargs: attempt_start_outcome(*args, **kwargs),
+        clock=_ClockProxy(), read_json=read_json, lock_probe=lock_probe,
+        run_layout=run_layout)
 
 
 def tail_log(run_dir, max_lines=25):
-    path = os.path.join(run_dir, 'logs', 'trainer.log')
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
-            lines = fh.readlines()
-        return ''.join(lines[-max_lines:])
-    except OSError:
-        return ''
+    return _worker.tail_log(run_dir, max_lines=max_lines, os_module=_OSProxy())

@@ -1,4 +1,6 @@
 """Focused unit checks for extracted managed-session collaborators."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -13,7 +15,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wameed.config import paths  # noqa: E402
-from wameed.runtime.sessions import control, metrics, progress, registry, session, state  # noqa: E402
+from wameed.runtime.sessions import (  # noqa: E402
+    control, metrics, progress, registry, session, state, worker,
+)
 
 
 class _Clock:
@@ -535,6 +539,281 @@ class SessionCollaboratorTests(unittest.TestCase):
         self.assertEqual(ts.status['global_completed_batches'], 5)
         self.assertIn('training_loss', ts.status)
 
+    def test_worker_owns_spawn_arguments_environment_and_log(self):
+        rdir = os.path.join(self.tmp, 'spawn-run')
+        os.makedirs(os.path.join(rdir, 'logs'))
+        captured = []
+        devnull = subprocess.DEVNULL
+        stdout_flag = subprocess.STDOUT
+
+        class _Proc:
+            pid = 4321
+
+        class _PopenModule:
+            DEVNULL = devnull
+            STDOUT = stdout_flag
+
+            def Popen(self, cmd, **kwargs):
+                captured.append((list(cmd), dict(kwargs)))
+                return _Proc()
+
+        run = {
+            'run_id': 'spawn-rid', 'stage': 'pretrain',
+            'trainer_options': {
+                'epochs': 1, 'batch_size': 8, 'use_wandb': True, 'use_compile': False,
+                'empty': None, 'blank': '',
+            },
+            'paths': {'run_dir': rdir},
+        }
+        saved = {k: os.environ.get(k) for k in (
+            'WAMEED_RUN_DIR', 'WAMEED_RUN_ID', 'WAMEED_ATTEMPT_ID', 'WAMEED_RUNS_ROOT')}
+        self.addCleanup(lambda: [
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            for k, v in saved.items()])
+        os.environ['WAMEED_RUN_ID'] = 'stale-id'
+        proc, log_path, cmd = worker.spawn_trainer(
+            run, 'att-1', resume=False, extra_env={'P561_EXTRA': 7},
+            os_module=os, subprocess_module=_PopenModule(), repo_root=ROOT,
+            bool_keys=registry.BOOL_KEYS)
+        self.assertEqual(proc.pid, 4321)
+        self.assertEqual(log_path, os.path.join(os.path.abspath(rdir), 'logs', 'trainer.log'))
+        self.assertEqual(cmd, [
+            sys.executable, '-B', os.path.join(ROOT, 'trainer', 'train_pretrain.py'),
+            '--batch_size', '8', '--epochs', '1', '--from_resume', '0',
+            '--overwrite', '0', '--use_compile', 'False', '--use_wandb'])
+        argv, kwargs = captured[0]
+        self.assertEqual(argv, cmd)
+        self.assertEqual(kwargs['cwd'], ROOT)
+        self.assertEqual(kwargs['stdin'], devnull)
+        self.assertEqual(kwargs['stderr'], stdout_flag)
+        self.assertTrue(kwargs['close_fds'])
+        if os.name == 'nt':
+            self.assertEqual(kwargs['creationflags'], 0x00000008 | 0x00000200)
+        else:
+            self.assertTrue(kwargs['start_new_session'])
+        env = kwargs['env']
+        self.assertEqual(env[session.ENV_RUN_DIR], os.path.abspath(rdir))
+        self.assertEqual(env[session.ENV_RUN_ID], 'spawn-rid')
+        self.assertEqual(env[session.ENV_ATTEMPT_ID], 'att-1')
+        self.assertEqual(env[session.ENV_STAGE], 'pretrain')
+        self.assertEqual(env[session.ENV_RUNS_ROOT], os.path.dirname(os.path.abspath(rdir)))
+        self.assertEqual(env['PYTHONIOENCODING'], 'utf-8')
+        self.assertEqual(env['PYTHONUNBUFFERED'], '1')
+        self.assertEqual(env['P561_EXTRA'], '7')
+        with open(log_path, encoding='utf-8') as fh:
+            log_text = fh.read()
+        self.assertIn('[SESSION] attempt=att-1 resume=False', log_text)
+
+        _proc2, _log2, cmd2 = worker.spawn_trainer(
+            run, 'att-2', resume=True, os_module=os,
+            subprocess_module=_PopenModule(), repo_root=ROOT,
+            bool_keys=registry.BOOL_KEYS)
+        self.assertIn('--from_resume', cmd2)
+        self.assertEqual(cmd2[cmd2.index('--from_resume') + 1], '1')
+        self.assertNotIn('--overwrite', cmd2)
+        with open(log_path, encoding='utf-8') as fh:
+            self.assertIn('[SESSION] attempt=att-2 resume=True', fh.read())
+
+        with self.assertRaises(state.SessionError) as ctx:
+            worker.spawn_trainer({'stage': 'other', 'paths': {'run_dir': rdir}},
+                                 'att-x', os_module=os,
+                                 subprocess_module=_PopenModule(), repo_root=ROOT)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn('unknown run stage', ctx.exception.msg)
+
+    def test_worker_readiness_classification_wait_and_tail(self):
+        rdir = os.path.join(self.tmp, 'ready-run')
+        os.makedirs(os.path.join(rdir, 'logs'))
+        layout = registry.run_layout(rdir)
+        log_path = os.path.join(rdir, 'logs', 'trainer.log')
+        with open(log_path, 'w', encoding='utf-8') as fh:
+            fh.write(''.join('line %d\n' % i for i in range(5)))
+        self.assertEqual(worker.tail_log(rdir, max_lines=2, os_module=os), 'line 3\nline 4\n')
+        self.assertEqual(worker.tail_log(os.path.join(self.tmp, 'missing-log'), os_module=os), '')
+
+        class _Proc:
+            def __init__(self, rc):
+                self.rc = rc
+
+            def poll(self):
+                return self.rc
+
+        def outcome(status, writer=None, probe=True, proc=None, deadline=5.0):
+            data = {layout['status_json']: status, layout['writer_json']: writer or {}}
+            return worker.attempt_start_outcome(
+                rdir, 'att-1', proc=proc, deadline=deadline,
+                clock=_Clock(10.0, 0.0), read_json=lambda p, d=None: data.get(p, d),
+                lock_probe=lambda path: probe, run_layout=lambda d: layout)
+
+        ready = outcome({'run_id': 'rid', 'attempt_id': 'att-1', 'state': 'running'},
+                        {'run_id': 'rid', 'attempt_id': 'att-1', 'released': False},
+                        probe=False)
+        self.assertTrue(ready['ready'])
+        self.assertEqual(ready['outcome'], 'ready')
+        self.assertEqual(ready['reason'], 'matching live writer owns the lock')
+        failed = outcome({'run_id': 'rid', 'attempt_id': 'att-1', 'state': 'failed',
+                          'error': 'boom'},
+                         {'run_id': 'rid', 'attempt_id': 'att-1', 'released': False},
+                         probe=False, proc=_Proc(None))
+        self.assertFalse(failed['ready'])
+        self.assertEqual((failed['outcome'], failed['error']), ('failed', 'boom'))
+        completed = outcome({'run_id': 'rid', 'attempt_id': 'att-1', 'state': 'completed',
+                             'published_completion': True})
+        self.assertEqual((completed['outcome'], completed['ready'], completed['success']),
+                         ('completed', True, True))
+        exited = outcome({'run_id': 'rid'}, proc=_Proc(7))
+        self.assertEqual((exited['outcome'], exited['ready'], exited['returncode']),
+                         ('exited', False, 7))
+        unresolved = outcome({}, deadline=5.0)
+        self.assertEqual((unresolved['outcome'], unresolved['ready']), ('unresolved', False))
+        self.assertTrue(worker.wait_for_writer_ready(
+            rdir, 'att-1', attempt_probe=lambda *a, **k: {
+                'ready': True, 'status': {'state': 'running'}}))
+        self.assertEqual(worker.wait_for_writer_ready(
+            rdir, 'att-1', attempt_probe=lambda *a, **k: {
+                'ready': False, 'status': {'state': 'failed'}}),
+            (False, {'state': 'failed'}))
+
+    def test_worker_services_orchestrate_status_and_require_explicit_adapters(self):
+        runs = os.path.join(self.tmp, 'runs')
+        rid, rdir, _published = registry.create_run(
+            runs, {'stage': 'pretrain', 'seed': 42, 'plan': {'epochs': 1},
+                   'paths': {'run_dir': 'x'}, 'base_selection': None,
+                   'code_revision': 'abc'}, run_id='worker-run')
+        registry.write_status(runs, rid, {
+            'schema': state.STATUS_SCHEMA, 'run_id': rid, 'stage': 'pretrain',
+            'attempt_id': 'att-1', 'state': 'running', 'last_status_update_unix': 80.0})
+        services = worker.WorkerServices(
+            clock=_Clock(0.0, 100.0), os_module=os, repo_root=ROOT,
+            stale_threshold=lambda: 15.0)
+        args = SimpleNamespace(run_id=rid, runs_root_sub=runs, runs_root=None)
+        status = worker.status_command(args, services)
+        self.assertTrue(status['stale'])
+        self.assertEqual(status['last_status_age_seconds'], 20.0)
+        self.assertEqual(status['run_json']['seed'], 42)
+        self.assertEqual([r['run_id'] for r in worker.list_command(args, services)['runs']],
+                         [rid])
+
+        created = []
+        control_services = worker.WorkerServices(
+            clock=_Clock(0.0, 1.0), os_module=os, repo_root=ROOT,
+            load_run=lambda rr, run_id: {'run_id': run_id, 'stage': 'pretrain'},
+            run_path=lambda rr, run_id: rdir,
+            load_status=lambda rr, run_id: {'state': 'running', 'attempt_id': 'att-1'},
+            validate_request_id=lambda q: q,
+            create_request=lambda *a, **k: created.append((a, k)) or {'request_id': 'q1'},
+            wait_for_terminal_ack=lambda d, q, deadline: {'status': 'applied', 'request_id': q})
+        ctl_args = SimpleNamespace(run_id=rid, request_id='q1', runs_root_sub=runs,
+                                   runs_root=None)
+        ack = worker.control_command(ctl_args, 'save', 5.0, control_services)
+        self.assertEqual((ack['kind'], ack['ack']['status']), ('ack', 'applied'))
+        self.assertEqual(created[0][0], (rdir, rid, 'save', 'att-1'))
+        self.assertEqual(created[0][1]['request_id'], 'q1')
+        pending = worker.control_command(
+            ctl_args, 'save', 5.0,
+            worker.WorkerServices(
+                clock=_Clock(0.0, 1.0), os_module=os, repo_root=ROOT,
+                load_run=lambda rr, run_id: {'run_id': run_id, 'stage': 'pretrain'},
+                run_path=lambda rr, run_id: rdir,
+                load_status=lambda rr, run_id: {'state': 'running', 'attempt_id': 'att-1'},
+                validate_request_id=lambda q: q,
+                create_request=lambda *a, **k: {'request_id': 'q1'},
+                wait_for_terminal_ack=lambda d, q, deadline: None))
+        self.assertEqual(pending['kind'], 'unresolved')
+        self.assertEqual((pending['run_id'], pending['request_id'], pending['command'],
+                          pending['attempt_id']), (rid, 'q1', 'save', 'att-1'))
+
+        import scripts.training_session as cli  # noqa: E402
+        parser = cli.build_parser()
+        device_args = parser.parse_args([
+            'start', '--runs-root', runs, '--stage', 'pretrain'])
+        with self.assertRaises(state.SessionError) as ctx:
+            worker.build_trainer_options(
+                device_args, 'pretrain',
+                worker.WorkerServices(os_module=os, repo_root=ROOT))
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn('cuda_available', ctx.exception.msg)
+
+        data = os.path.join(self.tmp, 'worker_rows.jsonl')
+        with open(data, 'w', encoding='utf-8') as fh:
+            fh.write(json.dumps({'text': 'row'}) + '\n')
+        tok_json = os.path.join(self.tmp, 'tok.json')
+        with open(tok_json, 'w', encoding='utf-8') as fh:
+            json.dump({'v': 1}, fh)
+        tok_dir = os.path.join(self.tmp, 'tok')
+        os.makedirs(tok_dir)
+        with open(os.path.join(tok_dir, 'tokenizer.json'), 'w', encoding='utf-8') as fh:
+            json.dump({'v': 1}, fh)
+        val_path = os.path.join(self.tmp, 'worker_val.jsonl')
+        with open(val_path, 'w', encoding='utf-8') as fh:
+            fh.write(json.dumps({'text': 'val row'}) + '\n')
+        base_argv = [
+            'start', '--runs-root', runs, '--stage', 'pretrain',
+            '--run-id', 'worker-run-2', '--data-path', data,
+            '--tokenizer-json', tok_json, '--tokenizer-path', tok_dir,
+            '--device', 'cpu', '--dtype', 'float32', '--epochs', '1',
+            '--batch-size', '1', '--accumulation-steps', '1', '--save-interval', '1',
+            '--log-interval', '1', '--num-workers', '0']
+        start_services = worker.WorkerServices(
+            clock=_Clock(0.0, 0.0), os_module=os, repo_root=ROOT)
+        with self.assertRaises(state.SessionError) as ctx:
+            worker.start_command(parser.parse_args(base_argv), 5.0, start_services)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn('base_validation', ctx.exception.msg)
+
+        def base_ok(runs_root, stage, values, explicit=None):
+            return None
+
+        val_services = worker.WorkerServices(
+            clock=_Clock(0.0, 0.0), os_module=os, repo_root=ROOT,
+            base_validation=base_ok)
+        with self.assertRaises(state.SessionError) as ctx:
+            worker.start_command(
+                parser.parse_args(base_argv + ['--val-data-path', val_path]),
+                5.0, val_services)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn('validate_validation_data', ctx.exception.msg)
+
+    def test_cli_renders_worker_results_with_codes_and_payloads(self):
+        import scripts.training_session as cli  # noqa: E402
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli._render_worker_result({'kind': 'ack', 'ack': {
+                'status': 'applied', 'request_id': 'q1'}})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())['status'], 'applied')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli._render_worker_result({'kind': 'ack', 'ack': {
+                'status': 'error', 'request_id': 'q1'}})
+        self.assertEqual(code, 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli._render_worker_result({
+                'kind': 'unresolved', 'run_id': 'r', 'request_id': 'q1',
+                'command': 'resume', 'attempt_id': 'att-1', 'last_ack': None,
+                'reason': 'still pending', 'runs_root': '/tmp/runs'})
+        self.assertEqual(code, state.UNRESOLVED_EXIT)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload['unresolved'])
+        self.assertEqual(payload['reason'], 'still pending')
+        self.assertIn('--runs-root', payload['retrieve'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli._render_worker_result({
+                'kind': 'startup', 'run_id': 'r', 'stage': 'pretrain',
+                'attempt_id': 'att-2', 'run_dir': '/tmp/r', 'runs_root': '/tmp/runs',
+                'resumed': True, 'request_id': 'q1', 'proc': None,
+                'outcome': {'ready': True, 'outcome': 'ready', 'state': 'running',
+                            'status': {'pid': 99}}})
+        self.assertEqual(code, 0)
+        startup = json.loads(out.getvalue())
+        self.assertEqual(startup['pid'], 99)
+        self.assertTrue(startup['resumed'])
+        self.assertEqual(startup['command'], 'resume')
+        self.assertEqual(startup['target_attempt'], 'att-2')
+        self.assertEqual(startup['request_id'], 'q1')
+
     def test_sessions_modules_import_lightweight_without_writes(self):
         probe = (
             "import os, sys\n"
@@ -546,6 +825,7 @@ class SessionCollaboratorTests(unittest.TestCase):
             "import wameed.runtime.sessions.metrics\n"
             "import wameed.runtime.sessions.control\n"
             "import wameed.runtime.sessions.session\n"
+            "import wameed.runtime.sessions.worker\n"
             "forbidden = sorted(name for name in sys.modules\n"
             "    if name.split('.')[0] in {'torch', 'datasets', 'transformers',\n"
             "                              'trainer', 'scripts', 'model', 'dataset'})\n"
