@@ -102,7 +102,8 @@ def generate(checkpoint, references, directory, max_new_tokens, hidden_size, lay
         raise ResolutionError(E_DIMS,
             'max_new_tokens must be a positive integer, got %r' % (max_new_tokens,))
     model, tokenizer, _info = load_verified_native(
-        str(checkpoint.parent), weight, device='cpu', tokenizer_path=str(ROOT / 'model'),
+        str(checkpoint.parent), weight, device='cpu',
+        tokenizer_path=str(ROOT / 'assets' / 'tokenizers' / 'arabic'),
         hidden_size=ck_hidden, use_moe=use_moe, expected_stage=expected_stage,
         allow_legacy=bool(allow_legacy), expected_legacy_sha256=expected_legacy_sha256,
         require_full_sft_for_chat=True, num_hidden_layers=layers)
