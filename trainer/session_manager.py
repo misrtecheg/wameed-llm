@@ -28,6 +28,9 @@ DEFAULT_RUNS_ROOT = os.path.join(REPO_ROOT, 'runs')
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 from wameed.storage.locks import RunLock  # noqa: E402
+from wameed.storage.atomic import (  # noqa: E402
+    backoff_delay, flush_and_fsync, replace_with_retry,
+)
 
 RUN_SCHEMA = 'wameed.run.v1'
 STATUS_SCHEMA = 'wameed.status.v1'
@@ -94,11 +97,7 @@ def utc_now_iso():
 
 
 def _fsync_file(fh):
-    try:
-        fh.flush()
-        os.fsync(fh.fileno())
-    except OSError:
-        pass
+    flush_and_fsync(fh)
 
 
 def atomic_replace(tmp, path, deadline=None):
@@ -112,28 +111,13 @@ def atomic_replace(tmp, path, deadline=None):
     are bounded by that remaining time; a successful replace always counts as published.
     / إعادة محاولة الاستبدال الذري عند تعارض قفل ويندوز المؤقت
     """
-    last = None
-    for attempt in range(50):
-        if deadline is not None and time.monotonic() >= deadline:
-            raise _PublicationDeadline()
-        try:
-            os.replace(tmp, path)
-            return
-        except OSError as exc:
-            transient = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32)
-            if not transient:
-                raise
-            last = exc
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise _PublicationDeadline()
-                time.sleep(min(0.005 * (attempt + 1), 0.05, remaining))
-            else:
-                time.sleep(min(0.005 * (attempt + 1), 0.05))
-    if deadline is not None and time.monotonic() >= deadline:
-        raise _PublicationDeadline()
-    raise last
+    def transient(exc):
+        return isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32)
+
+    return replace_with_retry(
+        tmp, path, attempts=50, transient=transient, clock=time,
+        deadline=deadline, deadline_error=_PublicationDeadline,
+        replace=lambda src, dst: os.replace(src, dst))
 
 
 def _atomic_write_json_before_deadline(path, payload, deadline):
@@ -204,7 +188,7 @@ def read_json(path, default=None):
                 isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33))
             if not transient:
                 return default
-            time.sleep(min(0.005 * (attempt + 1), 0.05))
+            time.sleep(backoff_delay(attempt, clock=time))
     return default
 
 

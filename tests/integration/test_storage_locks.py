@@ -484,5 +484,171 @@ class StaleRemovalRetryTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(out)), sorted([os.path.basename(lp), guard_name]))
 
 
+class AtomicPublicationPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55_atomic_int_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_checkpoint_replace_policy_and_text_publication(self):
+        if os.name != 'nt':
+            self.skipTest('Windows sharing-violation retry rules are Windows-specific')
+        import trainer.trainer_utils as tu
+        original_time = tu.time
+        original_replace = os.replace
+        original_fsync = os.fsync
+
+        class Clock:
+            def __init__(self):
+                self.now = 0.0
+                self.sleeps = []
+
+            def monotonic(self):
+                return self.now
+
+            def time(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.sleeps.append(seconds)
+                self.now += seconds
+
+        class SharingError(OSError):
+            def __init__(self, winerror):
+                super().__init__('simulated sharing violation')
+                self.winerror = winerror
+
+        # Checkpoint replace policy: Windows-only transient set including 33,
+        # configurable attempts, sleeps through tu.time, original error propagation.
+        clock = Clock()
+        calls = []
+        last_error = SharingError(33)
+
+        def sharing_replace(src, dst):
+            calls.append((src, dst))
+            raise last_error
+
+        tu.time = clock
+        os.replace = sharing_replace
+        try:
+            with self.assertRaises(SharingError) as cm:
+                tu._replace_with_retry('a.tmp', 'a', attempts=3)
+        finally:
+            os.replace = original_replace
+            tu.time = original_time
+        self.assertIs(cm.exception, last_error)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(clock.sleeps, [0.005, 0.01, 0.015])
+
+        clock = Clock()
+        hard_calls = []
+
+        def hard_replace(src, dst):
+            hard_calls.append((src, dst))
+            raise FileNotFoundError(2, 'missing', dst)
+
+        os.replace = hard_replace
+        tu.time = clock
+        try:
+            with self.assertRaises(FileNotFoundError):
+                tu._replace_with_retry('a.tmp', 'a', attempts=5)
+        finally:
+            os.replace = original_replace
+            tu.time = original_time
+        self.assertEqual(len(hard_calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
+        # Exact UTF-8 text bytes, newline rule, fixed temp and same-directory replace.
+        text_path = os.path.join(self.tmp, 'nested', 'dir', 'note.txt')
+        text = 'line1\nline2\nعربي\n'
+        replace_srcs = []
+
+        def recording_replace(src, dst):
+            replace_srcs.append((src, dst))
+            return original_replace(src, dst)
+
+        os.replace = recording_replace
+        try:
+            result = tu.write_atomic_text(text_path, text)
+        finally:
+            os.replace = original_replace
+        self.assertEqual(result, text_path)
+        self.assertEqual(replace_srcs, [(text_path + '.tmp', text_path)])
+        with open(text_path, 'rb') as fh:
+            self.assertEqual(fh.read(), text.encode('utf-8'))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(text_path))), ['note.txt'])
+
+        # Replace failure keeps the fixed temp (checkpoint owns no cleanup finally).
+        fail_dir = os.path.join(self.tmp, 'replace_failure')
+        os.makedirs(fail_dir)
+        fail_path = os.path.join(fail_dir, 'target.txt')
+        with open(fail_path, 'wb') as fh:
+            fh.write(b'old')
+        os.replace = hard_replace
+        try:
+            with self.assertRaises(FileNotFoundError):
+                tu.write_atomic_text(fail_path, 'new-data')
+        finally:
+            os.replace = original_replace
+        with open(fail_path, 'rb') as fh:
+            self.assertEqual(fh.read(), b'old')
+        with open(fail_path + '.tmp', 'rb') as fh:
+            self.assertEqual(fh.read(), b'new-data')
+        self.assertEqual(sorted(os.listdir(fail_dir)), ['target.txt', 'target.txt.tmp'])
+
+        # Strict fsync propagates from write_atomic_text; checkpoint helper is
+        # best-effort and swallows OSError.
+        strict_path = os.path.join(self.tmp, 'strict', 'fail.txt')
+
+        def failing_fsync(fd):
+            raise OSError('fsync-boom')
+
+        os.fsync = failing_fsync
+        try:
+            with self.assertRaises(OSError) as cm:
+                tu.write_atomic_text(strict_path, 'strict-data')
+            self.assertEqual(str(cm.exception), 'fsync-boom')
+
+            class FakeFH:
+                def __init__(self):
+                    self.flushed = False
+
+                def flush(self):
+                    self.flushed = True
+
+                def fileno(self):
+                    return 7
+
+            fh = FakeFH()
+            tu._fsync_write_handle(fh)
+            self.assertTrue(fh.flushed)
+        finally:
+            os.fsync = original_fsync
+        self.assertFalse(os.path.exists(strict_path))
+        with open(strict_path + '.tmp', 'rb') as fh:
+            self.assertEqual(fh.read(), b'strict-data')
+
+        # Binary copy keeps fixed temp naming and best-effort fsync.
+        src = os.path.join(self.tmp, 'copy_src.bin')
+        dst = os.path.join(self.tmp, 'copydir', 'copy_dst.bin')
+        os.makedirs(os.path.dirname(dst))
+        with open(src, 'wb') as fh:
+            fh.write(b'\x00\x01binary\xff')
+        copy_replace = []
+
+        def copy_replace_fn(s, d):
+            copy_replace.append((s, d))
+            return original_replace(s, d)
+
+        os.replace = copy_replace_fn
+        try:
+            self.assertEqual(tu._atomic_copy(src, dst), dst)
+        finally:
+            os.replace = original_replace
+        self.assertEqual(copy_replace, [(dst + '.tmp', dst)])
+        with open(dst, 'rb') as fh:
+            self.assertEqual(fh.read(), b'\x00\x01binary\xff')
+        self.assertEqual(sorted(os.listdir(os.path.dirname(dst))), ['copy_dst.bin'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

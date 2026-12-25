@@ -23,6 +23,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_wameed import WameedForCausalLM
+from wameed.storage.atomic import flush_and_fsync, replace_with_retry
 from wameed.storage.locks import (
     HELD_TOKEN_LOCKS, HELD_TOKEN_PIDS, acquire_checkpoint_lock,
     checkpoint_lock_guard_path, lock_is_stale, pid_is_alive, read_lock_file,
@@ -504,11 +505,7 @@ def tokenizer_identity(tokenizer):
 
 
 def _fsync_write_handle(fh):
-    try:
-        fh.flush()
-        os.fsync(fh.fileno())
-    except OSError:
-        pass
+    flush_and_fsync(fh)
 
 
 def _atomic_copy(src, dst):
@@ -1372,20 +1369,14 @@ def _replace_with_retry(tmp, path, attempts=50):
     example by an indexer or scanner). Retry only transient access/sharing errors on
     Windows; other errors and persistent denial propagate unchanged.
     """
-    last = None
-    for attempt in range(attempts):
-        try:
-            os.replace(tmp, path)
-            return
-        except OSError as exc:
-            transient = os.name == 'nt' and (
-                isinstance(exc, PermissionError)
-                or getattr(exc, 'winerror', None) in (5, 32, 33))
-            if not transient:
-                raise
-            last = exc
-            time.sleep(min(0.005 * (attempt + 1), 0.05))
-    raise last
+    def transient(exc):
+        return os.name == 'nt' and (
+            isinstance(exc, PermissionError)
+            or getattr(exc, 'winerror', None) in (5, 32, 33))
+
+    return replace_with_retry(
+        tmp, path, attempts=attempts, transient=transient, clock=time,
+        replace=lambda src, dst: os.replace(src, dst))
 
 
 def write_atomic_text(path, text):
@@ -1395,8 +1386,7 @@ def write_atomic_text(path, text):
         os.makedirs(d, exist_ok=True)
     with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
         f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
+        flush_and_fsync(f, strict=True)
     _replace_with_retry(tmp, path)
     return path
 

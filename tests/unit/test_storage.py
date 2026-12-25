@@ -13,8 +13,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import wameed.storage.atomic as storage_atomic  # noqa: E402
 import wameed.storage.locks as storage_locks  # noqa: E402
 from trainer import session_manager as sm  # noqa: E402
+from wameed.storage.atomic import (  # noqa: E402
+    backoff_delay, flush_and_fsync, replace_with_retry,
+)
 from wameed.storage.locks import (  # noqa: E402
     HELD_TOKEN_LOCKS, HELD_TOKEN_PIDS, OwnershipGuard, RunLock,
     acquire_checkpoint_lock, lock_is_stale, release_checkpoint_lock,
@@ -270,6 +274,265 @@ class SharedLockPrimitiveTests(unittest.TestCase):
         reacquired = acquire_checkpoint_lock(lp, 0.0, lambda p: lock_is_stale(p))
         self.assertIsNotNone(reacquired)
         self.assertTrue(release_checkpoint_lock(lp, token=reacquired))
+
+
+class _RecordingClock:
+    def __init__(self, start=0.0):
+        self.now = float(start)
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        seconds = float(seconds)
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+
+
+class _SharingError(OSError):
+    def __init__(self, winerror):
+        super().__init__('simulated sharing violation')
+        self.winerror = winerror
+
+
+class SharedAtomicMechanicTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55_atomic_unit_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_flush_and_fsync_strict_vs_best_effort(self):
+        events = []
+
+        class FakeFH:
+            def flush(self):
+                events.append('flush')
+
+            def fileno(self):
+                events.append('fileno')
+                return 7
+
+        fh = FakeFH()
+        with mock.patch.object(storage_atomic.os, 'fsync',
+                               side_effect=OSError('fsync-boom')):
+            flush_and_fsync(fh)
+            flush_and_fsync(fh, strict=False)
+            sm._fsync_file(fh)
+            with self.assertRaises(OSError):
+                flush_and_fsync(fh, strict=True)
+        self.assertEqual(events, ['flush', 'fileno'] * 4)
+        seeded = []
+
+        def recording_fsync(fd):
+            seeded.append(fd)
+            return None
+
+        with mock.patch.object(storage_atomic.os, 'fsync', recording_fsync):
+            flush_and_fsync(fh)
+            flush_and_fsync(fh, strict=True)
+        self.assertEqual(seeded, [7, 7])
+
+    def test_storage_replace_retry_and_backoff_mechanics(self):
+        clock = _RecordingClock()
+        self.assertAlmostEqual(backoff_delay(0), 0.005)
+        self.assertAlmostEqual(backoff_delay(9), 0.05)
+        self.assertAlmostEqual(backoff_delay(50), 0.05)
+        self.assertAlmostEqual(backoff_delay(2, clock=clock), 0.015)
+        self.assertAlmostEqual(backoff_delay(2, deadline=clock.monotonic() + 0.01,
+                                             clock=clock), 0.01)
+        self.assertIsNone(backoff_delay(2, deadline=clock.monotonic(),
+                                        clock=clock))
+
+        class Deadline(RuntimeError):
+            pass
+
+        calls = []
+        last = _SharingError(5)
+
+        def always_transient(src, dst):
+            calls.append((src, dst))
+            raise last
+
+        clock = _RecordingClock()
+        with self.assertRaises(_SharingError) as cm:
+            replace_with_retry('t.tmp', 't', attempts=3, transient=lambda exc: True,
+                               clock=clock, replace=always_transient)
+        self.assertIs(cm.exception, last)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(clock.sleeps, [0.005, 0.01, 0.015])
+
+        calls = []
+        clock = _RecordingClock()
+        with self.assertRaises(_SharingError) as cm:
+            replace_with_retry('t.tmp', 't', attempts=5, transient=lambda exc: False,
+                               clock=clock, replace=always_transient)
+        self.assertIs(cm.exception, last)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
+        calls = []
+        clock = _RecordingClock()
+
+        def never_called(src, dst):
+            calls.append((src, dst))
+            raise AssertionError('replace must not run on an expired budget')
+
+        with self.assertRaises(Deadline):
+            replace_with_retry('t.tmp', 't', attempts=5, transient=lambda exc: True,
+                               clock=clock, deadline=clock.monotonic(),
+                               deadline_error=Deadline, replace=never_called)
+        self.assertEqual(calls, [])
+        self.assertEqual(clock.sleeps, [])
+
+        clock = _RecordingClock()
+        replaced = []
+
+        def crossing_success(src, dst):
+            replaced.append((src, dst))
+            clock.advance(10.0)
+
+        result = replace_with_retry(
+            't.tmp', 't', attempts=5, transient=lambda exc: True, clock=clock,
+            deadline=clock.monotonic() + 0.5, deadline_error=Deadline,
+            replace=crossing_success)
+        self.assertIsNone(result)
+        self.assertEqual(replaced, [('t.tmp', 't')])
+        self.assertEqual(clock.sleeps, [])
+
+    def test_session_publication_keeps_its_policy_and_seams(self):
+        # Session retries PermissionError/winerror 5/32 (no os.name gate) but not 33.
+        clock = _RecordingClock()
+        calls = []
+        target = os.path.join(self.tmp, 'target.json')
+
+        def winerror33_replace(src, dst):
+            calls.append(dst)
+            raise _SharingError(33)
+
+        with mock.patch.object(sm, 'time', clock), \
+                mock.patch.object(sm.os, 'replace', winerror33_replace):
+            with self.assertRaises(_SharingError):
+                sm.atomic_replace(target + '.tmp', target)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
+        # Transient retry uses sm.time.sleep and proves replace/clock seams.
+        clock = _RecordingClock()
+        real_replace = os.replace
+        transient_calls = []
+
+        def late_success_replace(src, dst):
+            transient_calls.append(dst)
+            if len(transient_calls) <= 2:
+                raise PermissionError(13, 'sharing violation')
+            return real_replace(src, dst)
+
+        path = os.path.join(self.tmp, 'pub.json')
+        tmp_path = path + '.tmp'
+        with open(tmp_path, 'wb') as fh:
+            fh.write(b'{}')
+        with mock.patch.object(sm, 'time', clock), \
+                mock.patch.object(sm.os, 'replace', late_success_replace):
+            self.assertIsNone(sm.atomic_replace(tmp_path, path))
+        self.assertEqual(len(transient_calls), 3)
+        self.assertEqual(clock.sleeps, [0.005, 0.01])
+        self.assertTrue(os.path.isfile(path))
+        self.assertFalse(os.path.exists(tmp_path))
+
+        # Deadline pre-check and expired-budget check map to _PublicationDeadline.
+        clock = _RecordingClock()
+        with mock.patch.object(sm, 'time', clock):
+            with self.assertRaises(sm._PublicationDeadline):
+                sm.atomic_replace(tmp_path, path, deadline=clock.monotonic() - 1.0)
+        clock = _RecordingClock()
+
+        def exhausted_replace(src, dst):
+            raise PermissionError(13, 'sharing violation')
+
+        with mock.patch.object(sm, 'time', clock), \
+                mock.patch.object(sm.os, 'replace', exhausted_replace):
+            with self.assertRaises(sm._PublicationDeadline):
+                sm.atomic_replace(tmp_path, path, deadline=clock.monotonic() + 0.001)
+        self.assertLessEqual(clock.monotonic(), 0.001 + 1e-9)
+        self.assertEqual(len(clock.sleeps), 1)
+
+        # Exact JSON bytes, unique same-directory temp, cleanup, and fsync seam.
+        payload = {'z': [2, 1], 'a': 'مرحبا\nعالم', 'nested': {'b': True, 'A': None}}
+        expected = json.dumps(payload, ensure_ascii=False, indent=2,
+                              sort_keys=True).encode('utf-8')
+        json_path = os.path.join(self.tmp, 'deep', 'state.json')
+        seen = []
+        with mock.patch.object(sm.os, 'replace',
+                               lambda src, dst: (seen.append(src), real_replace(src, dst))[1]):
+            self.assertEqual(sm.atomic_write_json(json_path, payload), json_path)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(os.path.dirname(os.path.abspath(seen[0])),
+                         os.path.dirname(os.path.abspath(json_path)))
+        self.assertRegex(os.path.basename(seen[0]),
+                         r'^state\.json\.\d+\.[0-9a-f]{8}\.tmp$')
+        with open(json_path, 'rb') as fh:
+            self.assertEqual(fh.read(), expected)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(json_path))
+                          if n.endswith('.tmp')], [])
+
+        # Patched sm._fsync_file advances the clock; only own temp is removed.
+        rdir = os.path.join(self.tmp, 'expire')
+        os.makedirs(rdir)
+        existing = os.path.join(rdir, 'existing.json')
+        with open(existing, 'wb') as fh:
+            fh.write(b'{"keep": true}')
+        foreign = os.path.join(rdir, 'foreign.json.1.deadbeef.tmp')
+        with open(foreign, 'wb') as fh:
+            fh.write(b'foreign')
+        clock = _RecordingClock()
+        original_fsync_file = sm._fsync_file
+        fsync_calls = []
+
+        def slow_fsync(fh):
+            fsync_calls.append(getattr(fh, 'name', None))
+            original_fsync_file(fh)
+            clock.advance(1.0)
+
+        with mock.patch.object(sm, 'time', clock), \
+                mock.patch.object(sm, '_fsync_file', slow_fsync):
+            with self.assertRaises(sm._PublicationDeadline):
+                sm._atomic_write_json_before_deadline(existing, {'new': 1},
+                                                       clock.monotonic() + 0.10)
+        self.assertEqual(len(fsync_calls), 1)
+        self.assertEqual(sorted(os.listdir(rdir)),
+                         sorted(['existing.json', 'foreign.json.1.deadbeef.tmp']))
+        with open(existing, 'rb') as fh:
+            self.assertEqual(fh.read(), b'{"keep": true}')
+
+        # read_json retry/fallback keeps Windows-only transient rule and clock seam.
+        valid = os.path.join(self.tmp, 'valid.json')
+        with open(valid, 'w', encoding='utf-8') as fh:
+            fh.write('{"ok": true, "msg": "مرحبا"}')
+        real_open = open
+        clock = _RecordingClock()
+        opens = []
+
+        def flaky_open(file, *args, **kwargs):
+            if os.path.abspath(str(file)) == os.path.abspath(valid):
+                opens.append(str(file))
+                if len(opens) <= 2:
+                    raise _SharingError(5)
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch.object(sm, 'time', clock), \
+                mock.patch('builtins.open', flaky_open):
+            self.assertEqual(sm.read_json(valid, {'fallback': True}),
+                             {'ok': True, 'msg': 'مرحبا'})
+        self.assertEqual(len(opens), 3)
+        self.assertEqual(clock.sleeps, [0.005, 0.01])
+        self.assertEqual(sm.read_json(os.path.join(self.tmp, 'missing.json'),
+                                      {'fallback': True}), {'fallback': True})
 
 
 if __name__ == '__main__':
