@@ -1,8 +1,8 @@
 [العربية](architecture.ar.md)
 
-# Wameed architecture contract — P5.1 baseline and P5.2–P5.3 implementation records
+# Wameed architecture contract — P5.1 baseline and P5.2–P5.4 implementation records
 
-**Status:** P5.1 documentation contract (23 December 2026), extended in P5.2 (24 December 2026) by the implementation record in section 6 and in P5.3 (24 December 2026) by the implementation record in section 7. This page defines the component boundaries, dependency directions, ownership and handoff rules, and reproducible measurements for the approved P5 tree. It pairs with the inventory in [migration.md](migration.md). P5.1 created documentation only and authorized no source move, package scaffolding, cleanup or retention change. P5.2 separately implements the bounded items in section 6 without moving legacy `trainer/`, `model/`, `dataset/` or `scripts/` paths, changing cleanup/retention or starting P5.3. P5.3 separately implements the bounded shared training engine items in section 7 without moving legacy paths, changing cleanup/retention or starting P5.4. The approved unified tree remains the destination authority; internal module APIs and the extraction order remain proposals for per-change review.
+**Status:** P5.1 documentation contract (23 December 2026), extended in P5.2 (24 December 2026) by the implementation record in section 6, in P5.3 (24 December 2026) by the implementation record in section 7, and in P5.4 (24 December 2026) by the current test-organization record in section 8. This page defines the component boundaries, dependency directions, ownership and handoff rules, and reproducible measurements for the approved P5 tree. It pairs with the inventory in [migration.md](migration.md). P5.1 created documentation only and authorized no source move, package scaffolding, cleanup or retention change. P5.2 separately implements the bounded items in section 6 without moving legacy `trainer/`, `model/`, `dataset/` or `scripts/` paths, changing cleanup/retention or starting P5.3. P5.3 separately implements the bounded shared training engine items in section 7 without moving legacy paths, changing cleanup/retention or starting P5.4. P5.4 separately organizes the existing behavior tests under `tests/` in section 8 without changing production code, training behavior or evaluation, or starting P5.5. The approved unified tree remains the destination authority; internal module APIs and the extraction order remain proposals for per-change review.
 
 ## 1. Approved destination and phase boundaries
 
@@ -405,3 +405,56 @@ The eight-file final gate (imports, compatibility, resume parity, SFT base, prog
 ### Verification record and limits
 
 Item 1 froze deterministic CPU traces for pretraining and full SFT outside Git: 10 batches, accumulation 4, save/evaluation interval 3, distinct pretrain and assistant-masked SFT labels, capturing sample order, per-batch LR/loss, optimizer attempts and applied updates, cleared gradients, save and validation positions, ordered session events and final FP32 model/optimizer/scaler/RNG state, plus a comparator that detects perturbed scalars, tensors and ordering. Item 3 compared each stage against its frozen pre-refactor trace after extraction: both stages matched with zero differences across tensors (values, dtypes, shapes), optimizer and RNG state, positions, counts and event order. Focused import, compatibility, parity and save-schedule checks passed on the implementation commits. The final P5.3 gate runs the eight required suites separately once on the final committed candidate, runs the four targeted existing cases separately as specified, reuses the deterministic P5.2 tests for early pause (0,4), late pause (0,8), crash recovery and fresh-process parity, confirms saves at 4/8/10 for 10 batches with accumulation 4/interval 3, validation at those positions for a one-epoch plan, and resume saves at 500/750/1000/1250 from batch 250 with interval 250/accumulation 1, and checks no warm-start reapplication, premature certification or terminal rewrite. The evidence is synthetic CPU only; GPU and multi-rank behavior were not exercised. Exact run results stay in operator evidence, not Git.
+
+## 8. P5.4 test-organization record
+
+**Snapshot:** P5.3-R1 is completed at `006b8144c78a8db3f2da9484095d4b930f2401a2` (`fix(sessions): report deadline expiry after the final publication retry`), which added the two final-retry deadline regressions `test_pause_expiry_after_last_replace_retry` and `test_restart_expiry_after_last_replace_retry` and the session-manager fix; P5.4 starts from this commit. Its seven implementation commits are `c1fdbe00eb95a9507f05cc8502f1c78af6bb7ae3` (Item 1), `7f74fe6b6ddccb8899653cc9bcfb4ecf3b25c51d` (Item 2), `16718b7807a6fbb3325dc4502306de489fb840df` (Item 3), `9940fe0f5a1e5706cdeb6721530ff7ade6eaa811` (Item 4), `d33734d57a796385faf3c2943ca3fd14fb71e0b9` (Item 5), `da81a879df3972b6b52f8d79bbdb663b8f233aa8` (Item 6) and `b11a150fed967d08ff6de9da0f424b064b4d3380` (Item 7); Item 8 is this documentation change. P5.4 changes tracked files from 116 to 204: 88 added test/fixture modules and 12 modified original test/entrypoint files, plus these four documentation files. No production code, legacy runtime path, license, `.gitignore`, dataset, model, script, evaluation test or architecture test changed; sections 1–7 remain the historical P5.1–P5.3 records, including the 76-row map and E1 additions.
+
+### Current test locations and commands
+
+The 299 ordinary behavior cases from the 12 starting suites are collected once each in 24 public modules under `tests/`; the remaining modules under `tests/fixtures/` and private `_` mixins/helpers are not collected:
+
+- `tests/unit` (6 modules, 71 cases): `test_progress.py` (5), `test_session_control.py` (28), `test_schedules.py` (2), `test_validation_loss.py` (10), `test_resume_state.py` (2), `test_runtime_resolution.py` (24).
+- `tests/integration` (8 modules, 94 cases): `test_clients.py` (8), `test_managed_resume.py` (6), `test_managed_sessions.py` (27), `test_recovery.py` (6), `test_resume_parity.py` (15), `test_sft_base.py` (17), `test_sft_certification.py` (11), `test_validation.py` (4).
+- `tests/regression` (10 modules, 134 cases): `test_destination_binding.py` (11), `test_generation_selection.py` (9), `test_ownership.py` (18), `test_prompt_parity.py` (8), `test_publication.py` (4), `test_resume_integrity.py` (51 = 30 `HelperUnit` + 11 `PretrainIntegration` + 10 `Item3ResumeStateTests`), `test_runtime_entrypoints.py` (8), `test_sft_corpus.py` (11), `test_tokenizer_identity.py` (10), `test_warm_start.py` (4).
+
+All 12 original test paths remain runnable from the repository root with their original selection and exit behavior, including `dataset/test_sft_corpus.py`, the `trainer/test_p4_*.py` files, `trainer/test_p3_runtime.py`, `trainer/test_p1_protections.py`, `trainer/test_review_corrections.py`, `tests/integration/test_resume_parity.py` and `tests/integration/test_sft_base.py`, with `P4_ONLY`, `P1_ONLY`/`P1_FORCE_FAIL`/`P1_EVIDENCE` and `CORR_ONLY` still honored and legacy dotted selectors still resolving (including the two R1 methods, `PretrainIntegration.test_resume_plan_end_no_rewrite`, `PretrainIntegration.test_terminal_position_without_record_reports_incomplete`, `SftIntegration.test_official_completed_base_and_final` and `Item3ResumeStateTests.test_uninterrupted_matches_fresh_process_resume_with_randomness`). New focused entrypoints are the canonical modules, for example:
+
+```
+venv\Scripts\python.exe -B tests\unit\test_session_control.py
+venv\Scripts\python.exe -B tests\integration\test_managed_sessions.py
+venv\Scripts\python.exe -B tests\regression\test_ownership.py
+venv\Scripts\python.exe -B -m unittest -v tests.regression.test_resume_integrity.Item3ResumeStateTests
+```
+
+Shared fixtures under `tests/fixtures/` derive the checkout root from `__file__`. Fixtures requiring repository-relative containment create unique task-owned roots (for example `.corr_tmp_<module>_`, `.p4_recovery_tmp_` and `.p3_tmp_`); other fixtures use unique system-temp prefixes (`p4_control_`, `p4_sessions_`, `p1sft_root_`, `p1pt_root_`, `p1_evidence_`). Module and class fixtures snapshot the real `out/` and `checkpoints/` listings, clean up only their own roots and preserve module/class lifecycle; `tests/fixtures/synthetic_runs.py` and its rendezvous protocol are unchanged. P1 child probes use unique evidence directories, and the deliberate child failure remains outside normal discovery.
+
+### Verified counts, metrics and remaining large files
+
+Baseline and canonical collection agree: 299 unique ordinary `ClassName.test_method` identifiers (sorted LF-terminated UTF-8 SHA-256 `b2f1f7233c21309449c346464a2775a15ebf76ff8997fcb1dc8a1c706761c715`), 299 collected canonical cases, 0 missing, 0 duplicates and 0 unmapped canonical cases. Original unfiltered compatibility runners passed with exit 0: Item 1 11 + 5 = 16; Item 2 28 + 27 = 55; Item 3 8 + 14 = 22; Item 4 8 + 15 = 23; Item 5 32; Item 6 52 + 17 = 69; Item 7 82; total 299. The Item 6 P1 runner was re-run once after Item 7 extended its `tests/regression/test_resume_integrity.py` dependency: 52 passed, exit 0. The architecture suites ran separately once on the final code tree: `tests/architecture/test_imports.py` 16 and `tests/architecture/test_compatibility.py` 8, both exit 0; total 299 + 24 = 323 distinct top-level passes, zero unexpected skips and zero errors. Evidence is synthetic CPU only; no real training, model evaluation or E1 activity occurred. Two development attempts of Item 11 hit host scheduling slowdown against the unchanged 25-second subprocess timeout; the test body and limit were preserved and the full original runner passed 82/82 once; exact logs remain in operator evidence, not Git.
+
+| Revision | Python files | Non-test | Test | Non-test files over 400 lines | Test files over 500 lines |
+|---|---|---|---|---|---|
+| `479196a` (P5.3 end) | 87 | 62 | 25 | 20 | 16 |
+| `006b814` (P5.4 start, after P5.3-R1) | 87 | 62 | 25 | 20 | 16 |
+| `b11a150` (P5.4 implementation end) | 175 | 62 | 113 | 20 | 11 |
+
+P5.4 changes no non-test Python file, so the 20 non-test files over 400 lines listed in section 7 remain (`trainer/session_manager.py` is 2,216 lines after P5.3-R1's two-line fix). The 11 test files over 500 lines at `b11a150` are:
+
+| File | Lines | Reason |
+|---|---|---|
+| `tests/architecture/test_imports.py` | 1,643 | Unchanged; architecture test outside P5.4 scope. |
+| `tests/evaluation/test_e1_runtime.py` | 934 | Unchanged E1 evaluation suite; outside P5.4 scope. |
+| `tests/evaluation/test_e1_scoring.py` | 820 | Unchanged E1 evaluation suite; outside P5.4 scope. |
+| `tests/regression/_review_item5_mixin.py` | 732 | Private verbatim Item 5 review-correction bodies; one cohesive original item consumed by a thin public class. |
+| `tests/evaluation/test_e1_workflow_integration.py` | 694 | Unchanged E1 evaluation suite; outside P5.4 scope. |
+| `tests/regression/_review_item10_mixin.py` | 669 | Private verbatim Item 10 review-correction bodies; one cohesive original item consumed by a thin public class. |
+| `tests/regression/_review_item9_mixin.py` | 662 | Private verbatim Item 9 review-correction bodies; one cohesive original item consumed by a thin public class. |
+| `tests/regression/_review_item3_mixin.py` | 604 | Private verbatim Item 3 review-correction bodies; shares `test_resume_integrity.py` with P1 resume checks. |
+| `tests/evaluation/test_e1_packets.py` | 592 | Unchanged E1 evaluation suite; outside P5.4 scope. |
+| `tests/regression/_review_item8_mixin.py` | 539 | Private verbatim Item 8 review-correction bodies; one cohesive original item consumed by a thin public class. |
+| `tests/evaluation/test_e1_metrics.py` | 510 | Unchanged E1 evaluation suite; outside P5.4 scope. |
+
+All legacy source suites formerly over 500 lines now fall below that threshold; the five private review-correction mixins remain above 500 only because they retain the original case bodies verbatim by review item. The `session_manager.py` change belongs to P5.3-R1, not P5.4.
+
+All four documentation files — `docs/architecture.md`, `docs/architecture.ar.md`, `docs/migration.md` and `docs/migration.ar.md` — were checked together before this commit for matching section and table structure and identical paths, numbers, commands and anchors in both languages; resolved local links and language toggles; preserved P5.0/P5.1/P5.2/P5.3 snapshots, the 76-row map and E1 additions; absence of machine-specific paths, private evidence files, raw logs or copies of the external design; clean whitespace; and no self-referential commit hash. No source file, production module or test changed in this documentation item.
