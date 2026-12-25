@@ -32,6 +32,10 @@ from wameed.storage.locks import (
 )
 from wameed.runtime.checkpoints import schema as ck_schema
 from wameed.runtime.checkpoints import ownership as ck_ownership
+from wameed.runtime.checkpoints import writer as ck_writer
+from wameed.runtime.checkpoints import commit as ck_commit
+from wameed.runtime.checkpoints import retention as ck_retention
+from wameed.runtime.checkpoints import validation as ck_validation
 
 # ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
 def load_tokenizer_vocab_size(tokenizer_json):
@@ -389,50 +393,15 @@ tokenizer_identity = ck_schema.tokenizer_identity
 
 
 def _fsync_write_handle(fh):
-    flush_and_fsync(fh)
+    return ck_writer.fsync_write_handle(fh)
 
 
 def _atomic_copy(src, dst):
-    tmp = dst + '.tmp'
-    with open(src, 'rb') as fi, open(tmp, 'wb') as fo:
-        shutil.copyfileobj(fi, fo)
-        _fsync_write_handle(fo)
-    _replace_with_retry(tmp, dst)
-    return dst
+    return ck_writer.atomic_copy(src, dst, replace_fn=lambda tmp, path: _replace_with_retry(tmp, path))
 
 
 def _assert_pair_consistent(weight_file, resume_file):
-    """Require the FP16 export and FP32 resume to be one immutable generation:
-    expected dtypes (weight float16, resume model float32), matching keys and shapes,
-    finite values in BOTH representations and exact FP32->FP16 conversion equality.
-    An FP32 value whose FP16 export overflows to infinity is therefore rejected before
-    any pointer or record publication. رتبط تصدير FP16 بحالة نقطة الاستئناف."""
-    w = torch.load(weight_file, map_location='cpu', weights_only=True)
-    ck = torch.load(resume_file, map_location='cpu', weights_only=True)
-    if not isinstance(w, dict) or not isinstance(ck, dict):
-        raise ResumeError(10, '[SAVE] pair payload is not a dict / الحمولة ليست قاموسًا')
-    m = ck.get('model')
-    if not isinstance(m, dict):
-        raise ResumeError(10, '[SAVE] resume carries no model state / لا توجد حالة نموذج')
-    if set(w.keys()) != set(m.keys()):
-        raise ResumeError(10, '[SAVE] weight/resume key mismatch / اختلاف مفاتيح الحالة')
-    for k, v in m.items():
-        t = w[k]
-        if not torch.is_tensor(v) or not torch.is_tensor(t):
-            raise ResumeError(10, f'[SAVE] non-tensor entry on {k} / مدخل ليس موترًا')
-        if tuple(t.shape) != tuple(v.shape):
-            raise ResumeError(10, f'[SAVE] shape mismatch on {k} / اختلاف الأشكال')
-        if v.dtype != torch.float32:
-            raise ResumeError(10, f'[SAVE] resume model dtype on {k} is {v.dtype}, expected float32 / نوع موتر الاستئناف غير متوقع')
-        if t.dtype != torch.float16:
-            raise ResumeError(10, f'[SAVE] weight export dtype on {k} is {t.dtype}, expected float16 / نوع التصدير غير متوقع')
-        if not bool(torch.isfinite(v).all()):
-            raise ResumeError(10, f'[SAVE] non-finite checkpoint value in {k} / قيم غير منتهية')
-        if not bool(torch.isfinite(t).all()):
-            raise ResumeError(10, f'[SAVE] non-finite FP16 export value in {k} (possible overflow) / قيم تصدير غير منتهية')
-        if not torch.equal(t, v.to(torch.float16)):
-            raise ResumeError(10, f'[SAVE] FP16 export != resume model on {k} / عدم تطابق التحويل')
-    return True
+    return ck_validation.assert_pair_consistent(weight_file, resume_file)
 
 
 class VerifiedSelection:
@@ -571,15 +540,7 @@ resolve_resume_path = ck_schema.resolve_resume_path
 
 
 def atomic_torch_save(obj, path):
-    """temp-write + fsync-free atomic replace; a crash leaves only *.tmp, never a
-    half-written target. كتابة مؤقتة ثم نشر ذرّي."""
-    d = os.path.dirname(os.path.abspath(path))
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = path + '.tmp'
-    torch.save(obj, tmp)
-    _replace_with_retry(tmp, path)
-    return path
+    return ck_writer.atomic_torch_save(obj, path, replace_fn=lambda tmp, target: _replace_with_retry(tmp, target))
 
 
 build_run_meta = ck_schema.build_run_meta
@@ -587,27 +548,9 @@ build_run_meta = ck_schema.build_run_meta
 
 
 def save_resume(lm_config, weight, model, optimizer, scaler, epoch, step, run_meta, resume_dir, wandb=None):
-    """Atomic full-state resume save carrying a binding run_meta fingerprint (W02)."""
-    os.makedirs(resume_dir, exist_ok=True)
-    raw = model.module if isinstance(model, DistributedDataParallel) else model
-    raw = getattr(raw, '_orig_mod', raw)
-    data = {
-        'model': {k: v.detach().cpu() for k, v in raw.state_dict().items()},
-        'optimizer': optimizer.state_dict(),
-        'epoch': int(epoch),
-        'step': int(step),
-        'world_size': dist.get_world_size() if dist.is_initialized() else 1,
-        'scaler': scaler.state_dict() if scaler is not None else None,
-        'run_meta': run_meta,
-    }
-    wandb_id = None
-    if wandb:
-        run = getattr(wandb, 'get_run', lambda: None)()
-        wandb_id = getattr(run, 'id', None) if run else getattr(wandb, 'id', None)
-    data['wandb_id'] = wandb_id
-    path = resolve_resume_path(resume_dir, weight, lm_config.hidden_size, lm_config.use_moe)
-    atomic_torch_save(data, path)
-    return path
+    return ck_writer.save_resume(lm_config, weight, model, optimizer, scaler, epoch, step,
+                                 run_meta, resume_dir, wandb=wandb,
+                                 atomic_save=lambda obj, path: atomic_torch_save(obj, path))
 
 
 _is_int = ck_schema.is_int
@@ -1160,37 +1103,17 @@ _lock_guard_path = ck_schema.lock_guard_path
 
 
 def _replace_with_retry(tmp, path, attempts=50):
-    """os.replace with bounded retries for transient Windows sharing violations.
-
-    Windows can briefly deny renaming over a destination that is open for reading (for
-    example by an indexer or scanner). Retry only transient access/sharing errors on
-    Windows; other errors and persistent denial propagate unchanged.
-    """
-    def transient(exc):
-        return os.name == 'nt' and (
-            isinstance(exc, PermissionError)
-            or getattr(exc, 'winerror', None) in (5, 32, 33))
-
-    return replace_with_retry(
-        tmp, path, attempts=attempts, transient=transient, clock=time,
-        replace=lambda src, dst: os.replace(src, dst))
+    return ck_writer.replace_with_retry(tmp, path, attempts=attempts, clock=time)
 
 
 def write_atomic_text(path, text):
-    tmp = path + '.tmp'
-    d = os.path.dirname(os.path.abspath(path))
-    if d:
-        os.makedirs(d, exist_ok=True)
-    with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(text)
-        flush_and_fsync(f, strict=True)
-    _replace_with_retry(tmp, path)
-    return path
+    return ck_writer.write_atomic_text(path, text,
+                                       replace_fn=lambda tmp, target: _replace_with_retry(tmp, target))
 
 
 # ---- recoverable generation commit / resolve (R1-E) ----
 # Deterministic test hooks; the shipped trainers never set them.
-_COMMIT_HOOK = {'fail_after': None}          # raise after N durable generation writes
+_COMMIT_HOOK = ck_commit.COMMIT_HOOK
 _PUBLISH_HOOK = {'fail_before_record': False}
 
 
@@ -1255,7 +1178,8 @@ _read_owner = ck_ownership.read_owner
 
 
 def _write_owner(weight_path, session_id):
-    return ck_ownership.write_owner(weight_path, session_id, write_text=write_atomic_text)
+    return ck_ownership.write_owner(
+        weight_path, session_id, write_text=lambda path, text: write_atomic_text(path, text))
 
 
 _check_session_owner = ck_ownership.check_session_owner
@@ -1284,309 +1208,37 @@ check_destination_targets = ck_ownership.check_destination_targets
 
 def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None,
                        session_counters=None):
-    """Build the FP16 export and the FP32 resume payload from ONE state_dict snapshot, with
-    the optimizer update count, session id and a parameter trace that distinguishes
-    updated, genuinely inactive/stateless, tied and frozen parameters, so the two files are
-    one immutable generation.
-    يبني التصدير FP16 وحالة FP32 وأثر المعاملات من لقطة واحدة لتشكل جيلاً واحدًا."""
-    raw = model.module if isinstance(model, DistributedDataParallel) else model
-    raw = getattr(raw, '_orig_mod', raw)
-    sd = raw.state_dict()
-    weight_obj = {k: v.detach().half().cpu() for k, v in sd.items()}
-    opt_sd = optimizer.state_dict()
-    saved_ids = set()
-    for k in opt_sd.get('state', {}).keys():
-        if _is_int(k):
-            saved_ids.add(int(k))
-        elif isinstance(k, str) and k.isdigit():
-            saved_ids.add(int(k))
-    pidx = {}
-    nxt = 0
-    for g in optimizer.param_groups:
-        for p in g['params']:
-            if id(p) not in pidx:
-                pidx[id(p)] = nxt
-                nxt += 1
-    group_ids = set(pidx.values())
-    params = list(raw.named_parameters(remove_duplicate=False))
-    counts = {}
-    for _n, p in params:
-        counts[id(p)] = counts.get(id(p), 0) + 1
-    param_by_name = {n: p for n, p in params}
-    buf_names = {n for n, _b in raw.named_buffers(remove_duplicate=False)}
-    entries = {}
-    for k in sd.keys():
-        if k in param_by_name:
-            p = param_by_name[k]
-            oid = pidx.get(id(p))
-            entries[k] = {
-                'kind': 'parameter', 'optimizer_id': oid,
-                'requires_grad': bool(getattr(p, 'requires_grad', False)),
-                'tied': counts.get(id(p), 1) > 1,
-                'stateful': oid is not None and oid in saved_ids,
-            }
-        elif k in buf_names:
-            entries[k] = {'kind': 'buffer', 'optimizer_id': None,
-                          'requires_grad': False, 'tied': False, 'stateful': False}
-        else:
-            entries[k] = {'kind': 'buffer', 'optimizer_id': None,
-                          'requires_grad': False, 'tied': False, 'stateful': False}
-    param_trace = {
-        'schema': PARAMTRACE_SCHEMA,
-        'stateful_ids': sorted(saved_ids),
-        'stateless_ids': sorted(group_ids - saved_ids),
-        'entries': entries,
-    }
-    resume_data = {
-        'format': RESUME_FORMAT,
-        'model': {k: v.detach().float().cpu() for k, v in sd.items()},
-        'optimizer': opt_sd,
-        'param_trace': param_trace,
-        'epoch': int(epoch), 'step': int(step),
-        'world_size': dist.get_world_size() if dist.is_initialized() else 1,
-        'scaler': scaler.state_dict() if scaler is not None else None,
-        'run_meta': run_meta,
-        'rng_state': capture_rng_state(),
-    }
-    if isinstance(session_counters, dict):
-        # Durable session counters travel with the committed generation so a crash cannot
-        # leave abandoned optimizer attempts counted as applied after resume.
-        resume_data['session_counters'] = {
-            'optimizer_attempts': int(session_counters.get('optimizer_attempts') or 0),
-            'successful_updates': int(session_counters.get('successful_updates') or 0),
-        }
-    wandb_id = None
-    if wandb:
-        run = getattr(wandb, 'get_run', lambda: None)()
-        wandb_id = getattr(run, 'id', None) if run else getattr(wandb, 'id', None)
-    resume_data['wandb_id'] = wandb_id
-    return weight_obj, resume_data
+    return ck_writer.make_pair_payloads(
+        model, optimizer, scaler, epoch, step, run_meta, wandb=wandb,
+        session_counters=session_counters, capture_rng_state_fn=capture_rng_state)
 
 
 def _file_meta(path):
-    return {'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
+    return ck_writer.file_meta(path)
 
 
 def commit_generation(weight_path, resume_path, weight_obj, resume_data, artifacts_root=None,
                       allow_new_session=False, expected_prev_gid=None, expected_owner_session=None):
-    """Stage the (weight, resume) pair into a uniquely named generation and verify it, then
-    switch ONE reference atomically. That single reference write is the commit point for
-    both ownership and the committed generation: an interruption before it leaves the
-    previous owner/generation authoritative, and ownership never changes through a
-    separate marker file. Pre-lock checks are read-only; ownership, expected prior
-    generation, monotonic position and replacement decisions are re-evaluated under the
-    writer lock before any mutation. The save path never deletes unowned files.
-    نشر جيل موثّق ثم تبديل مرجع واحد ذرّي يضم المالك والجيل معًا."""
-    assert_within_sandbox(weight_path)
-    assert_within_sandbox(resume_path)
-    root = os.path.abspath(artifacts_root or os.path.dirname(os.path.abspath(weight_path)))
-    run_meta = resume_data.get('run_meta') if isinstance(resume_data, dict) else None
-    session_id = run_meta.get('session_id') if isinstance(run_meta, dict) else None
-    if not isinstance(session_id, str) or not session_id.strip():
-        raise ResumeError(10, '[SAVE] generation commit requires a nonempty session owner in run_meta / لا يمكن نشر جيل بلا مالك جلسة')
-    if not isinstance(resume_data, dict) or not _is_int(resume_data.get('epoch')) \
-            or not _is_int(resume_data.get('step')) \
-            or resume_data['epoch'] < 0 or resume_data['step'] < 0:
-        raise ResumeError(10, '[SAVE] generation commit requires typed epoch/step counters / موضع الجيل غير صالح')
-    # Read-only pre-check so an obvious foreign writer or cross-target destination is
-    # refused promptly without touching any file; the authoritative decision is made
-    # under BOTH destination locks below.
-    _check_session_owner(weight_path, session_id, allow_new_session=allow_new_session)
-    check_destination_targets(weight_path, resume_path)
-    locks = _acquire_dest_locks(weight_path, resume_path)
-    try:
-        check_destination_targets(weight_path, resume_path)
-        state, prev_ref = _load_ref_readonly(weight_path)
-        if state == 'invalid':
-            raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
-        legacy_owner = _read_owner_legacy_only(weight_path)
-        if legacy_owner is not None and legacy_owner.get('schema') != OWNER_SCHEMA:
-            raise ResumeError(10, f'[SAVE] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
-        prev_gid = prev_ref.get('gid') if isinstance(prev_ref, dict) else None
-        prev_owner = None
-        prev_pos = None
-        replaced = []
-        owned = []
-        if isinstance(prev_ref, dict) and prev_ref.get('schema') == GENREF_SCHEMA:
-            prev_owner = prev_ref.get('owner_session')
-            pos = prev_ref.get('position')
-            if isinstance(pos, dict) and _is_int(pos.get('epoch')) and _is_int(pos.get('step')):
-                prev_pos = (int(pos['epoch']), int(pos['step']))
-            if isinstance(prev_ref.get('replaced_sessions'), list):
-                replaced = [s for s in prev_ref['replaced_sessions'] if isinstance(s, str)]
-            if isinstance(prev_ref.get('owned_gids'), list):
-                owned = [g for g in prev_ref['owned_gids'] if isinstance(g, str) and g]
-        elif isinstance(legacy_owner, dict) and legacy_owner.get('schema') == OWNER_SCHEMA:
-            prev_owner = legacy_owner.get('session_id')
-        if prev_owner is None and isinstance(legacy_owner, dict) and legacy_owner.get('schema') == OWNER_SCHEMA:
-            prev_owner = legacy_owner.get('session_id')
-
-        if prev_owner is not None and session_id is None:
-            raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {prev_owner!r}; a writer without a session cannot replace it / هدف الكتابة يملكه جلسة أخرى')
-        replacement = False
-        if prev_owner is not None and session_id is not None and prev_owner != session_id:
-            if not allow_new_session:
-                raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {prev_owner!r}, not {session_id!r}; refusing an interleaved write / هدف الكتابة يملكه جلسة أخرى')
-            if session_id in replaced:
-                raise ResumeError(10, f'[SAVE] session {session_id!r} previously owned this target and cannot reclaim it by alternating overwrites / جلسة سابقة لا تستعيد الهدف بتبادل الكتابة')
-            if expected_prev_gid is not None and expected_prev_gid != prev_gid:
-                raise ResumeError(10, f'[SAVE] stale writer: expected prior generation {expected_prev_gid!r} but committed generation is {prev_gid!r} / كاتب متأخر')
-            if expected_owner_session is not None and expected_owner_session != prev_owner:
-                raise ResumeError(10, f'[SAVE] stale writer: expected owner {expected_owner_session!r} but current owner is {prev_owner!r} / كاتب متأخر')
-            replacement = True
-        else:
-            if expected_prev_gid is not None and expected_prev_gid != prev_gid:
-                raise ResumeError(10, f'[SAVE] stale writer: expected prior generation {expected_prev_gid!r} but committed generation is {prev_gid!r} / كاتب متأخر')
-            if expected_owner_session is not None and prev_owner is not None and expected_owner_session != prev_owner:
-                raise ResumeError(10, f'[SAVE] stale writer: expected owner {expected_owner_session!r} but current owner is {prev_owner!r} / كاتب متأخر')
-            if prev_owner is not None and prev_owner == session_id and prev_pos is not None \
-                    and isinstance(resume_data, dict) \
-                    and _is_int(resume_data.get('epoch')) and _is_int(resume_data.get('step')):
-                new_pos = (int(resume_data['epoch']), int(resume_data['step']))
-                if new_pos < prev_pos:
-                    raise ResumeError(10, f'[SAVE] session {session_id!r} cannot roll the committed position back from {prev_pos} to {new_pos} / تراجع عن موضع الجيل المنشور')
-
-        gid = uuid.uuid4().hex[:12]
-        gw = f'{os.path.splitext(weight_path)[0]}.gen.{gid}.pth'
-        gr = f'{os.path.splitext(resume_path)[0]}.gen.{gid}.pth'
-        save_data = resume_data
-        if isinstance(resume_data, dict):
-            save_data = dict(resume_data)
-            rdir = os.path.dirname(os.path.abspath(resume_path))
-            save_data['_wameed_binding'] = {
-                'schema': PAYLOADBIND_SCHEMA,
-                'gid': gid,
-                'session_id': session_id,
-                'weight_target': os.path.relpath(os.path.abspath(weight_path), rdir),
-                'resume_target': os.path.relpath(os.path.abspath(resume_path), rdir),
-                'epoch': int(resume_data['epoch']) if _is_int(resume_data.get('epoch')) else None,
-                'step': int(resume_data['step']) if _is_int(resume_data.get('step')) else None,
-            }
-        atomic_torch_save(weight_obj, gw)
-        if _COMMIT_HOOK['fail_after'] == 1:
-            raise RuntimeError('[TEST] injected failure after the first file replacement')
-        atomic_torch_save(save_data, gr)
-        if _COMMIT_HOOK['fail_after'] == 2:
-            raise RuntimeError('[TEST] injected failure before the reference switch')
-        try:
-            _assert_pair_consistent(gw, gr)
-        except Exception:
-            for _p in (gw, gr):
-                try:
-                    if os.path.exists(_p):
-                        os.remove(_p)
-                except OSError:
-                    pass
-            raise
-        wmeta = _file_meta(gw)
-        rmeta = _file_meta(gr)
-        ref_path = _ref_path(weight_path)
-        base = os.path.dirname(os.path.abspath(ref_path))
-        new_replaced = list(replaced)
-        if replacement and prev_owner and prev_owner not in new_replaced:
-            new_replaced.append(prev_owner)
-        if replacement:
-            new_owned = [gid]
-        else:
-            new_owned = list(owned)
-            if gid not in new_owned:
-                new_owned.append(gid)
-        pos_dict = {'epoch': int(resume_data['epoch']), 'step': int(resume_data['step'])}
-        ref = {
-            'schema': GENREF_SCHEMA, 'gid': gid, 'artifacts_root': root,
-            'weight': {'relpath': os.path.relpath(os.path.abspath(gw), root),
-                       'sha256': wmeta['sha256'], 'bytes': wmeta['bytes']},
-            'resume': {'relpath': os.path.relpath(os.path.abspath(gr), root),
-                       'sha256': rmeta['sha256'], 'bytes': rmeta['bytes']},
-            'target': {
-                'weight': os.path.relpath(os.path.abspath(weight_path), base),
-                'resume': os.path.relpath(os.path.abspath(resume_path), base),
-            },
-            'owner_session': session_id,
-            'position': pos_dict,
-            'replaced_sessions': new_replaced,
-            'owned_gids': new_owned,
-        }
-        bstate, bnow = _load_binding_readonly(resume_path)
-        if bstate == 'invalid':
-            raise ResumeError(10, f'[SAVE] destination binding is unreadable: {_binding_path(resume_path)} / ربط الوجهة تالف')
-        if bstate == 'ok':
-            if not _binding_matches_target(bnow, weight_path, resume_path):
-                raise ResumeError(10, f'[SAVE] resume destination {resume_path} is bound to a different output target / وجهة الاستئناف مرتبطة بهدف آخر')
-        else:
-            write_atomic_text(_binding_path(resume_path), json.dumps(
-                _binding_target_payload(weight_path, resume_path), ensure_ascii=False, indent=2))
-        write_atomic_text(ref_path, json.dumps(ref, ensure_ascii=False, indent=2))
-        if _COMMIT_HOOK['fail_after'] == 3:
-            raise RuntimeError('[TEST] injected failure after publication of the reference')
-        _atomic_copy(gw, weight_path)
-        _atomic_copy(gr, resume_path)
-        _prune_generations(weight_path, resume_path, keep_gid=gid,
-                           keep_gids=(prev_gid,) if prev_gid else (), owned_gids=new_owned)
-        return gid, ref
-    finally:
-        for _lp in reversed(locks):
-            _release_lock(_lp)
+    writer = ck_writer.CheckpointWriter(
+        write_text=lambda path, text: write_atomic_text(path, text),
+        atomic_save=lambda obj, path: atomic_torch_save(obj, path),
+        atomic_copy_fn=lambda src, dst: _atomic_copy(src, dst),
+        file_meta_fn=lambda path: _file_meta(path),
+        assert_pair_fn=lambda weight_file, resume_file: _assert_pair_consistent(weight_file, resume_file))
+    return ck_commit.commit_generation(
+        weight_path, resume_path, weight_obj, resume_data, artifacts_root=artifacts_root,
+        allow_new_session=allow_new_session, expected_prev_gid=expected_prev_gid,
+        expected_owner_session=expected_owner_session, writer=writer,
+        acquire_dest_locks_fn=lambda weight_path_arg, resume_path_arg: _acquire_dest_locks(
+            weight_path_arg, resume_path_arg),
+        release_lock_fn=lambda lock_path: _release_lock(lock_path),
+        prune_generations_fn=lambda *args, **kwargs: _prune_generations(*args, **kwargs),
+        commit_hook=_COMMIT_HOOK)
 
 
 def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=(), owned_gids=None):
-    """Remove ONLY stale staged generation files that this target positively owns:
-    a gid is deletable only when it is listed in the committed reference's owned_gids
-    list for THIS target pair. Filename shape alone never establishes ownership, so
-    unowned/foreign files, sentinels, other targets (including overlapping prefixes),
-    the current generation, the preceding recoverable pair and any generation referenced
-    by a completion record are preserved. When ownership is uncertain files are retained.
-    يحذف أجيال الهدف نفسه المؤكدة الملكية فقط بعد النشر الحالي."""
-    if owned_gids is None:
-        owned_gids = []
-    owned_set = {g for g in owned_gids if isinstance(g, str) and g}
-    if keep_gid not in owned_set:
-        return  # ownership of the current generation is uncertain: delete nothing
-    targets = []
-    for p in (weight_path, resume_path):
-        ap = os.path.abspath(p)
-        d = os.path.dirname(ap)
-        stem = os.path.basename(os.path.splitext(ap)[0])
-        targets.append((d, stem))
-    protected_gids = {keep_gid}
-    for g in keep_gids:
-        if g:
-            protected_gids.add(g)
-    protected_names = set()
-    rec_p = _record_path(weight_path)
-    if os.path.exists(rec_p):
-        try:
-            with open(rec_p, encoding='utf-8') as fh:
-                rec = json.loads(fh.read())
-            files = rec.get('files', {}) if isinstance(rec, dict) else {}
-            for ent in files.values():
-                if isinstance(ent, dict):
-                    for key in ('path', 'relpath'):
-                        v = ent.get(key)
-                        if v:
-                            protected_names.add(os.path.basename(v))
-        except Exception:
-            pass
-    for d, stem in targets:
-        prefix = stem + '.gen.'
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for n in names:
-            if not (n.startswith(prefix) and n.endswith('.pth')):
-                continue
-            if n in protected_names:
-                continue
-            gid = n[len(prefix):-4]
-            if gid not in owned_set:
-                continue  # ownership not proven for this target: retain
-            if gid in protected_gids:
-                continue
-            try:
-                os.remove(os.path.join(d, n))
-            except OSError:
-                pass
+    return ck_retention.prune_generations(
+        weight_path, resume_path, keep_gid, keep_gids=keep_gids, owned_gids=owned_gids)
 
 
 
