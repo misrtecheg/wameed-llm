@@ -513,28 +513,53 @@ class SharedAtomicMechanicTests(unittest.TestCase):
             self.assertEqual(fh.read(), b'{"keep": true}')
 
         # read_json retry/fallback keeps Windows-only transient rule and clock seam.
+        # Both policies are exercised through the session module's isolated os reference
+        # (simulated policy coverage, not a claim about the native host platform).
         valid = os.path.join(self.tmp, 'valid.json')
         with open(valid, 'w', encoding='utf-8') as fh:
             fh.write('{"ok": true, "msg": "مرحبا"}')
+        invalid = os.path.join(self.tmp, 'invalid.json')
+        with open(invalid, 'w', encoding='utf-8') as fh:
+            fh.write('{not-json')
+        missing = os.path.join(self.tmp, 'missing.json')
         real_open = open
-        clock = _RecordingClock()
-        opens = []
 
-        def flaky_open(file, *args, **kwargs):
-            if os.path.abspath(str(file)) == os.path.abspath(valid):
-                opens.append(str(file))
-                if len(opens) <= 2:
-                    raise _SharingError(5)
-            return real_open(file, *args, **kwargs)
+        class _OsName:
+            def __init__(self, name):
+                self.name = name
 
-        with mock.patch.object(sm, 'time', clock), \
-                mock.patch('builtins.open', flaky_open):
-            self.assertEqual(sm.read_json(valid, {'fallback': True}),
-                             {'ok': True, 'msg': 'مرحبا'})
-        self.assertEqual(len(opens), 3)
-        self.assertEqual(clock.sleeps, [0.005, 0.01])
-        self.assertEqual(sm.read_json(os.path.join(self.tmp, 'missing.json'),
-                                      {'fallback': True}), {'fallback': True})
+        def run_policy(name):
+            clock = _RecordingClock()
+            opens = []
+
+            def flaky_open(file, *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(valid):
+                    opens.append(str(file))
+                    if len(opens) <= 2:
+                        raise _SharingError(5)
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch.object(sm, 'os', _OsName(name)), \
+                    mock.patch.object(sm, 'time', clock), \
+                    mock.patch('builtins.open', flaky_open):
+                valid_result = sm.read_json(valid, {'fallback': True})
+                invalid_result = sm.read_json(invalid, {'fallback': True})
+                missing_result = sm.read_json(missing, {'fallback': True})
+            return valid_result, invalid_result, missing_result, opens, clock
+
+        result = run_policy('nt')
+        self.assertEqual(result[0], {'ok': True, 'msg': 'مرحبا'})
+        self.assertEqual(result[1], {'fallback': True})
+        self.assertEqual(result[2], {'fallback': True})
+        self.assertEqual(len(result[3]), 3)
+        self.assertEqual(result[4].sleeps, [0.005, 0.01])
+
+        result = run_policy('posix')
+        self.assertEqual(result[0], {'fallback': True})
+        self.assertEqual(result[1], {'fallback': True})
+        self.assertEqual(result[2], {'fallback': True})
+        self.assertEqual(len(result[3]), 1)
+        self.assertEqual(result[4].sleeps, [])
 
 
 class SharedIntegrityTests(unittest.TestCase):
