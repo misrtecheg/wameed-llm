@@ -10,6 +10,7 @@ Checkpoint locks use token ownership instead: a durable ``.wlock`` JSON file rec
 pid + token, and a held-token registry authorizes release only in the acquiring
 process. Both primitives stay standard-library only and perform no import-time I/O.
 """
+import errno
 import json
 import os
 import threading
@@ -218,9 +219,16 @@ def pid_is_alive(pid):
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
             h = k32.OpenProcess(0x00100000 | 0x1000, False, int(pid))
             if not h:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> exists
+                # ERROR_INVALID_PARAMETER is the reliable "no such process" result;
+                # access denied and all other outcomes are treated as alive/unknown.
+                return ctypes.get_last_error() != 87
             try:
-                return k32.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT -> alive
+                result = k32.WaitForSingleObject(h, 0)
+                if result == 0x102:  # WAIT_TIMEOUT -> still active
+                    return True
+                if result == 0x0:  # WAIT_OBJECT_0 -> process has exited
+                    return False
+                return True  # WAIT_FAILED or any indeterminate result
             finally:
                 k32.CloseHandle(h)
         except Exception:
@@ -252,19 +260,32 @@ def read_lock_file(lp):
 
 
 def lock_is_stale(lp, clock=time, pid_check=None):
-    """A lock is stale ONLY when its recorded owner process is gone (or the file is an
-    empty creation-race leftover). File age never steals a live owner's lock."""
+    """A lock is stale ONLY when its recorded owner process is gone (or the file is a
+    truly zero-byte creation-race leftover older than the grace interval). Nonempty
+    unreadable, malformed, incomplete or ambiguous records are preserved; file age
+    never steals a live owner's lock."""
     obj, raw = read_lock_file(lp)
-    if obj is None:
+    if raw is None:
         return False
-    if not obj:
+    if raw == b'':
         try:
             return (clock.time() - os.path.getmtime(lp)) > 2.0
         except OSError:
             return False
+    if not isinstance(obj, dict):
+        return False
     pid = obj.get('pid')
+    token = obj.get('token')
+    if not _is_int(pid) or pid <= 0:
+        return False
+    if not isinstance(token, str) or not token:
+        return False
     check = pid_check or pid_is_alive
-    if not _is_int(pid) or check(pid):
+    try:
+        alive = check(pid)
+    except Exception:
+        return False
+    if alive is not False:
         return False
     try:
         with open(lp, 'rb') as f:
@@ -274,11 +295,26 @@ def lock_is_stale(lp, clock=time, pid_check=None):
 
 
 def write_lock_owner(lp, token):
+    payload = json.dumps({'pid': os.getpid(), 'token': token}).encode('utf-8')
     fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    written = 0
     try:
-        os.write(fd, json.dumps({'pid': os.getpid(), 'token': token}).encode('utf-8'))
-    finally:
-        os.close(fd)
+        while written < len(payload):
+            count = os.write(fd, payload[written:])
+            if not isinstance(count, int) or count <= 0:
+                raise OSError(errno.EIO, 'incomplete checkpoint lock owner write')
+            written += count
+    except BaseException:
+        try:
+            os.close(fd)
+        except BaseException:
+            pass
+        try:
+            os.remove(lp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
     HELD_TOKEN_LOCKS[lp] = token
     HELD_TOKEN_PIDS[lp] = os.getpid()
 

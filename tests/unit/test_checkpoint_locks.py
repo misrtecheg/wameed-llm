@@ -1,4 +1,5 @@
 """Focused standard-library tests for P5.5-R1 checkpoint lock fixes."""
+import contextlib
 import json
 import os
 import queue
@@ -561,6 +562,224 @@ class CheckpointReleaseOwnershipTests(unittest.TestCase):
             self.assertEqual(owner.wait(), 0)
         finally:
             owner.close()
+
+
+class _OwnerWriteFailure(Exception):
+    pass
+
+
+class LockRecordIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55r1_records_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _cleanup_registry(self, lp):
+        storage_locks.HELD_TOKEN_LOCKS.pop(lp, None)
+        storage_locks.HELD_TOKEN_PIDS.pop(lp, None)
+
+    @contextlib.contextmanager
+    def _owner_write_faults(self, lp, actions, failure=None):
+        real_open = storage_locks.os.open
+        real_write = storage_locks.os.write
+        real_close = storage_locks.os.close
+        target = os.path.abspath(lp)
+        state = {'actions': list(actions), 'fds': [], 'closed': []}
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if (os.path.abspath(str(path)) == target
+                    and flags & os.O_CREAT and flags & os.O_EXCL):
+                state['fds'].append(fd)
+            return fd
+
+        def controlled_write(fd, data):
+            if fd in state['fds'] and state['actions']:
+                action = state['actions'].pop(0)
+                if action == 'zero':
+                    return 0
+                if action == 'raise':
+                    real_write(fd, bytes(data)[:5])
+                    raise failure
+                return real_write(fd, bytes(data)[:int(action)])
+            return real_write(fd, data)
+
+        def tracking_close(fd):
+            real_close(fd)
+            state['closed'].append(fd)
+
+        with mock.patch.object(storage_locks.os, 'open', side_effect=tracking_open), \
+                mock.patch.object(storage_locks.os, 'write', side_effect=controlled_write), \
+                mock.patch.object(storage_locks.os, 'close', side_effect=tracking_close):
+            yield state
+
+    def _record(self, name, raw, age=30.0):
+        lp = os.path.join(self.tmp, name)
+        with open(lp, 'wb') as fh:
+            fh.write(raw)
+        old = time.time() - age
+        os.utime(lp, (old, old))
+        return lp
+
+    def _dead_pid(self):
+        result = subprocess.run(
+            [PY, '-B', '-c', 'import os; print(os.getpid())'], cwd=ROOT,
+            env=_clean_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace', timeout=60.0)
+        self.assertEqual(result.returncode, 0)
+        return int(result.stdout.strip())
+
+    def test_write_lock_owner_loop_completes_short_writes_then_releases(self):
+        lp = os.path.join(self.tmp, 'short.wlock')
+        self.addCleanup(self._cleanup_registry, lp)
+        token = 'a' * 32
+        expected = json.dumps({'pid': os.getpid(), 'token': token}).encode('utf-8')
+        with self._owner_write_faults(lp, [1, 3]) as state:
+            storage_locks.write_lock_owner(lp, token)
+        self.assertTrue(state['actions'] == [])
+        self.assertEqual(len(state['fds']), 1)
+        self.assertIn(state['fds'][0], state['closed'])
+        self.assertEqual(_read_bytes(lp), expected)
+        self.assertEqual(storage_locks.HELD_TOKEN_LOCKS.get(lp), token)
+        self.assertEqual(storage_locks.HELD_TOKEN_PIDS.get(lp), os.getpid())
+        self.assertTrue(storage_locks.release_checkpoint_lock(lp, token=token))
+        self.assertFalse(os.path.exists(lp))
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+
+    def test_write_lock_owner_zero_progress_fails_and_cleans_marker(self):
+        lp = os.path.join(self.tmp, 'zero_progress.wlock')
+        self.addCleanup(self._cleanup_registry, lp)
+        token = 'b' * 32
+        with self._owner_write_faults(lp, ['zero']) as state:
+            with self.assertRaises(OSError):
+                storage_locks.write_lock_owner(lp, token)
+        self.assertEqual(len(state['fds']), 1)
+        self.assertIn(state['fds'][0], state['closed'])
+        self.assertFalse(os.path.exists(lp))
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+
+    def test_write_lock_owner_failure_after_prefix_preserves_error_and_cleans(self):
+        lp = os.path.join(self.tmp, 'prefix_failure.wlock')
+        self.addCleanup(self._cleanup_registry, lp)
+        token = 'c' * 32
+        failure = _OwnerWriteFailure('owner write failed after prefix')
+        with self._owner_write_faults(lp, ['raise'], failure) as state:
+            with self.assertRaises(_OwnerWriteFailure) as cm:
+                storage_locks.write_lock_owner(lp, token)
+        self.assertIs(cm.exception, failure)
+        self.assertEqual(len(state['fds']), 1)
+        self.assertIn(state['fds'][0], state['closed'])
+        self.assertFalse(os.path.exists(lp))
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+
+    def test_write_lock_owner_preserves_preexisting_foreign_bytes(self):
+        lp = os.path.join(self.tmp, 'foreign.wlock')
+        self.addCleanup(self._cleanup_registry, lp)
+        before = b'{"pid": 123, "token": "foreign-bytes"}'
+        with open(lp, 'wb') as fh:
+            fh.write(before)
+        with self.assertRaises(FileExistsError):
+            storage_locks.write_lock_owner(lp, 'd' * 32)
+        self.assertEqual(_read_bytes(lp), before)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+
+    def test_nonempty_empty_json_and_malformed_records_are_preserved(self):
+        records = {
+            'empty_json_object': b'{}',
+            'malformed': b'{',
+            'incomplete': b'{"pid": 123',
+            'non_object': b'[]',
+        }
+        for name, raw in records.items():
+            with self.subTest(record=name):
+                lp = self._record(name + '.wlock', raw)
+                self.assertFalse(storage_locks.lock_is_stale(
+                    lp, pid_check=lambda pid: False))
+                self.assertEqual(_read_bytes(lp), raw)
+        unreadable = self._record(
+            'unreadable.wlock', b'{"pid": 999999, "token": "tok"}')
+        with mock.patch('builtins.open',
+                        side_effect=PermissionError('simulated unreadable lock')):
+            self.assertFalse(storage_locks.lock_is_stale(
+                unreadable, pid_check=lambda pid: False))
+        self.assertTrue(os.path.exists(unreadable))
+
+    def test_invalid_pid_and_missing_token_records_are_preserved(self):
+        records = {
+            'pid_zero': b'{"pid": 0, "token": "tok"}',
+            'pid_negative': b'{"pid": -7, "token": "tok"}',
+            'pid_bool': b'{"pid": true, "token": "tok"}',
+            'pid_string': b'{"pid": "123", "token": "tok"}',
+            'pid_missing': b'{"token": "tok"}',
+            'token_missing': b'{"pid": 999999}',
+            'token_empty': b'{"pid": 999999, "token": ""}',
+            'token_nonstring': b'{"pid": 999999, "token": 123}',
+        }
+        for name, raw in records.items():
+            with self.subTest(record=name):
+                lp = self._record(name + '.wlock', raw)
+                self.assertFalse(storage_locks.lock_is_stale(
+                    lp, pid_check=lambda pid: False))
+                self.assertEqual(_read_bytes(lp), raw)
+
+    def test_valid_dead_owner_record_is_recovered(self):
+        dead_pid = self._dead_pid()
+        raw = json.dumps({'pid': dead_pid, 'token': 'e' * 32}).encode('utf-8')
+        lp = self._record('dead_owner.wlock', raw)
+        self.addCleanup(self._cleanup_registry, lp)
+        self.assertTrue(storage_locks.lock_is_stale(lp))
+        self.assertEqual(_read_bytes(lp), raw)
+        token = storage_locks.acquire_checkpoint_lock(
+            lp, 2.0, lambda p: storage_locks.lock_is_stale(p))
+        self.assertIsNotNone(token)
+        owner = json.loads(_read_bytes(lp).decode('utf-8'))
+        self.assertEqual(owner, {'pid': os.getpid(), 'token': token})
+        self.assertTrue(storage_locks.release_checkpoint_lock(lp, token=token))
+        self.assertFalse(os.path.exists(lp))
+
+    def test_live_owner_of_any_age_is_preserved(self):
+        raw = json.dumps({'pid': os.getpid(), 'token': 'f' * 32}).encode('utf-8')
+        lp = self._record('live_owner.wlock', raw, age=301.0)
+        self.addCleanup(self._cleanup_registry, lp)
+        self.assertFalse(storage_locks.lock_is_stale(lp))
+        token = storage_locks.acquire_checkpoint_lock(
+            lp, 0.05, lambda p: storage_locks.lock_is_stale(p))
+        self.assertTrue(token is None)
+        self.assertEqual(_read_bytes(lp), raw)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+
+    def test_unknown_liveness_is_preserved(self):
+        raw = json.dumps({'pid': 999999, 'token': 'g' * 32}).encode('utf-8')
+        lp = self._record('unknown_owner.wlock', raw)
+        before = _read_bytes(lp)
+
+        def raising_probe(pid):
+            raise OSError('process probe indeterminate')
+
+        checks = {
+            'raising': raising_probe,
+            'none': lambda pid: None,
+            'truthy': lambda pid: True,
+        }
+        for name, probe in checks.items():
+            with self.subTest(probe=name):
+                self.assertFalse(storage_locks.lock_is_stale(lp, pid_check=probe))
+                self.assertEqual(_read_bytes(lp), before)
+
+    def test_pid_probe_is_safe_and_never_uses_os_kill_on_windows(self):
+        self.assertTrue(storage_locks.pid_is_alive(os.getpid()))
+        dead_pid = self._dead_pid()
+        if os.name == 'nt':
+            with mock.patch.object(
+                    storage_locks.os, 'kill',
+                    side_effect=AssertionError('os.kill must not probe Windows pids')):
+                self.assertFalse(storage_locks.pid_is_alive(dead_pid))
+        else:
+            self.assertFalse(storage_locks.pid_is_alive(dead_pid))
 
 
 if __name__ == '__main__':
