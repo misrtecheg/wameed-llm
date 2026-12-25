@@ -7,7 +7,6 @@ __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import ast
 import io
-import json
 import operator
 import random
 import re
@@ -25,6 +24,7 @@ from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassific
 from model.model_wameed import WameedForCausalLM
 from wameed.storage.atomic import flush_and_fsync, replace_with_retry
 from wameed.storage.integrity import sha256_file
+from wameed.tokenization.identity import load_tokenizer_vocab_size
 from wameed.storage.locks import (
     HELD_TOKEN_LOCKS, HELD_TOKEN_PIDS, acquire_checkpoint_lock,
     checkpoint_lock_guard_path, lock_is_stale, pid_is_alive, read_lock_file,
@@ -43,25 +43,6 @@ from wameed.runtime.checkpoints import resume as ck_resume
 from wameed.runtime.checkpoints import completion as ck_completion
 from wameed.runtime.checkpoints import legacy as ck_legacy
 from wameed.runtime.loading import model_loader as ld_model_loader
-
-# ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
-def load_tokenizer_vocab_size(tokenizer_json):
-    """Read the vocabulary size from a ``tokenizers`` JSON file.
-
-    The embedding table used to be built at a fixed size whatever the tokenizer
-    contained, so weights and tokenizer disagreed and loading a checkpoint
-    failed. The size is now read from the vocabulary file itself.
-    كان حجم مصفوفة التضمين ثابتا مهما كان المجزّئ، فتختلف الأوزان عنه ويفشل
-    التحميل؛ الآن يُقرأ الحجم من ملف القاموس نفسه.
-    """
-    with open(tokenizer_json, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    ids = list(data.get('model', {}).get('vocab', {}).values())
-    ids += [t['id'] for t in data.get('added_tokens', []) if t.get('id') is not None]
-    if not ids:
-        raise ValueError(f'No vocabulary found in {tokenizer_json} / لا يوجد قاموس في {tokenizer_json}')
-    return max(ids) + 1
-
 
 # ======== Model parameter count / عدد معاملات النموذج ========
 def get_model_params(model, config):
