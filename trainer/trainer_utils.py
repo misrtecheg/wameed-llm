@@ -30,6 +30,8 @@ from wameed.storage.locks import (
     checkpoint_lock_guard_path, lock_is_stale, pid_is_alive, read_lock_file,
     release_checkpoint_lock, try_acquire_under_guard, write_lock_owner,
 )
+from wameed.runtime.checkpoints import schema as ck_schema
+from wameed.runtime.checkpoints import ownership as ck_ownership
 
 # ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
 def load_tokenizer_vocab_size(tokenizer_json):
@@ -369,132 +371,21 @@ def rep_penalty(text, n=3, cap=0.5):
 # إضافات حماية تُستخدم في المدرّبين المحميين فقط، ولم يتغيّر سلوك البقية.
 # =====================================================================
 
-class ResumeError(Exception):
-    """Typed, redirect-safe resume/final-output error with a distinct exit code.
-    خطأ استئناف نوعي برمز خروج مميز قابل للعرض عند إعادة التوجيه."""
-    def __init__(self, code, msg):
-        super().__init__(msg)
-        self.code = int(code)
-        self.msg = str(msg)
-
-
-def ensure_utf8_console():
-    """Force UTF-8 on stdout/stderr so non-ASCII refusal text survives Windows
-    redirection instead of crashing print() under cp1252/cp437.
-    يُجبر الترميز UTF-8 لتظهر رسالة الرفض عند إعادة التوجيه على Windows."""
-    for _name in ('stdout', 'stderr'):
-        _s = getattr(sys, _name, None)
-        try:
-            if _s is not None and hasattr(_s, 'reconfigure'):
-                _s.reconfigure(encoding='utf-8', errors='replace')
-        except Exception:
-            pass
+ResumeError = ck_schema.ResumeError
+ensure_utf8_console = ck_schema.ensure_utf8_console
 
 
 # ---- P1-R1: completion-record schema, session, tokenizer identity, pair check ----
-RECORD_SCHEMA = 'wameed.final.v1'
-GENREF_SCHEMA = 'wameed.genref.v2'
-GENREF_LEGACY_SCHEMA = 'wameed.genref.v1'
-RESUME_FORMAT = 'wameed.resume.v2'
-PARAMTRACE_SCHEMA = 'wameed.paramtrace.v1'
-SPECIAL_TOKEN_ATTRS = ('bos_token', 'eos_token', 'unk_token', 'pad_token',
-                       'sep_token', 'cls_token', 'mask_token', 'additional_special_tokens')
-
-
-def new_session_id():
-    """Run-scoped id created at start and preserved across resume. معرّف جلسة لكل تشغيل."""
-    return uuid.uuid4().hex
-
-
-TOKENIZER_IDENTITY_VERSION = 2
-
-
-def _tokenizer_backend_serialization(tokenizer):
-    """Deterministic in-memory serialization of the loaded backend tokenizer.
-
-    Uses the installed backend's to_str() (native fast-tokenizer JSON: normalizer,
-    pre-tokenizer, model vocabulary AND merges, post-processor, decoder, added tokens)
-    and canonicalizes it so key order never affects the fingerprint. Backend identity is
-    mandatory: absence, failure, empty output or unparseable/structurally-invalid JSON
-    raises RuntimeError instead of being silently dropped."""
-    backend = getattr(tokenizer, 'backend_tokenizer', None)
-    if backend is None:
-        backend = getattr(tokenizer, '_tokenizer', None)
-    if backend is None:
-        raise RuntimeError('tokenizer exposes no backend tokenizer; cannot fingerprint backend serialization')
-    to_str = getattr(backend, 'to_str', None)
-    if not callable(to_str):
-        raise RuntimeError('tokenizer backend does not support to_str(); refusing to drop backend identity')
-    try:
-        raw = to_str()
-    except Exception as exc:
-        raise RuntimeError('tokenizer backend to_str() failed: %s: %s' % (type(exc).__name__, exc)) from exc
-    if not isinstance(raw, str) or not raw.strip():
-        raise RuntimeError('tokenizer backend to_str() returned an empty or non-string serialization')
-    try:
-        parsed = json.loads(raw)
-    except Exception as exc:
-        raise RuntimeError('tokenizer backend serialization is not valid JSON: %s' % exc) from exc
-    if not isinstance(parsed, dict) or not parsed or 'model' not in parsed:
-        raise RuntimeError('tokenizer backend serialization must be a non-empty JSON object with a model section')
-    return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
-
-
-def tokenizer_identity(tokenizer):
-    """Fingerprint the tokenizer ACTUALLY loaded from tokenizer_path (identity v2): the
-    effective token->id mapping, added tokens, special ids, the chat template and a
-    deterministic canonical serialization of the loaded backend through to_str()
-    (normalization / pre-tokenizer / model vocabulary + merges / post-processor).
-
-    Two tokenizers with identical vocabularies and ids but different merges or
-    normalization therefore get different digests. A missing/failing/invalid backend
-    serialization raises RuntimeError; backend identity is never silently dropped.
-
-    Older v1 fingerprints (which omitted backend serialization) never match a v2 digest:
-    they are treated as an identity mismatch and refused at resume, SFT base and runtime.
-    They are never migrated, reinterpreted or inferred from today's checkout.
-
-    بصمة لهوية المجزّئ الفعلي المحمّل، تتغيّر مع تبديل الرموز وثبات حجم القاموس، وتشمل
-    تسلسل الخلفية (التطبيع والدمج). البصمات القديمة لا تُطابق وتُرفض ولا تُستنتج من المستودع."""
-    backend_blob = _tokenizer_backend_serialization(tokenizer)
-    try:
-        vocab_raw = tokenizer.get_vocab()
-    except Exception as exc:
-        raise RuntimeError('tokenizer get_vocab() failed: %s: %s' % (type(exc).__name__, exc)) from exc
-    if not isinstance(vocab_raw, dict) or not vocab_raw:
-        raise RuntimeError('tokenizer get_vocab() returned an empty or non-dict vocabulary')
-    try:
-        vocab = {str(k): int(v) for k, v in vocab_raw.items()}
-    except Exception as exc:
-        raise RuntimeError('tokenizer vocabulary mapping is malformed: %s' % exc) from exc
-    try:
-        length = int(len(tokenizer))
-    except Exception:
-        length = len(vocab)
-    payload = {
-        'identity_version': TOKENIZER_IDENTITY_VERSION,
-        'class': type(tokenizer).__name__,
-        'length': length,
-        'vocab': vocab,
-        'backend': backend_blob,
-    }
-    try:
-        payload['added'] = sorted(str(t) for t in tokenizer.get_added_vocab().keys())
-    except Exception:
-        payload['added'] = None
-    specials = {}
-    for a in SPECIAL_TOKEN_ATTRS:
-        v = getattr(tokenizer, a, None)
-        if v is None:
-            continue
-        specials[a] = sorted(str(x) for x in v) if isinstance(v, (list, tuple, set)) else str(v)
-    payload['special'] = specials
-    try:
-        payload['chat_template'] = getattr(tokenizer, 'chat_template', None)
-    except Exception:
-        payload['chat_template'] = None
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
-    return hashlib.sha256(blob.encode('utf-8')).hexdigest()
+RECORD_SCHEMA = ck_schema.RECORD_SCHEMA
+GENREF_SCHEMA = ck_schema.GENREF_SCHEMA
+GENREF_LEGACY_SCHEMA = ck_schema.GENREF_LEGACY_SCHEMA
+RESUME_FORMAT = ck_schema.RESUME_FORMAT
+PARAMTRACE_SCHEMA = ck_schema.PARAMTRACE_SCHEMA
+SPECIAL_TOKEN_ATTRS = ck_schema.SPECIAL_TOKEN_ATTRS
+new_session_id = ck_schema.new_session_id
+TOKENIZER_IDENTITY_VERSION = ck_schema.TOKENIZER_IDENTITY_VERSION
+_tokenizer_backend_serialization = ck_schema._tokenizer_backend_serialization
+tokenizer_identity = ck_schema.tokenizer_identity
 
 
 def _fsync_write_handle(fh):
@@ -674,19 +565,9 @@ class RecordResult:
         self.resume_path = selection.resume_path if selection is not None else None
 
 
-def resolve_base_weight_sha256(weight_path):
-    return sha256_file(weight_path) if os.path.exists(weight_path) else None
-
-
-def resolve_weight_path(save_dir, from_weight, hidden_size, use_moe):
-    """Single, cwd-stable weight path used by BOTH the guard and the actual loader."""
-    moe = '_moe' if use_moe else ''
-    return os.path.join(save_dir, f'{from_weight}_{hidden_size}{moe}.pth')
-
-
-def resolve_resume_path(resume_dir, weight, hidden_size, use_moe):
-    moe = '_moe' if use_moe else ''
-    return os.path.join(resume_dir, f'{weight}_{hidden_size}{moe}_resume.pth')
+resolve_base_weight_sha256 = ck_schema.resolve_base_weight_sha256
+resolve_weight_path = ck_schema.resolve_weight_path
+resolve_resume_path = ck_schema.resolve_resume_path
 
 
 def atomic_torch_save(obj, path):
@@ -701,57 +582,7 @@ def atomic_torch_save(obj, path):
     return path
 
 
-def build_run_meta(lm_config, args, stage, iters, tokenizer=None, tokenizer_json=None, data_path=None, session_id=None):
-    meta = {
-        'stage': stage,
-        'save_weight': args.save_weight,
-        'hidden_size': lm_config.hidden_size,
-        'num_hidden_layers': lm_config.num_hidden_layers,
-        'use_moe': bool(lm_config.use_moe),
-        'vocab_size': lm_config.vocab_size,
-        'num_attention_heads': getattr(lm_config, 'num_attention_heads', None),
-        'num_key_value_heads': getattr(lm_config, 'num_key_value_heads', None),
-        'max_seq_len': getattr(args, 'max_seq_len', None),
-        'dtype': getattr(args, 'dtype', None),
-        'epochs': args.epochs,
-        'batch_size': args.batch_size,
-        'accumulation_steps': args.accumulation_steps,
-        'learning_rate': args.learning_rate,
-        'warmup_ratio': getattr(args, 'warmup_ratio', None),
-        'grad_clip': getattr(args, 'grad_clip', None),
-        'seed': args.seed,
-        'save_interval': args.save_interval,
-        'iters_per_epoch': iters,
-        'total_steps': int(args.epochs) * int(iters),
-    }
-    if session_id:
-        meta['session_id'] = session_id
-    if tokenizer_json and os.path.exists(tokenizer_json):
-        meta['tokenizer_json_sha256'] = sha256_file(tokenizer_json)
-    if data_path and os.path.exists(data_path):
-        meta['data_sha256'] = sha256_file(data_path)
-        try:
-            with open(data_path, encoding='utf-8') as f:
-                meta['data_lines'] = sum(1 for l in f if l.strip())
-        except Exception:
-            pass
-    if tokenizer is not None:
-        meta['tokenizer_actual_len'] = len(tokenizer)
-        meta['tokenizer_actual_class'] = type(tokenizer).__name__
-        meta['tokenizer_actual_size'] = getattr(tokenizer, 'vocab_size', None)
-        # identity of the tokenizer ACTUALLY loaded from tokenizer_path (R1-D): catches a
-        # same-vocab-size remap that the file digest and length alone cannot see.
-        meta['tokenizer_identity_sha256'] = tokenizer_identity(tokenizer)
-    val_path = getattr(args, 'val_data_path', None) or ''
-    if val_path and os.path.exists(val_path):
-        meta['validation_data_sha256'] = sha256_file(val_path)
-        try:
-            with open(val_path, encoding='utf-8') as f:
-                meta['validation_data_lines'] = sum(1 for l in f if l.strip())
-        except Exception:
-            pass
-        meta['eval_interval'] = int(getattr(args, 'eval_interval', 0) or 0)
-    return meta
+build_run_meta = ck_schema.build_run_meta
 
 
 
@@ -779,28 +610,11 @@ def save_resume(lm_config, weight, model, optimizer, scaler, epoch, step, run_me
     return path
 
 
-def _is_int(v):
-    return isinstance(v, int) and not isinstance(v, bool)
-
-
-def expected_update_attempts(epoch, iters, accum, step):
-    """Optimizer update ATTEMPTS implied by the saved position: each finished epoch flushes
-    ceil(iters/accum) groups and the current epoch has flushed ceil(step/accum).
-    محاولات تحديثات المحسّن المتوقّعة عند الموضع المحفوظ."""
-    per_epoch = math.ceil(iters / accum)
-    return int(epoch) * per_epoch + math.ceil(step / accum)
-
-
-def next_epoch_save_step(start_step, save_interval):
-    """Epoch-local periodic save schedule: the next multiple of save_interval strictly
-    after the already-processed start_step. A resume at 250 with interval 250 is due at
-    500, never immediately at 251. / موعد الحفظ الدوري التالي ضمن الجولة الحالية."""
-    interval = int(save_interval)
-    return ((int(start_step) // interval) + 1) * interval
-
-
+_is_int = ck_schema.is_int
+expected_update_attempts = ck_schema.expected_update_attempts
+next_epoch_save_step = ck_schema.next_epoch_save_step
 # run-scoped / record fields are intentionally NOT part of the resume identity check
-_RESUME_SKIP_KEYS = {'session_id', 'plan_complete', 'final_position'}
+_RESUME_SKIP_KEYS = ck_schema.RESUME_SKIP_KEYS
 
 
 def capture_rng_state():
@@ -1339,20 +1153,10 @@ def load_resume_strict(resume_path, expect_meta, require_meta=True, require_scal
 
 
 
-def _record_path(weight_path):
-    return os.path.splitext(weight_path)[0] + '.complete.json'
-
-
-def _ref_path(weight_path):
-    return os.path.splitext(weight_path)[0] + '.genref.json'
-
-
-def _lock_path(base_path):
-    return base_path + '.wlock'
-
-
-def _lock_guard_path(lp):
-    return checkpoint_lock_guard_path(lp)
+_record_path = ck_schema.record_path
+_ref_path = ck_schema.ref_path
+_lock_path = ck_schema.lock_path
+_lock_guard_path = ck_schema.lock_guard_path
 
 
 def _replace_with_retry(tmp, path, attempts=50):
@@ -1390,377 +1194,92 @@ _COMMIT_HOOK = {'fail_after': None}          # raise after N durable generation 
 _PUBLISH_HOOK = {'fail_before_record': False}
 
 
-_HELD_LOCKS = HELD_TOKEN_LOCKS
-_HELD_LOCK_PIDS = HELD_TOKEN_PIDS
+_HELD_LOCKS = ck_ownership.HELD_LOCKS
+_HELD_LOCK_PIDS = ck_ownership.HELD_LOCK_PIDS
 
 
 def _pid_alive(pid):
-    return pid_is_alive(pid)
+    return ck_ownership.pid_alive(pid)
 
 
 def _read_lock(lp):
-    return read_lock_file(lp)
+    return ck_ownership.read_lock(lp)
 
 
 def _lock_stale(lp):
-    return lock_is_stale(lp, clock=time, pid_check=_pid_alive)
+    return ck_ownership.lock_stale(lp, clock=time, pid_check=_pid_alive)
 
 
 def _write_lock_owner(lp, token):
-    return write_lock_owner(lp, token)
+    return ck_ownership.write_lock_owner(lp, token)
 
 
 def _try_acquire_under_guard(lp, token):
-    return try_acquire_under_guard(lp, token, lambda path: _lock_stale(path))
+    return ck_ownership.try_acquire_under_guard(lp, token, lambda path: _lock_stale(path))
 
 
 def _acquire_lock(base_path, timeout=None):
     """Single-writer lock so a competing process cannot interleave a generation commit.
     Records pid + a per-acquisition token; a live owner never loses its lock regardless of
     file age and only its token can release it. قفل كاتب واحد يمنع تداخل جيلين."""
-    if timeout is None:
-        try:
-            timeout = float(os.environ.get('WAMEED_LOCK_TIMEOUT', '10'))
-        except ValueError:
-            timeout = 10.0
-    lp = _lock_path(base_path)
-    token = acquire_checkpoint_lock(
-        lp, timeout, lambda path: _lock_stale(path), clock=time)
-    if token is None:
-        raise ResumeError(10, '[SAVE] another writer holds the save lock; refusing a competing save / كاتب آخر يشغل القفل')
-    return lp
+    return ck_ownership.acquire_lock(
+        base_path, timeout=timeout,
+        stale_check=lambda path: _lock_stale(path), clock=time)
 
 
 def _release_lock(lp, token=None):
     """Remove the lock ONLY when the caller owns it (matching acquisition token).
     Returns True when removed; a non-owner attempt leaves the lock untouched."""
-    return release_checkpoint_lock(lp, token=token, clock=time)
+    return ck_ownership.release_lock(lp, token=token, clock=time)
 
 
-OWNER_SCHEMA = 'wameed.owner.v1'
+OWNER_SCHEMA = ck_schema.OWNER_SCHEMA
+_owner_path = ck_schema.owner_path
+_GID_RE = ck_schema._GID_RE
+_SHA256_RE = ck_schema._SHA256_RE
+_valid_gid = ck_schema.valid_gid
+_valid_sha256 = ck_schema.valid_sha256
+_valid_size = ck_schema.valid_size
+_valid_ref_relpath = ck_schema.valid_ref_relpath
+_valid_ref_position = ck_schema.valid_ref_position
+_valid_string_list = ck_schema.valid_string_list
 
 
-def _owner_path(weight_path):
-    return os.path.splitext(weight_path)[0] + '.owner.json'
+_valid_genref_v2 = ck_schema.valid_genref_v2
 
 
-_GID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
-
-
-def _valid_gid(v):
-    return isinstance(v, str) and bool(_GID_RE.match(v))
-
-
-def _valid_sha256(v):
-    return isinstance(v, str) and bool(_SHA256_RE.match(v))
-
-
-def _valid_size(v):
-    return _is_int(v) and v > 0
-
-
-def _valid_ref_relpath(v):
-    if not isinstance(v, str) or not v or '\x00' in v or os.path.isabs(v):
-        return False
-    if re.match(r'^[A-Za-z]:', v):
-        return False
-    return True
-
-
-def _valid_ref_position(pos):
-    if not isinstance(pos, dict) or set(pos.keys()) != {'epoch', 'step'}:
-        return False
-    return _is_int(pos.get('epoch')) and _is_int(pos.get('step')) \
-        and pos['epoch'] >= 0 and pos['step'] >= 0
-
-
-def _valid_string_list(vals):
-    return isinstance(vals, list) and all(isinstance(v, str) and bool(v) for v in vals)
-
-
-def _valid_genref_v2(obj):
-    """A modern generation reference is coherent only when every field that pins
-    ownership, position, generation, destinations and artifact bytes is present and typed.
-    A missing digest/size or an optional owner/position is a corrupt reference, never a
-    legacy fallback. / مرجع الجيل الحديث يجب أن يكون مكتمل الحقول والأنواع."""
-    if not isinstance(obj, dict) or obj.get('schema') != GENREF_SCHEMA:
-        return False
-    gid = obj.get('gid')
-    if not _valid_gid(gid):
-        return False
-    root = obj.get('artifacts_root')
-    if not isinstance(root, str) or not root or '\x00' in root:
-        return False
-    for key in ('weight', 'resume'):
-        ent = obj.get(key)
-        if not isinstance(ent, dict):
-            return False
-        if not _valid_ref_relpath(ent.get('relpath')):
-            return False
-        if not _valid_sha256(ent.get('sha256')):
-            return False
-        if not _valid_size(ent.get('bytes')):
-            return False
-    tgt = obj.get('target')
-    if not isinstance(tgt, dict):
-        return False
-    if not _valid_ref_relpath(tgt.get('weight')) or not _valid_ref_relpath(tgt.get('resume')):
-        return False
-    owner = obj.get('owner_session')
-    if not isinstance(owner, str) or not owner.strip():
-        return False
-    if not _valid_ref_position(obj.get('position')):
-        return False
-    if not _valid_string_list(obj.get('replaced_sessions')):
-        return False
-    owned = obj.get('owned_gids')
-    if not _valid_string_list(owned) or gid not in owned:
-        return False
-    return True
-
-
-def _load_ref_readonly(weight_path):
-    """Read the committed generation reference without mutating anything. Returns
-    (state, ref) where state is 'absent', 'invalid' or 'ok'. A corrupt modern reference is
-    never silently ignored or downgraded to an older/legacy/raw state."""
-    rp = _ref_path(weight_path)
-    if not os.path.exists(rp):
-        return 'absent', None
-    try:
-        with open(rp, encoding='utf-8') as fh:
-            obj = json.loads(fh.read())
-    except Exception:
-        return 'invalid', None
-    if not isinstance(obj, dict):
-        return 'invalid', None
-    schema = obj.get('schema')
-    if schema == GENREF_SCHEMA:
-        if not _valid_genref_v2(obj):
-            return 'invalid', None
-        return 'ok', obj
-    if schema == GENREF_LEGACY_SCHEMA:
-        if not isinstance(obj.get('gid'), str) or not obj.get('gid'):
-            return 'invalid', None
-        return 'ok', obj
-    return 'invalid', None
-
-
-def _read_owner_legacy_only(weight_path):
-    p = _owner_path(weight_path)
-    if not os.path.exists(p):
-        return None
-    try:
-        with open(p, encoding='utf-8') as fh:
-            obj = json.loads(fh.read())
-        return obj if isinstance(obj, dict) and obj.get('schema') == OWNER_SCHEMA else {'schema': None}
-    except Exception:
-        return {'schema': None}
-
-
-def read_committed_state(weight_path):
-    """Read-only snapshot of the committed generation owner/position for trainer
-    preflight. Never writes or creates an owner marker."""
-    state, ref = _load_ref_readonly(weight_path)
-    if state == 'invalid':
-        raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
-    if state == 'absent':
-        owner = _read_owner_legacy_only(weight_path)
-        if owner is not None and owner.get('schema') != OWNER_SCHEMA:
-            raise ResumeError(10, f'[SAVE] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
-        return {'gid': None, 'owner': owner.get('session_id') if isinstance(owner, dict) else None,
-                'position': None, 'ref': None}
-    owner_sid = ref.get('owner_session') if ref.get('schema') == GENREF_SCHEMA else None
-    if owner_sid is None and ref.get('schema') == GENREF_LEGACY_SCHEMA:
-        legacy = _read_owner_legacy_only(weight_path)
-        if legacy is not None and isinstance(legacy, dict) and legacy.get('schema') == OWNER_SCHEMA:
-            owner_sid = legacy.get('session_id')
-    pos = ref.get('position') if ref.get('schema') == GENREF_SCHEMA else None
-    if not isinstance(pos, dict):
-        pos = None
-    return {'gid': ref.get('gid'), 'owner': owner_sid, 'position': pos, 'ref': ref}
-
-
-def _read_owner(weight_path):
-    state, ref = _load_ref_readonly(weight_path)
-    if state == 'invalid':
-        return {'schema': None}
-    if state == 'ok':
-        if ref.get('schema') == GENREF_SCHEMA:
-            sid = ref.get('owner_session')
-            if sid is None:
-                return None
-            return {'schema': OWNER_SCHEMA, 'session_id': sid, 'target': os.path.abspath(weight_path)}
-        return _read_owner_legacy_only(weight_path)
-    return _read_owner_legacy_only(weight_path)
+_load_ref_readonly = ck_ownership.load_ref_readonly
+_read_owner_legacy_only = ck_ownership.read_owner_legacy_only
+read_committed_state = ck_ownership.read_committed_state
+_read_owner = ck_ownership.read_owner
 
 
 def _write_owner(weight_path, session_id):
-    write_atomic_text(_owner_path(weight_path), json.dumps(
-        {'schema': OWNER_SCHEMA, 'session_id': session_id,
-         'target': os.path.abspath(weight_path),
-         'updated_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())},
-        ensure_ascii=False, indent=2))
+    return ck_ownership.write_owner(weight_path, session_id, write_text=write_atomic_text)
 
 
-def _check_session_owner(weight_path, session_id, allow_new_session=False):
-    """Read-only ownership pre-check. It never writes an owner marker: ownership changes
-    only at the single atomic reference commit under the writer lock. A corrupt marker or
-    reference is refused; a different owner is refused unless the caller is allowed to
-    request an explicit replacement under the lock."""
-    state, _ref = _load_ref_readonly(weight_path)
-    if state == 'invalid':
-        raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
-    owner = _read_owner(weight_path)
-    if owner is None:
-        return
-    if owner.get('schema') != OWNER_SCHEMA:
-        raise ResumeError(10, f'[SAVE] target ownership marker is unreadable: {_owner_path(weight_path)} / علامة المالك تالفة')
-    current = owner.get('session_id')
-    if current == session_id:
-        return
-    if session_id is not None and allow_new_session:
-        return
-    raise ResumeError(10, f'[SAVE] target {weight_path} is owned by session {current!r}, not {session_id!r}; refusing an interleaved write / هدف الكتابة يملكه جلسة أخرى')
+_check_session_owner = ck_ownership.check_session_owner
 
 
-DESTBIND_SCHEMA = 'wameed.destbind.v1'
-PAYLOADBIND_SCHEMA = 'wameed.payloadbind.v1'
-
-
-def _binding_path(resume_path):
-    return os.path.splitext(resume_path)[0] + '.bind.json'
-
-
-def paths_same(a, b):
-    """Compare both canonical and resolved paths so symlink/drive aliases cannot
-    disguise a cross-target collision."""
-    if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
-        return False
-    try:
-        if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
-            return True
-        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
-    except OSError:
-        return False
-
-
-def _binding_target_payload(weight_path, resume_path):
-    bd = os.path.dirname(os.path.abspath(_binding_path(resume_path)))
-    return {
-        'schema': DESTBIND_SCHEMA,
-        'weight': os.path.relpath(os.path.abspath(weight_path), bd),
-        'resume': os.path.relpath(os.path.abspath(resume_path), bd),
-    }
-
-
-def _load_binding_readonly(resume_path):
-    bp = _binding_path(resume_path)
-    if not os.path.exists(bp):
-        return 'absent', None
-    try:
-        with open(bp, encoding='utf-8') as fh:
-            obj = json.loads(fh.read())
-    except Exception:
-        return 'invalid', None
-    if not isinstance(obj, dict) or obj.get('schema') != DESTBIND_SCHEMA:
-        return 'invalid', None
-    for key in ('weight', 'resume'):
-        v = obj.get(key)
-        if not isinstance(v, str) or not v or os.path.isabs(v):
-            return 'invalid', None
-    return 'ok', obj
-
-
-def _binding_matches_target(bind, weight_path, resume_path):
-    if not isinstance(bind, dict) or bind.get('schema') != DESTBIND_SCHEMA:
-        return False
-    bd = os.path.dirname(os.path.abspath(_binding_path(resume_path)))
-    try:
-        bw = os.path.normpath(os.path.join(bd, bind['weight']))
-        br = os.path.normpath(os.path.join(bd, bind['resume']))
-    except Exception:
-        return False
-    return paths_same(bw, weight_path) and paths_same(br, resume_path)
+DESTBIND_SCHEMA = ck_schema.DESTBIND_SCHEMA
+PAYLOADBIND_SCHEMA = ck_schema.PAYLOADBIND_SCHEMA
+_binding_path = ck_schema.binding_path
+paths_same = ck_schema.paths_same
+_binding_target_payload = ck_ownership.binding_target_payload
+_load_binding_readonly = ck_ownership.load_binding_readonly
+_binding_matches_target = ck_ownership.binding_matches_target
 
 
 def _acquire_dest_locks(weight_path, resume_path, timeout=None):
     """Acquire the writer locks for BOTH output destinations in a deterministic order.
     On partial acquisition failure every already-held lock is released; otherwise a
     refused contender would leave a new lock file behind."""
-    seen = {}
-    for base in (weight_path, resume_path):
-        lp = _lock_path(base)
-        key = os.path.normcase(os.path.abspath(lp))
-        if key not in seen:
-            seen[key] = (lp, base)
-    items = sorted(seen.values(), key=lambda t: os.path.normcase(os.path.abspath(t[0])))
-    acquired = []
-    try:
-        for _lp, base in items:
-            acquired.append(_acquire_lock(base, timeout=timeout))
-        return acquired
-    except BaseException:
-        for lp in reversed(acquired):
-            try:
-                _release_lock(lp)
-            except Exception:
-                pass
-        raise
+    return ck_ownership.acquire_dest_locks(
+        weight_path, resume_path, timeout=timeout,
+        acquire_lock_fn=_acquire_lock, release_lock_fn=_release_lock)
 
 
-def check_destination_targets(weight_path, resume_path, allow_legacy_uncommitted=False):
-    """Read-only binding check for BOTH destinations: the resume destination binding and
-    the committed reference must name exactly the requested (weight, resume) target.
-    Refuses cross-target shared resume directories, inverse layouts, corrupt bindings and
-    legacy references unless the explicit legacy compatibility path is requested."""
-    if paths_same(weight_path, resume_path):
-        raise ResumeError(10, f'[SAVE] weight and resume destinations are the same path: {weight_path} / مسارا الحفظ متطابقان')
-    bstate, bind = _load_binding_readonly(resume_path)
-    if bstate == 'invalid':
-        raise ResumeError(10, f'[SAVE] destination binding is unreadable: {_binding_path(resume_path)} / ربط الوجهة تالف')
-    if bstate == 'ok' and not _binding_matches_target(bind, weight_path, resume_path):
-        raise ResumeError(10, f'[SAVE] resume destination {resume_path} is bound to a different output target; refusing cross-target use / وجهة الاستئناف مرتبطة بهدف آخر')
-    rstate, ref = _load_ref_readonly(weight_path)
-    if rstate == 'invalid':
-        raise ResumeError(10, f'[SAVE] committed generation reference is unreadable: {_ref_path(weight_path)} / مرجع الجيل تالف')
-    if rstate != 'ok':
-        return {'binding_state': bstate, 'binding': bind, 'ref_state': rstate, 'ref': None}
-    schema = ref.get('schema')
-    if schema == GENREF_LEGACY_SCHEMA and not allow_legacy_uncommitted:
-        raise ResumeError(10, f'[SAVE] legacy v1 generation reference requires the explicit legacy compatibility path: {_ref_path(weight_path)} / مرجع قديم يحتاج مسارًا صريحًا')
-    if schema not in (GENREF_SCHEMA, GENREF_LEGACY_SCHEMA):
-        raise ResumeError(10, f'[SAVE] committed generation reference has an unknown schema: {_ref_path(weight_path)} / مخطط مرجع غير معروف')
-    base = os.path.dirname(os.path.abspath(_ref_path(weight_path)))
-    tgt = ref.get('target')
-    strict_v2 = schema == GENREF_SCHEMA
-    if strict_v2:
-        if not _valid_genref_v2(ref):
-            raise ResumeError(10, f'[SAVE] committed generation reference is malformed or incomplete: {_ref_path(weight_path)} / مرجع الجيل تالف أو ناقص')
-        if bstate != 'ok':
-            raise ResumeError(10, f'[SAVE] committed generation reference has no valid destination binding: {_binding_path(resume_path)} / ربط الوجهة مفقود')
-        if not isinstance(tgt, dict) or not isinstance(tgt.get('weight'), str) or not tgt.get('weight') \
-                or not isinstance(tgt.get('resume'), str) or not tgt.get('resume'):
-            raise ResumeError(10, f'[SAVE] committed generation reference lacks target binding: {_ref_path(weight_path)} / مرجع بلا ربط هدف')
-    if isinstance(tgt, dict) and tgt.get('weight') is not None and tgt.get('resume') is not None:
-        tw, tr = tgt.get('weight'), tgt.get('resume')
-        if not isinstance(tw, str) or not tw or not isinstance(tr, str) or not tr:
-            raise ResumeError(10, f'[SAVE] committed generation target binding is malformed: {_ref_path(weight_path)} / ربط الهدف تالف')
-        if os.path.isabs(tw) or os.path.isabs(tr):
-            raise ResumeError(10, f'[SAVE] committed generation target binding must be relative: {_ref_path(weight_path)} / ربط الهدف تالف')
-        if not paths_same(os.path.normpath(os.path.join(base, tw)), weight_path) or \
-                not paths_same(os.path.normpath(os.path.join(base, tr)), resume_path):
-            raise ResumeError(10, f'[SAVE] requested destinations ({weight_path}, {resume_path}) do not match the committed target of {_ref_path(weight_path)} / الوجهتان لا تطابقان الهدف الملتزم')
-    elif tgt is not None and not allow_legacy_uncommitted:
-        raise ResumeError(10, f'[SAVE] committed generation target binding is malformed: {_ref_path(weight_path)} / ربط الهدف تالف')
-    for key, req in (('weight', weight_path), ('resume', resume_path)):
-        ent = ref.get(key)
-        if not isinstance(ent, dict) or not isinstance(ent.get('relpath'), str) or not ent.get('relpath'):
-            raise ResumeError(10, f'[SAVE] committed generation reference is missing the {key} relpath: {_ref_path(weight_path)} / مرجع ناقص')
-        member = os.path.normpath(os.path.join(base, ent['relpath']))
-        if not paths_same(os.path.dirname(member), os.path.dirname(os.path.abspath(req))):
-            raise ResumeError(10, f'[SAVE] committed {key} member directory does not match the requested destination directory / مجلد العضو لا يطابق الوجهة')
-    return {'binding_state': bstate, 'binding': bind, 'ref_state': rstate, 'ref': ref}
+check_destination_targets = ck_ownership.check_destination_targets
 
 
 def make_pair_payloads(model, optimizer, scaler, epoch, step, run_meta, wandb=None,
@@ -2605,18 +2124,7 @@ def build_and_load_model(lm_config, from_weight, save_dir, tokenizer_path, devic
 
 
 # ======== Sandbox write guard / حارس الكتابة داخل مساحة الاختبار ========
-def assert_within_sandbox(path, root=None):
-    """When WAMEED_P1_SANDBOX is set, refuse any resolved write target outside it, so a
-    changed CWD can never make a test trainer write into the real project or backups.
-    يمنع الكتابة خارج مساحة الاختبار حتى لو تغيّر مجلد التشغيل."""
-    root = root or os.environ.get('WAMEED_P1_SANDBOX')
-    if not root:
-        return os.path.abspath(path)
-    rp = os.path.normcase(os.path.abspath(path))
-    rr = os.path.normcase(os.path.abspath(root))
-    if rp != rr and not rp.startswith(rr + os.sep):
-        raise ResumeError(9, f'[SANDBOX] write target escapes sandbox: {path} (root={root}) / هدف الكتابة خارج مساحة الاختبار')
-    return rp
+assert_within_sandbox = ck_schema.assert_within_sandbox
 
 
 def legacy_base_evidence(weight_path):
