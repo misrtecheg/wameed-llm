@@ -13,7 +13,28 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wameed.config import paths  # noqa: E402
-from wameed.runtime.sessions import registry, state  # noqa: E402
+from wameed.runtime.sessions import metrics, progress, registry, state  # noqa: E402
+
+
+class _Clock:
+    def __init__(self, mono=0.0, wall=0.0):
+        self.mono = mono
+        self.wall = wall
+
+    def monotonic(self):
+        return self.mono
+
+    def time(self):
+        return self.wall
+
+
+class _SeqClock:
+    def __init__(self, values):
+        self.values = iter(values)
+
+    def monotonic(self):
+        return next(self.values)
+
 
 
 def _clean_env():
@@ -203,6 +224,128 @@ class SessionCollaboratorTests(unittest.TestCase):
         self.assertTrue(registry.validate_frozen_identities({
             'identities': {'tokenizer': {'tokenizer_path': tok_dir_id}}}, args))
 
+    def test_progress_positions_time_derived_and_render_helpers(self):
+        self.assertEqual(progress.progress_numbers(3, 975, 6, 1250), {
+            'epoch': 4, 'epochs': 6, 'batch': 975, 'iters_per_epoch': 1250,
+            'total_batches': 7500, 'global_completed_batches': 4725,
+            'remaining_batches': 2775, 'overall_percent': 63.0, 'epoch_percent': 78.0})
+        self.assertEqual(progress.global_position(1, 4, 10), 14)
+        self.assertEqual(progress.active_elapsed(5.0, None, None, 'running', _Clock(99)), 5.0)
+        self.assertEqual(progress.active_elapsed(5.0, 10.0, 13.0, 'paused', _Clock(99)), 8.0)
+        self.assertEqual(progress.active_elapsed(5.0, 10.0, None, 'running', _Clock(12.5)), 7.5)
+        self.assertEqual(progress.freeze_active(5.0, 10.0, None, 'running', _Clock(12.0)),
+                         (7.0, 12.0))
+        self.assertEqual(progress.freeze_active(5.0, 10.0, 13.0, 'paused', _Clock(99)),
+                         (8.0, None))
+        self.assertEqual(progress.freeze_pause(1.0, 2.0, _SeqClock([5.0, 5.5])), (4.0, 5.5))
+        self.assertEqual(progress.freeze_pause(1.0, None, _SeqClock([7.0])), (1.0, 7.0))
+        self.assertEqual(progress.resume_paused_clock(_Clock(9.0)), 9.0)
+        self.assertEqual(progress.bar(0.5, width=10), '[#####-----]')
+
+        status = {
+            'epoch': 1, 'batch': 4, 'processed_batches_total': 10,
+            'last_status_update': 't0', 'last_status_update_unix': 100.0,
+        }
+        derived = progress.derived_fields(
+            status, 'running', 0.0, 10.0, None, 2, 10, 15.0, _Clock(15.0, 130.0))
+        self.assertEqual(derived['total_batches'], 20)
+        self.assertEqual(derived['global_completed_batches'], 4)
+        self.assertEqual(derived['remaining_batches'], 16)
+        self.assertEqual(derived['active_elapsed_seconds'], 5.0)
+        self.assertEqual(derived['throughput_batches_per_sec'], 2.0)
+        self.assertEqual(derived['eta_seconds'], 8.0)
+        self.assertEqual(derived['eta_text'], '8s')
+        self.assertEqual(derived['last_status_age_seconds'], 30.0)
+        self.assertTrue(derived['stale'])
+        self.assertNotIn('stale', status)
+        paused = progress.derived_fields(
+            status, 'paused', 0.0, 10.0, 14.0, 2, 10, 15.0, _Clock(99.0, 110.0))
+        self.assertFalse(paused['stale'])
+
+        rendered = progress.render_progress({
+            'run_id': 'r', 'stage': 'pretrain', 'state': 'running',
+            'epoch': 1, 'epochs': 2, 'batch': 4, 'iters_per_epoch': 10,
+            'attempt_id': 'att-1', 'optimizer_attempts': 3, 'successful_updates': 2,
+            'validation_status': 'unavailable (no validation file)',
+            'last_verified_save': {'epoch': 1, 'batch': 4, 'time': 't'},
+            'durable_completed_batches': 4, 'published_completion': False,
+            'stale': True, 'eta_text': '8s',
+            'pending_request': {'command': 'pause', 'request_id': 'q1'},
+            'error': 'boom',
+        })
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 9)
+        self.assertTrue(lines[1].startswith('overall ['))
+        self.assertTrue(lines[2].startswith('epoch   ['))
+        self.assertEqual(lines[-2], 'pending request pause (q1)')
+        self.assertEqual(lines[-1], 'error boom')
+
+    def test_attempt_metrics_and_progress_counters_are_distinct(self):
+        status = {'optimizer_attempts': 99, 'successful_updates': 88,
+                  'processed_batches_total': 4725}
+        fields = progress.begin_fields(
+            2, 10, 1, 5, (1, 4), status,
+            counters={'optimizer_attempts': 7, 'successful_updates': 6})
+        self.assertEqual(fields['plan_epochs'], 2)
+        self.assertEqual(fields['plan_iters'], 10)
+        self.assertEqual(fields['durable_position'], (1, 4))
+        self.assertEqual(fields['last_save_pos'], (1, 4))
+        self.assertEqual(fields['last_save_global'], 14)
+        sf = fields['status_fields']
+        self.assertEqual((sf['epoch'], sf['batch'], sf['global_completed_batches']), (2, 5, 15))
+        self.assertEqual((sf['durable_completed_batches'], sf['remaining_batches']), (14, 5))
+        self.assertEqual((sf['optimizer_attempts'], sf['successful_updates']), (7, 6))
+        self.assertEqual((sf['processed_batches_total'],
+                          sf['processed_batches_this_attempt']), (4725, 0))
+        fresh = progress.begin_fields(2, 10, 0, 0, None, {})
+        self.assertIsNone(fresh['last_save_pos'])
+        self.assertEqual(fresh['durable_position'], (0, 0))
+        self.assertEqual(fresh['status_fields']['processed_batches_this_attempt'], 0)
+
+        updated = dict(sf)
+        updated.update(progress.apply_batch_fields(
+            updated, 1, 6, 2, 10, optimizer_attempt=2, update_applied=False))
+        self.assertEqual(updated['optimizer_attempts'], 8)
+        self.assertEqual(updated['successful_updates'], 6)
+        self.assertEqual(updated['global_completed_batches'], 16)
+        self.assertEqual(updated['processed_batches_total'], 4726)
+        self.assertEqual(updated['processed_batches_this_attempt'], 1)
+        self.assertEqual(updated['remaining_batches'], 4)
+        updated.update(progress.apply_batch_fields(
+            updated, 1, 7, 2, 10, optimizer_attempt=None, update_applied=True))
+        self.assertEqual(updated['optimizer_attempts'], 8)
+        self.assertEqual(updated['successful_updates'], 7)
+        self.assertEqual(updated['processed_batches_total'], 4727)
+
+        metric_path = os.path.join(self.tmp, 'metrics.jsonl')
+        tracker = metrics.AttemptMetrics(metric_path, 'run-1', 'att-1', 'pretrain')
+        losses = {'training_loss': 1.5, 'aux_loss': 0.25, 'lr': 0.001}
+        row = tracker.append(updated, losses, 1.23456)
+        self.assertEqual(row['schema'], state.METRIC_SCHEMA)
+        self.assertEqual(row['run_id'], 'run-1')
+        self.assertEqual(row['attempt_id'], 'att-1')
+        self.assertEqual(row['stage'], 'pretrain')
+        self.assertEqual(row['active_elapsed_seconds'], 1.235)
+        self.assertEqual(row['global_completed_batches'], 17)
+        self.assertEqual(row['durable_completed_batches'], 14)
+        self.assertEqual(row['optimizer_attempts'], 8)
+        self.assertEqual(row['successful_updates'], 7)
+        self.assertEqual(row['training_loss'], 1.5)
+        self.assertNotIn('event', row)
+        self.assertNotIn('validation_loss', row)
+        val_row = tracker.append(
+            updated, losses, 2.0,
+            extra=tracker.validation_extra(1.25, 'ok'))
+        self.assertEqual(val_row['event'], 'validation')
+        self.assertEqual(val_row['validation_loss'], 1.25)
+        self.assertEqual(val_row['validation_status'], 'ok')
+        self.assertEqual(tracker.completed_extra(), {'event': 'completed'})
+        self.assertEqual(tracker.verified_save_extra('g1'),
+                         {'event': 'verified_save', 'gid': 'g1'})
+        with open(metric_path, 'r', encoding='utf-8') as fh:
+            rows = [json.loads(line) for line in fh]
+        self.assertEqual(rows, [row, val_row])
+
     def test_sessions_modules_import_lightweight_without_writes(self):
         probe = (
             "import os, sys\n"
@@ -210,6 +353,8 @@ class SessionCollaboratorTests(unittest.TestCase):
             "import wameed.config.paths\n"
             "import wameed.runtime.sessions.state\n"
             "import wameed.runtime.sessions.registry\n"
+            "import wameed.runtime.sessions.progress\n"
+            "import wameed.runtime.sessions.metrics\n"
             "forbidden = sorted(name for name in sys.modules\n"
             "    if name.split('.')[0] in {'torch', 'datasets', 'transformers',\n"
             "                              'trainer', 'scripts', 'model', 'dataset'})\n"

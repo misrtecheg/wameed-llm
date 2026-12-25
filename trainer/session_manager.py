@@ -9,7 +9,6 @@ lock, durable control requests/acknowledgements, persistent status/metrics and p
 والحالة والتقدم. لا يحتوي منطق سلامة نقاط الاستئناف.
 """
 import atexit
-import json
 import math
 import os
 import signal
@@ -23,6 +22,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 from wameed.config import paths as _paths  # noqa: E402
+from wameed.runtime.sessions import metrics, progress  # noqa: E402
 from wameed.runtime.sessions import registry as _registry  # noqa: E402
 from wameed.runtime.sessions import state as _state  # noqa: E402
 from wameed.storage.integrity import sha256_file  # noqa: E402
@@ -704,6 +704,8 @@ class ManagedSession:
         self.run_id = validate_run_id(run_id)
         self.attempt_id = attempt_id
         self.stage = stage
+        self._metrics = metrics.AttemptMetrics(
+            self.layout['metrics_jsonl'], self.run_id, self.attempt_id, self.stage)
         self.run = None
         self.lock = RunLock(self.layout['writer_lock'])
         self.signaled = 0
@@ -826,32 +828,17 @@ class ManagedSession:
 
     # ---- time / derived state ----
     def active_elapsed(self):
-        if self._active_started is None:
-            return self._active_offset
-        if self.state == 'paused' and self._paused_at is not None:
-            return self._active_offset + max(0.0, self._paused_at - self._active_started)
-        return self._active_offset + max(0.0, time.monotonic() - self._active_started)
+        return progress.active_elapsed(self._active_offset, self._active_started,
+                                       self._paused_at, self.state, clock=time)
 
     def _freeze_active(self):
-        if self._active_started is not None:
-            self._active_offset = self.active_elapsed()
-        self._active_started = time.monotonic() if self.state != 'paused' else None
+        self._active_offset, self._active_started = progress.freeze_active(
+            self._active_offset, self._active_started, self._paused_at, self.state,
+            clock=time)
 
     @staticmethod
     def progress_numbers(epoch_index, step, epochs, iters):
-        epochs, iters = int(epochs), int(iters)
-        total = epochs * iters
-        global_completed = int(epoch_index) * iters + int(step)
-        remaining = max(total - global_completed, 0)
-        overall = round(100.0 * global_completed / total, 1) if total else 0.0
-        epoch_pct = round(100.0 * int(step) / iters, 1) if iters else 0.0
-        return {
-            'epoch': int(epoch_index) + 1, 'epochs': epochs,
-            'batch': int(step), 'iters_per_epoch': iters,
-            'total_batches': total, 'global_completed_batches': global_completed,
-            'remaining_batches': remaining,
-            'overall_percent': overall, 'epoch_percent': epoch_pct,
-        }
+        return progress.progress_numbers(epoch_index, step, epochs, iters)
 
     # ---- lifecycle ----
     def counters_snapshot(self):
@@ -864,48 +851,31 @@ class ManagedSession:
     def begin_training(self, epochs, iters, start_epoch, start_step, resume_position=None,
                        resume_gid=None, processed_total=None, counters=None):
         """Initialise confirmed running state. resume_position is the durable saved position."""
-        self._plan_epochs, self._plan_iters = int(epochs), int(iters)
-        total = self._plan_epochs * self._plan_iters
+        fields = progress.begin_fields(epochs, iters, start_epoch, start_step, resume_position,
+                                       self.status, counters=counters,
+                                       processed_total=processed_total)
+        self._plan_epochs = fields['plan_epochs']
+        self._plan_iters = fields['plan_iters']
         self._start_epoch, self._start_step = int(start_epoch), int(start_step)
-        durable_epoch, durable_step = (resume_position if resume_position else (start_epoch, start_step))
-        self._last_save_pos = (int(durable_epoch), int(durable_step)) if resume_position else None
-        self._last_save_global = int(durable_epoch) * self._plan_iters + int(durable_step)
-        initial_global = int(start_epoch) * self._plan_iters + int(start_step)
-        attempts = int(self.status.get('optimizer_attempts') or 0)
-        updates = int(self.status.get('successful_updates') or 0)
-        if isinstance(counters, dict):
-            for key in ('optimizer_attempts', 'successful_updates'):
-                val = counters.get(key)
-                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                    if key == 'optimizer_attempts':
-                        attempts = val
-                    else:
-                        updates = val
+        self._last_save_pos = fields['last_save_pos']
+        self._last_save_global = fields['last_save_global']
         self.state = 'running'
         self._active_started = time.monotonic()
+        self.status.update(fields['status_fields'])
         self.status.update({
-            'state': 'running', 'epochs': self._plan_epochs, 'iters_per_epoch': self._plan_iters,
-            'total_batches': total, 'epoch': int(start_epoch) + 1, 'batch': int(start_step),
-            'global_completed_batches': initial_global,
-            'durable_completed_batches': self._last_save_global,
-            'remaining_batches': max(total - initial_global, 0),
-            'optimizer_attempts': attempts,
-            'successful_updates': updates,
+            'state': 'running',
             'published_completion': False,
             'validation_loss': None,
             'validation_status': self._validation_status,
             'error': None,
         })
         if resume_position is not None:
+            durable_epoch, durable_step = fields['durable_position']
             self.status['last_verified_save'] = {
-                'epoch': int(durable_epoch), 'batch': int(durable_step),
+                'epoch': durable_epoch, 'batch': durable_step,
                 'global_completed_batches': self._last_save_global,
                 'time': utc_now_iso(), 'gid': resume_gid,
             }
-        if processed_total is None:
-            processed_total = int(self.status.get('processed_batches_total') or 0)
-        self.status['processed_batches_total'] = processed_total
-        self.status['processed_batches_this_attempt'] = 0
         self._seen = set()
         self._pending = {}
         self._deferred_stop_acks = []
@@ -928,8 +898,7 @@ class ManagedSession:
         if loss is not None:
             # Record a validation point only when an evaluation actually ran; training
             # rows never inherit a stale validation value as a fabricated curve.
-            self.append_metric({'event': 'validation', 'validation_loss': float(loss),
-                                'validation_status': status_text})
+            self.append_metric(self._metrics.validation_extra(float(loss), status_text))
 
     # ---- per-batch progress (cheap in memory, throttled durable writes) ----
     def on_batch(self, epoch, step, epochs, iters, loss=None, aux_loss=None, lr=None,
@@ -941,47 +910,19 @@ class ManagedSession:
             self._aux_loss = float(aux_loss)
         if lr is not None:
             self._lr = float(lr)
-        if optimizer_attempt:
-            self.status['optimizer_attempts'] = int(self.status.get('optimizer_attempts') or 0) + 1
-        if update_applied is True:
-            self.status['successful_updates'] = int(self.status.get('successful_updates') or 0) + 1
-        prog = self.progress_numbers(epoch, step, epochs, iters)
+        self.status.update(progress.apply_batch_fields(
+            self.status, epoch, step, epochs, iters,
+            optimizer_attempt=optimizer_attempt, update_applied=update_applied))
         self.status.update({
-            'epoch': prog['epoch'], 'epochs': prog['epochs'],
-            'batch': prog['batch'], 'iters_per_epoch': prog['iters_per_epoch'],
-            'total_batches': prog['total_batches'],
-            'global_completed_batches': prog['global_completed_batches'],
-            'remaining_batches': prog['remaining_batches'],
             'training_loss': self._loss, 'aux_loss': self._aux_loss, 'lr': self._lr,
-            'processed_batches_total': int(self.status.get('processed_batches_total') or 0) + 1,
-            'processed_batches_this_attempt': int(self.status.get('processed_batches_this_attempt') or 0) + 1,
         })
         if boundary or log:
             self.append_metric()
         self._flush(force=bool(boundary), derived=True)
 
     def append_metric(self, extra=None):
-        row = {
-            'schema': METRIC_SCHEMA, 'run_id': self.run_id, 'attempt_id': self.attempt_id,
-            'stage': self.stage, 'time': utc_now_iso(),
-            'epoch': self.status.get('epoch'), 'batch': self.status.get('batch'),
-            'global_completed_batches': self.status.get('global_completed_batches'),
-            'durable_completed_batches': self.status.get('durable_completed_batches'),
-            'remaining_batches': self.status.get('remaining_batches'),
-            'optimizer_attempts': self.status.get('optimizer_attempts'),
-            'successful_updates': self.status.get('successful_updates'),
-            'training_loss': self._loss, 'aux_loss': self._aux_loss, 'lr': self._lr,
-            'active_elapsed_seconds': round(self.active_elapsed(), 3),
-        }
-        if extra:
-            row.update(extra)
-        try:
-            with open(self.layout['metrics_jsonl'], 'a', encoding='utf-8') as fh:
-                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
-                fh.flush()
-        except OSError:
-            pass
-        return row
+        losses = {'training_loss': self._loss, 'aux_loss': self._aux_loss, 'lr': self._lr}
+        return self._metrics.append(self.status, losses, self.active_elapsed(), extra=extra)
 
     # ---- save / transition state ----
     def _transition_record(self, command, request_ids=None, epoch=None, batch=None, **extra):
@@ -1029,7 +970,7 @@ class ManagedSession:
                       'applied', '', **fields)
 
     def mark_verified_save(self, epoch, step, gid, time_text=None):
-        global_pos = int(epoch) * self._plan_iters + int(step)
+        global_pos = progress.global_position(epoch, step, self._plan_iters)
         self._last_save_pos = (int(epoch), int(step))
         self._last_save_global = global_pos
         self.status.update({
@@ -1040,7 +981,7 @@ class ManagedSession:
             },
             'durable_completed_batches': global_pos,
         })
-        self.append_metric({'event': 'verified_save', 'gid': gid})
+        self.append_metric(self._metrics.verified_save_extra(gid))
         self._flush(force=True, derived=True)
 
     def has_verified_save_at(self, epoch, step):
@@ -1358,10 +1299,9 @@ class ManagedSession:
         return 'continue'
 
     def _freeze_pause(self):
-        if self._active_started is not None:
-            self._active_offset += max(0.0, time.monotonic() - self._active_started)
+        self._active_offset, self._paused_at = progress.freeze_pause(
+            self._active_offset, self._active_started, clock=time)
         self._active_started = None
-        self._paused_at = time.monotonic()
 
     def _wait_while_paused(self, epoch, step, verify_fn):
         last_hb = 0.0
@@ -1412,7 +1352,7 @@ class ManagedSession:
 
     def _resume_paused_clock(self):
         self._paused_at = None
-        self._active_started = time.monotonic()
+        self._active_started = progress.resume_paused_clock(clock=time)
 
     def finish_completed(self, publication=None):
         pending = list(self._pending.items())
@@ -1430,7 +1370,7 @@ class ManagedSession:
         })
         self._set_transition('complete', [rid for rid, _req in pending],
                              gid=self._verified_gid())
-        self.append_metric({'event': 'completed'})
+        self.append_metric(self._metrics.completed_extra())
         with _ControlLock(self.run_dir):
             self._flush(force=True, derived=True)
             self._settle_unread_requests_locked(
@@ -1510,44 +1450,10 @@ class ManagedSession:
 
     # ---- status / rendering ----
     def _derived(self):
-        epochs = self._plan_epochs or int(self.status.get('epochs') or 0)
-        iters = self._plan_iters or int(self.status.get('iters_per_epoch') or 0)
-        epoch_idx = int(self.status.get('epoch') or 1) - 1
-        step = int(self.status.get('batch') or 0)
-        if epochs > 0 and iters > 0:
-            prog = self.progress_numbers(max(epoch_idx, 0), step, epochs, iters)
-        else:
-            prog = {
-                'total_batches': int(self.status.get('total_batches') or 0),
-                'global_completed_batches': int(self.status.get('global_completed_batches') or 0),
-                'remaining_batches': int(self.status.get('remaining_batches') or 0),
-                'overall_percent': 0.0, 'epoch_percent': 0.0,
-            }
-        elapsed = self.active_elapsed()
-        processed_total = int(self.status.get('processed_batches_total') or 0)
-        rate = None
-        if processed_total >= 2 and elapsed >= 0.05:
-            rate = processed_total / elapsed
-        remaining = int(prog.get('remaining_batches') or 0)
-        eta = (remaining / rate) if (rate and rate > 0) else None
-        wall = time.time()
-        return {
-            'overall_percent': prog.get('overall_percent'),
-            'epoch_percent': prog.get('epoch_percent'),
-            'total_batches': prog.get('total_batches'),
-            'global_completed_batches': prog.get('global_completed_batches'),
-            'remaining_batches': remaining,
-            'active_elapsed_seconds': round(elapsed, 3),
-            'throughput_batches_per_sec': round(rate, 4) if rate else None,
-            'eta_seconds': round(eta, 2) if eta is not None else None,
-            'eta_text': ('unknown' if eta is None else '%ds' % int(round(eta))),
-            'last_status_update': self.status.get('last_status_update'),
-            'last_status_update_unix': self.status.get('last_status_update_unix'),
-            'last_status_age_seconds': round(wall - float(self.status.get('last_status_update_unix') or wall), 3),
-            'stale': (self.state in ACTIVE_STATES and
-                      wall - float(self.status.get('last_status_update_unix') or wall) >
-                      self.STALE_THRESHOLD),
-        }
+        return progress.derived_fields(
+            self.status, self.state, self._active_offset, self._active_started,
+            self._paused_at, self._plan_epochs, self._plan_iters, self.STALE_THRESHOLD,
+            clock=time)
 
     def _flush(self, force=False, derived=False):
         if self._closed:
@@ -1568,56 +1474,12 @@ class ManagedSession:
 
     @staticmethod
     def bar(fraction, width=30):
-        fraction = max(0.0, min(1.0, float(fraction)))
-        filled = int(round(fraction * width))
-        return '[' + ('#' * filled) + ('-' * (width - filled)) + ']'
+        return progress.bar(fraction, width=width)
 
     @classmethod
     def render_progress(cls, status):
         """Two progress bars and confirmed state, safe for UTF-8 or redirected output."""
-        def pct(v):
-            return float(v or 0.0)
-        prog = cls.progress_numbers(int(status.get('epoch') or 1) - 1,
-                                    int(status.get('batch') or 0),
-                                    int(status.get('epochs') or 0),
-                                    int(status.get('iters_per_epoch') or 0)) \
-            if status.get('epochs') and status.get('iters_per_epoch') else {}
-        overall_frac = pct(prog.get('overall_percent', status.get('overall_percent'))) / 100.0
-        epoch_frac = pct(prog.get('epoch_percent', status.get('epoch_percent'))) / 100.0
-        save = status.get('last_verified_save') or {}
-        save_pos = '%s/%s @ %s' % (save.get('epoch'), save.get('batch'), save.get('time')) \
-            if save else 'none'
-        val = status.get('validation_loss')
-        val_text = ('%.4f' % val) if isinstance(val, (int, float)) else \
-            ('unavailable' if 'unavailable' in str(status.get('validation_status', '')) else
-             str(status.get('validation_status') or 'unavailable'))
-        lines = [
-            'run %s | stage %s | state %s' % (status.get('run_id'), status.get('stage'),
-                                              status.get('state')),
-            'overall %s %5.1f%%  %s/%s completed  %s remaining' % (
-                cls.bar(overall_frac), pct(prog.get('overall_percent')), prog.get('global_completed_batches'),
-                prog.get('total_batches'), prog.get('remaining_batches')),
-            'epoch   %s %5.1f%%  epoch %s/%s batch %s/%s' % (
-                cls.bar(epoch_frac), pct(prog.get('epoch_percent')), status.get('epoch'),
-                status.get('epochs'), status.get('batch'), status.get('iters_per_epoch')),
-            'attempt %s | optimizer attempts %s | successful updates %s' % (
-                status.get('attempt_id'), status.get('optimizer_attempts'), status.get('successful_updates')),
-            'loss %s | aux_loss %s | lr %s | validation_loss %s' % (
-                status.get('training_loss'), status.get('aux_loss'), status.get('lr'), val_text),
-            'durable save %s | durable completed %s | published_completion %s' % (
-                save_pos, status.get('durable_completed_batches'),
-                bool(status.get('published_completion'))),
-            'last status %s | stale %s | throughput %s | active %ss | ETA %s' % (
-                status.get('last_status_update'), bool(status.get('stale')),
-                status.get('throughput_batches_per_sec'), status.get('active_elapsed_seconds'),
-                status.get('eta_text', 'unknown')),
-        ]
-        if status.get('pending_request'):
-            pr = status['pending_request']
-            lines.append('pending request %s (%s)' % (pr.get('command'), pr.get('request_id')))
-        if status.get('error'):
-            lines.append('error %s' % status['error'])
-        return '\n'.join(lines)
+        return progress.render_progress(status)
 
     @staticmethod
     def safe_print(text, stream=None):
