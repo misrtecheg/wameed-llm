@@ -523,44 +523,48 @@ class _ControlLock:
         else:
             self.rlock.acquire()
         self.acquired_thread = True
-        counts = getattr(_CONTROL_LOCAL, 'depths', None)
-        if counts is None:
-            counts = {}
-            _CONTROL_LOCAL.depths = counts
-        depth = counts.get(self.path, 0)
-        if depth == 0:
-            os.makedirs(os.path.dirname(self.file), exist_ok=True)
-            lock = RunLock(self.file)
-            limit = self.deadline if self.deadline is not None else time.monotonic() + 10.0
-            while True:
-                if self.deadline is not None and time.monotonic() >= limit:
-                    self.rlock.release()
-                    self.acquired_thread = False
-                    raise _ControlLockDeadline()
-                if lock.acquire():
-                    break
-                remaining = limit - time.monotonic()
-                if self.deadline is not None:
-                    if remaining <= 0:
-                        self.rlock.release()
-                        self.acquired_thread = False
+        try:
+            counts = getattr(_CONTROL_LOCAL, 'depths', None)
+            if counts is None:
+                counts = {}
+            depth = counts.get(self.path, 0)
+            if depth == 0:
+                os.makedirs(os.path.dirname(self.file), exist_ok=True)
+                lock = RunLock(self.file)
+                limit = self.deadline if self.deadline is not None else time.monotonic() + 10.0
+                while True:
+                    if self.deadline is not None and time.monotonic() >= limit:
                         raise _ControlLockDeadline()
-                    time.sleep(min(0.01, remaining))
-                else:
-                    if remaining <= 0:
-                        self.rlock.release()
-                        self.acquired_thread = False
-                        raise SessionError('control channel lock timed out / انتهت مهلة قفل التحكم', 12)
-                    time.sleep(min(0.01, remaining))
-            if self.deadline is not None and time.monotonic() >= limit:
-                lock.release()
-                self.rlock.release()
+                    if lock.acquire():
+                        self.os_lock = lock
+                        self.acquired_os = True
+                        break
+                    remaining = limit - time.monotonic()
+                    if self.deadline is not None:
+                        if remaining <= 0:
+                            raise _ControlLockDeadline()
+                        time.sleep(min(0.01, remaining))
+                    else:
+                        if remaining <= 0:
+                            raise SessionError('control channel lock timed out / انتهت مهلة قفل التحكم', 12)
+                        time.sleep(min(0.01, remaining))
+                if self.deadline is not None and time.monotonic() >= limit:
+                    raise _ControlLockDeadline()
+            counts[self.path] = depth + 1
+            _CONTROL_LOCAL.depths = counts
+            return self
+        except BaseException:
+            if self.acquired_os:
+                self.acquired_os = False
+                lock, self.os_lock = self.os_lock, None
+                try:
+                    lock.release()
+                except Exception:
+                    pass
+            if self.acquired_thread:
                 self.acquired_thread = False
-                raise _ControlLockDeadline()
-            self.os_lock = lock
-            self.acquired_os = True
-        counts[self.path] = depth + 1
-        return self
+                self.rlock.release()
+            raise
 
     def __exit__(self, *exc):
         counts = getattr(_CONTROL_LOCAL, 'depths', {})
