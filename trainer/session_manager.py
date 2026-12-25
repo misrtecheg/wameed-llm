@@ -317,8 +317,8 @@ def run_layout(run_dir):
     }
 
 
-def create_run(runs_root, run_payload, run_id=None):
-    """Create runs/<run_id>/ with immutable run.json and required subdirectories."""
+def _reserve_run_directory(runs_root, run_id=None):
+    """Exclusively reserve a new empty run directory before any metadata is published."""
     root = os.path.abspath(runs_root_path(runs_root))
     os.makedirs(root, exist_ok=True)
     run_id = validate_run_id(run_id or new_run_id())
@@ -327,16 +327,98 @@ def create_run(runs_root, run_payload, run_id=None):
         os.mkdir(rdir)
     except FileExistsError:
         raise SessionError('run id already exists: %s / معرّف التشغيل موجود' % run_id, 2)
+    return run_id, rdir
+
+
+def _create_run_layout(rdir):
     layout = run_layout(rdir)
     for key in ('logs_dir', 'checkpoints_dir', 'exports_dir', 'requests_dir', 'acks_dir'):
         os.makedirs(layout[key], exist_ok=True)
+    return layout
+
+
+def _publish_run_metadata(rdir, run_id, run_payload):
+    layout = run_layout(rdir)
     payload = dict(run_payload)
     payload.update({'schema': RUN_SCHEMA, 'run_id': run_id, 'session_id': run_id,
                     'created_at': utc_now_iso()})
     atomic_write_json(layout['run_json'], payload)
     with open(layout['metrics_jsonl'], 'a', encoding='utf-8'):
         pass
+    return payload
+
+
+def _unwind_reserved_run(rdir, lock_path=None):
+    """Remove only the known reservation resources created by this launch."""
+    layout = run_layout(rdir)
+    for key in ('run_json', 'status_json', 'metrics_jsonl'):
+        try:
+            os.remove(layout[key])
+        except OSError:
+            pass
+    if lock_path:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+    for key in ('requests_dir', 'acks_dir', 'control_dir', 'logs_dir',
+                'checkpoints_dir', 'exports_dir'):
+        try:
+            os.rmdir(layout[key])
+        except OSError:
+            pass
+    try:
+        os.rmdir(rdir)
+    except OSError:
+        pass
+
+
+def create_run(runs_root, run_payload, run_id=None):
+    """Create runs/<run_id>/ with immutable run.json and required subdirectories."""
+    run_id, rdir = _reserve_run_directory(runs_root, run_id)
+    _create_run_layout(rdir)
+    payload = _publish_run_metadata(rdir, run_id, run_payload)
     return run_id, rdir, payload
+
+
+def create_initial_run(runs_root, run_payload, run_id=None, initial_status=None):
+    """Reserve, lock and publish a new run before launch or readiness checks.
+
+    The spawn lock is acquired while the directory is still empty and held until the
+    caller finishes its launch/readiness decision.  A failed initial acquisition fails
+    closed without launching, writing metadata/status, deleting or releasing a foreign
+    lock. / حجز التشغيل الأولي وقفله قبل نشر البيانات الوصفية
+    """
+    run_id, rdir = _reserve_run_directory(runs_root, run_id)
+    lock_path = os.path.join(rdir, 'control', 'spawn.lock')
+    spawn_lock = RunLock(lock_path)
+    try:
+        acquired = spawn_lock.acquire()
+    except BaseException:
+        try:
+            os.rmdir(rdir)
+        except OSError:
+            pass
+        raise
+    if not acquired:
+        try:
+            os.rmdir(rdir)
+        except OSError:
+            pass
+        raise SessionError('another resume/start is already in progress / عملية بدء أخرى جارية', 12)
+    try:
+        _create_run_layout(rdir)
+        payload = _publish_run_metadata(rdir, run_id, run_payload)
+        if initial_status is not None:
+            write_status(runs_root, run_id, initial_status)
+        return run_id, rdir, payload, spawn_lock
+    except BaseException:
+        try:
+            spawn_lock.release()
+        except Exception:
+            pass
+        _unwind_reserved_run(rdir, lock_path)
+        raise
 
 
 def load_run(runs_root, run_id):

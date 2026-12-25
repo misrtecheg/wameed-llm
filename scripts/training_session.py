@@ -500,8 +500,6 @@ def cmd_start(args):
     }
     run_id = raw.pop('_run_id', None) or run_id_preview
     run_id = sm.validate_run_id(run_id_preview)
-    run_id, run_dir, run = sm.create_run(runs_root, run_payload, run_id=run_id)
-    # Also store the real run_dir path if preview matched (it does for generated/explicit id).
     attempt_id = sm.new_attempt_id()
     status = {
         'schema': sm.STATUS_SCHEMA, 'run_id': run_id, 'stage': stage,
@@ -519,15 +517,14 @@ def cmd_start(args):
         'last_status_update': sm.utc_now_iso(), 'last_status_update_unix': time.time(),
         'active_elapsed_seconds': 0.0, 'processed_batches_total': 0,
     }
-    sm.write_status(runs_root, run_id, status)
-    lock = sm.RunLock(os.path.join(run_dir, 'control', 'spawn.lock'))
-    lock.acquire()
+    run_id, run_dir, run, spawn_lock = sm.create_initial_run(
+        runs_root, run_payload, run_id=run_id, initial_status=status)
     try:
         proc, log_path, cmd = sm.spawn_trainer(run, attempt_id, resume=False)
         outcome = sm.attempt_start_outcome(run_dir, attempt_id, proc=proc, deadline=deadline)
         return _emit_startup_outcome(run_id, stage, attempt_id, outcome, proc, run_dir)
     finally:
-        lock.release()
+        spawn_lock.release()
 
 
 def _status_payload(runs_root, run_id):
