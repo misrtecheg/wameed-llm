@@ -13,7 +13,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wameed.config import paths  # noqa: E402
-from wameed.runtime.sessions import control, metrics, progress, registry, state  # noqa: E402
+from wameed.runtime.sessions import control, metrics, progress, registry, session, state  # noqa: E402
 
 
 class _Clock:
@@ -462,6 +462,79 @@ class SessionCollaboratorTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn('no request with id missing-id', ctx.exception.msg)
 
+    def test_training_session_composes_explicit_dependencies_and_counters(self):
+        import trainer.session_manager as sm
+
+        self.assertTrue(issubclass(sm.ManagedSession, session.TrainingSession))
+        self.assertNotIn('on_batch', sm.ManagedSession.__dict__)
+        self.assertNotIn('acquire', sm.ManagedSession.__dict__)
+
+        runs_root = os.path.join(self.tmp, 'runs-composed')
+        rid, rdir, _published = registry.create_run(
+            runs_root, {'stage': 'pretrain'}, run_id='composed-run')
+        clock = _Clock(12.0, 120.0)
+        base = session.SessionDependencies(clock=clock)
+        applied_checks = []
+
+        def recording_ack(run_dir, request_id, command, target_attempt, status,
+                          reason='', **fields):
+            if status == 'applied':
+                on_disk = registry.read_json(
+                    os.path.join(run_dir, 'status.json'), {}) or {}
+                applied_checks.append(
+                    (request_id, command, on_disk.get('state'), fields.get('batch')))
+            return base.write_ack(run_dir, request_id, command, target_attempt,
+                                  status, reason, **fields)
+
+        deps = session.SessionDependencies(clock=clock, write_ack=recording_ack)
+        ts = session.TrainingSession(rdir, rid, 'att-composed', 'pretrain', deps=deps)
+        self.assertIs(ts._deps, deps)
+        self.assertIs(ts._deps.clock, clock)
+        self.assertEqual(ts.layout, registry.run_layout(os.path.abspath(rdir)))
+        # Supplied counters are accepted directly without parsing any checkpoint/weights.
+        ts.begin_training(2, 8, 0, 0, resume_position=(0, 4), resume_gid='g4',
+                          processed_total=4,
+                          counters={'optimizer_attempts': 7, 'successful_updates': 6})
+        self.assertEqual(ts.state, 'running')
+        self.assertEqual((ts.status['optimizer_attempts'], ts.status['successful_updates']),
+                         (7, 6))
+        self.assertEqual(ts.counters_snapshot(),
+                         {'optimizer_attempts': 7, 'successful_updates': 6})
+        self.assertEqual(ts.status['durable_completed_batches'], 4)
+        self.assertEqual(ts.last_save_position(), (0, 4))
+
+        control.create_request(rdir, rid, 'pause', 'att-composed', request_id='pause-4')
+        ts.poll_requests()
+        self.assertEqual([r['request_id'] for r in ts.has_pending('pause')], ['pause-4'])
+        verified = []
+        waited = []
+
+        def verify():
+            verified.append(True)
+            return True
+
+        ts._wait_while_paused = lambda epoch, step, verify_fn: waited.append(
+            (epoch, step, verify_fn is verify)) or 'resume'
+        self.assertEqual(ts.act_on_boundary(0, 4, 2, 8, verify_fn=verify), 'continue')
+        self.assertEqual(verified, [True])
+        self.assertEqual(waited, [(0, 4, True)])
+        self.assertEqual(ts.state, 'paused')
+        # The composed ack dependency observed paused state already persisted at batch 4.
+        self.assertEqual(applied_checks, [('pause-4', 'pause', 'paused', 4)])
+        persisted = registry.read_json(os.path.join(rdir, 'status.json'), {})
+        self.assertEqual(persisted['state'], 'paused')
+        self.assertEqual(persisted['last_transition']['command'], 'pause')
+        self.assertEqual((persisted['last_transition']['epoch'],
+                          persisted['last_transition']['batch']), (0, 4))
+        clock.mono = 44.0
+        ts.on_batch(0, 5, 2, 8, loss=1.5, aux_loss=0.2, lr=0.01,
+                    optimizer_attempt=True, update_applied=True, boundary=True)
+        self.assertEqual(ts.status['processed_batches_total'], 5)
+        self.assertEqual((ts.status['optimizer_attempts'], ts.status['successful_updates']),
+                         (8, 7))
+        self.assertEqual(ts.status['global_completed_batches'], 5)
+        self.assertIn('training_loss', ts.status)
+
     def test_sessions_modules_import_lightweight_without_writes(self):
         probe = (
             "import os, sys\n"
@@ -472,6 +545,7 @@ class SessionCollaboratorTests(unittest.TestCase):
             "import wameed.runtime.sessions.progress\n"
             "import wameed.runtime.sessions.metrics\n"
             "import wameed.runtime.sessions.control\n"
+            "import wameed.runtime.sessions.session\n"
             "forbidden = sorted(name for name in sys.modules\n"
             "    if name.split('.')[0] in {'torch', 'datasets', 'transformers',\n"
             "                              'trainer', 'scripts', 'model', 'dataset'})\n"
