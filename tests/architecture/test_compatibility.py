@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -384,6 +385,83 @@ class EntrypointCompatibilityTests(unittest.TestCase):
                 msg=problems,
             )
             self.assertFalse(any("missing expected stdout" in p for p in problems))
+
+    def test_checkout_owns_tests_package_with_unrelated_regular_tests_package(self) -> None:
+        local_initializer = (PROJECT_ROOT / "tests" / "__init__.py").resolve()
+        command_tails = (
+            (
+                "trainer/test_p4_progress.py",
+                "P4ProgressTests.test_progress_numbers_exact_spec_example",
+            ),
+            (
+                "dataset/test_sft_corpus.py",
+                "DataTests.test_single_sentence",
+            ),
+            (
+                "tests/unit/test_session_control.py",
+                "P4ControlTests.test_pause_expiry_after_last_replace_retry",
+            ),
+            (
+                "-m",
+                "unittest",
+                "-v",
+                "tests.unit.test_session_control.P4ControlTests."
+                "test_restart_expiry_after_last_replace_retry",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            foreign_root = Path(tmp)
+            foreign_package = foreign_root / "tests"
+            foreign_package.mkdir()
+            (foreign_package / "__init__.py").write_text("", encoding="utf-8")
+            child_env = _clean_env()
+            child_env["PYTHONPATH"] = str(foreign_root)
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-S",
+                    "-c",
+                    "import tests; print(tests.__file__)",
+                ],
+                cwd=str(PROJECT_ROOT),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=DEFAULT_TIMEOUT,
+                check=False,
+            )
+            self.assertEqual(
+                0,
+                probe.returncode,
+                msg=f"stdout={probe.stdout}\nstderr={probe.stderr}",
+            )
+            self.assertEqual(
+                local_initializer,
+                Path(probe.stdout.strip()).resolve(),
+                msg=f"stdout={probe.stdout}\nstderr={probe.stderr}",
+            )
+            for tail in command_tails:
+                with self.subTest(command=" ".join(tail)):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-S", *tail],
+                        cwd=str(PROJECT_ROOT),
+                        env=child_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=DEFAULT_TIMEOUT,
+                        check=False,
+                    )
+                    output = result.stdout + result.stderr
+                    self.assertEqual(0, result.returncode, msg=output)
+                    ran = re.search(r"(?m)^Ran (\d+) tests? in ", output)
+                    self.assertIsNotNone(ran, msg=output)
+                    self.assertEqual("1", ran.group(1), msg=output)
+                    self.assertRegex(output, r"(?m)^OK\r?$")
 
 
 if __name__ == "__main__":
