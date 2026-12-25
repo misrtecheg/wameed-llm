@@ -74,9 +74,15 @@ class OwnershipGuard:
                 return False
             self._held_thread = True
         try:
+            allow_attempt = immediate
             while True:
+                if deadline is not None and not allow_attempt:
+                    if clock.monotonic() >= deadline:
+                        self.release()
+                        return False
                 if self._try_os_lock():
                     return True
+                allow_attempt = False
                 if deadline is None:
                     clock.sleep(0.005)
                     continue
@@ -277,19 +283,32 @@ def write_lock_owner(lp, token):
     HELD_TOKEN_PIDS[lp] = os.getpid()
 
 
-def try_acquire_under_guard(lp, token, stale_check):
+def _attempt_within_budget(deadline, clock, immediate):
+    return deadline is None or immediate or clock.monotonic() < deadline
+
+
+def try_acquire_under_guard(lp, token, stale_check, deadline=None, clock=time,
+                            immediate=False):
+    if not _attempt_within_budget(deadline, clock, immediate):
+        return False
     try:
         write_lock_owner(lp, token)
         return True
     except FileExistsError:
         pass
+    if not _attempt_within_budget(deadline, clock, immediate):
+        return False
     if not stale_check(lp):
+        return False
+    if not _attempt_within_budget(deadline, clock, immediate):
         return False
     try:
         os.remove(lp)
     except FileNotFoundError:
         pass
     except OSError:
+        return False
+    if not _attempt_within_budget(deadline, clock, immediate):
         return False
     try:
         write_lock_owner(lp, token)
@@ -304,18 +323,25 @@ def acquire_checkpoint_lock(lock_path, timeout, stale_check, clock=time):
     Returns the acquisition token on success, or ``None`` when the budget expires or
     stale reclamation is still denied. The caller maps ``None`` to its domain error.
     """
-    deadline = clock.monotonic() + max(0.0, float(timeout))
+    timeout_value = max(0.0, float(timeout))
+    deadline = clock.monotonic() + timeout_value
+    immediate_budget = timeout_value <= 0.0
     token = uuid.uuid4().hex
     guard = OwnershipGuard(checkpoint_lock_guard_path(lock_path))
     first = True
     while True:
-        if guard.acquire(deadline=deadline, immediate=first, clock=clock):
+        if guard.acquire(deadline=deadline, immediate=first and immediate_budget,
+                         clock=clock):
             try:
-                if try_acquire_under_guard(lock_path, token, stale_check):
+                if try_acquire_under_guard(
+                        lock_path, token, stale_check, deadline=deadline,
+                        clock=clock, immediate=first and immediate_budget):
                     return token
             finally:
                 guard.release()
         first = False
+        if immediate_budget:
+            return None
         remaining = deadline - clock.monotonic()
         if remaining <= 0:
             return None

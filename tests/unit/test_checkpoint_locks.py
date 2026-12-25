@@ -171,6 +171,252 @@ else:
 '''
 
 
+GUARD_WORKER = r'''import os
+import sys
+
+ROOT = os.environ['P55R1_ROOT']
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from wameed.storage.locks import OwnershipGuard
+
+guard = OwnershipGuard(os.environ['P55R1_GUARD'])
+if not guard.acquire():
+    print('GUARD_FAILED', flush=True)
+    sys.exit(2)
+print('GUARD_READY', flush=True)
+try:
+    for line in sys.stdin:
+        if line.strip() == 'GO':
+            guard.release()
+            print('GUARD_RELEASED', flush=True)
+            break
+finally:
+    guard.release()
+'''
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+        self.wall_base = time.time()
+        self.on_sleep = None
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.wall_base + self.now
+
+    def sleep(self, seconds):
+        seconds = float(seconds)
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.on_sleep is not None:
+            self.on_sleep(self)
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+
+
+class AcquisitionDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='p55r1_deadline_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _write_script(self, name, source):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(source)
+        return path
+
+    def _orphan(self, lp, clock):
+        with open(lp, 'wb'):
+            pass
+        old = clock.time() - 30.0
+        os.utime(lp, (old, old))
+        return _read_bytes(lp)
+
+    def _assert_guard_free(self, lp, clock):
+        guard = storage_locks.OwnershipGuard(
+            storage_locks.checkpoint_lock_guard_path(lp))
+        self.assertTrue(guard.acquire(deadline=clock.monotonic() + 1.0, clock=clock))
+        guard.release()
+
+    def test_guard_retry_after_deadline_sleep_cannot_publish(self):
+        lp = os.path.join(self.tmp, 'guard_busy.wlock')
+        guard_path = storage_locks.checkpoint_lock_guard_path(lp)
+        script = self._write_script('guard_worker.py', GUARD_WORKER)
+        holder = _Child(script, _clean_env(P55R1_GUARD=guard_path))
+        self.addCleanup(holder.close)
+        self.assertEqual(holder.expect_line(timeout=60.0), 'GUARD_READY')
+        clock = _FakeClock()
+        target = 0.01
+        released = {'done': False}
+
+        def release_at_deadline(current):
+            if not released['done'] and current.now >= target - 1e-12:
+                released['done'] = True
+                holder.send('GO')
+                self.assertEqual(holder.expect_line(timeout=30.0), 'GUARD_RELEASED')
+                self.assertEqual(holder.wait(timeout=30.0), 0)
+
+        clock.on_sleep = release_at_deadline
+        token = storage_locks.acquire_checkpoint_lock(
+            lp, target, lambda p: self.fail('stale check must not run'), clock=clock)
+        self.assertTrue(released['done'])
+        self.assertTrue(token is None, 'expired attempt must not publish an owner')
+        self.assertFalse(os.path.exists(lp))
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+        self.assertEqual(clock.sleeps, [0.005, 0.005])
+        self._assert_guard_free(lp, clock)
+
+    def test_slow_stale_check_expiry_preserves_orphan(self):
+        clock = _FakeClock()
+        lp = os.path.join(self.tmp, 'slow_stale.wlock')
+        before = self._orphan(lp, clock)
+
+        def slow_stale(path):
+            result = storage_locks.lock_is_stale(path, clock=clock)
+            clock.advance(0.5)
+            return result
+
+        token = storage_locks.acquire_checkpoint_lock(
+            lp, 0.01, slow_stale, clock=clock)
+        self.assertTrue(token is None, 'expired attempt must not publish an owner')
+        self.assertTrue(os.path.exists(lp))
+        self.assertEqual(_read_bytes(lp), before)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_PIDS)
+        self.assertEqual(clock.sleeps, [])
+        self._assert_guard_free(lp, clock)
+
+        reacquired = storage_locks.acquire_checkpoint_lock(
+            lp, 0.1, lambda p: storage_locks.lock_is_stale(p, clock=clock),
+            clock=clock)
+        self.assertIsNotNone(reacquired)
+        self.assertTrue(storage_locks.release_checkpoint_lock(
+            lp, token=reacquired, clock=clock))
+        self.assertFalse(os.path.exists(lp))
+
+    def test_positive_deadline_just_inside_succeeds_and_exact_expiry_refuses(self):
+        clock = _FakeClock()
+        inside_lp = os.path.join(self.tmp, 'just_inside.wlock')
+        self._orphan(inside_lp, clock)
+        inside_guard = storage_locks.checkpoint_lock_guard_path(inside_lp)
+
+        def stale_inside(path):
+            result = storage_locks.lock_is_stale(path, clock=clock)
+            clock.advance(0.009)
+            return result
+
+        token = storage_locks.acquire_checkpoint_lock(
+            inside_lp, 0.01, stale_inside, clock=clock)
+        self.assertIsNotNone(token)
+        owner = json.loads(_read_bytes(inside_lp).decode('utf-8'))
+        self.assertEqual(owner, {'pid': os.getpid(), 'token': token})
+        self.assertEqual(storage_locks.HELD_TOKEN_LOCKS.get(inside_lp), token)
+        self.assertEqual(storage_locks.HELD_TOKEN_PIDS.get(inside_lp), os.getpid())
+        self.assertTrue(os.path.exists(inside_guard))
+        self.assertEqual(clock.sleeps, [])
+        self.assertTrue(storage_locks.release_checkpoint_lock(
+            inside_lp, token=token, clock=clock))
+        self.assertFalse(os.path.exists(inside_lp))
+        again = storage_locks.acquire_checkpoint_lock(
+            inside_lp, 0.05, lambda p: storage_locks.lock_is_stale(p, clock=clock),
+            clock=clock)
+        self.assertIsNotNone(again)
+        self.assertTrue(storage_locks.release_checkpoint_lock(
+            inside_lp, token=again, clock=clock))
+
+        exact_clock = _FakeClock()
+        exact_lp = os.path.join(self.tmp, 'exact_expiry.wlock')
+        exact_before = self._orphan(exact_lp, exact_clock)
+
+        def stale_exact(path):
+            result = storage_locks.lock_is_stale(path, clock=exact_clock)
+            exact_clock.advance(0.01)
+            return result
+
+        exact_token = storage_locks.acquire_checkpoint_lock(
+            exact_lp, 0.01, stale_exact, clock=exact_clock)
+        self.assertTrue(exact_token is None,
+                        'expired attempt must not publish an owner')
+        self.assertTrue(os.path.exists(exact_lp))
+        self.assertEqual(_read_bytes(exact_lp), exact_before)
+        self.assertNotIn(exact_lp, storage_locks.HELD_TOKEN_LOCKS)
+        self.assertNotIn(exact_lp, storage_locks.HELD_TOKEN_PIDS)
+        self.assertEqual(exact_clock.sleeps, [])
+        self._assert_guard_free(exact_lp, exact_clock)
+        recovered = storage_locks.acquire_checkpoint_lock(
+            exact_lp, 0.02, lambda p: storage_locks.lock_is_stale(p, clock=exact_clock),
+            clock=exact_clock)
+        self.assertIsNotNone(recovered)
+        self.assertTrue(storage_locks.release_checkpoint_lock(
+            exact_lp, token=recovered, clock=exact_clock))
+
+    def test_zero_timeout_single_attempt_recovers_safe_orphan(self):
+        lp = os.path.join(self.tmp, 'zero_recover.wlock')
+        with open(lp, 'wb'):
+            pass
+        old = time.time() - 30.0
+        os.utime(lp, (old, old))
+        token = storage_locks.acquire_checkpoint_lock(
+            lp, 0.0, lambda p: storage_locks.lock_is_stale(p))
+        self.assertIsNotNone(token)
+        owner = json.loads(_read_bytes(lp).decode('utf-8'))
+        self.assertEqual(owner, {'pid': os.getpid(), 'token': token})
+        guard_path = storage_locks.checkpoint_lock_guard_path(lp)
+        self.assertTrue(storage_locks.release_checkpoint_lock(lp, token=token))
+        self.assertFalse(os.path.exists(lp))
+        self.assertTrue(os.path.exists(guard_path))
+        again = storage_locks.acquire_checkpoint_lock(
+            lp, 0.0, lambda p: storage_locks.lock_is_stale(p))
+        self.assertIsNotNone(again)
+        self.assertTrue(storage_locks.release_checkpoint_lock(lp))
+        self.assertTrue(os.path.exists(guard_path))
+
+    def test_zero_timeout_busy_guard_is_one_nonblocking_attempt(self):
+        lp = os.path.join(self.tmp, 'zero_busy.wlock')
+        guard_path = storage_locks.checkpoint_lock_guard_path(lp)
+        script = self._write_script('guard_worker_zero.py', GUARD_WORKER)
+        holder = _Child(script, _clean_env(P55R1_GUARD=guard_path))
+        self.addCleanup(holder.close)
+        self.assertEqual(holder.expect_line(timeout=60.0), 'GUARD_READY')
+        clock = _FakeClock()
+        token = storage_locks.acquire_checkpoint_lock(
+            lp, 0.0, lambda p: self.fail('stale check must not run'), clock=clock)
+        self.assertTrue(token is None, 'expired attempt must not publish an owner')
+        self.assertFalse(os.path.exists(lp))
+        self.assertEqual(clock.sleeps, [])
+        self.assertNotIn(lp, storage_locks.HELD_TOKEN_LOCKS)
+        holder.send('GO')
+        self.assertEqual(holder.expect_line(timeout=30.0), 'GUARD_RELEASED')
+        self.assertEqual(holder.wait(timeout=30.0), 0)
+
+    def test_completed_publication_is_not_reported_as_timeout(self):
+        clock = _FakeClock()
+        lp = os.path.join(self.tmp, 'slow_publish.wlock')
+        real_write = storage_locks.write_lock_owner
+
+        def slow_write(path, token):
+            real_write(path, token)
+            clock.advance(1.0)
+
+        with mock.patch.object(storage_locks, 'write_lock_owner',
+                               side_effect=slow_write):
+            token = storage_locks.acquire_checkpoint_lock(
+                lp, 0.005, lambda p: False, clock=clock)
+        self.assertIsNotNone(token)
+        owner = json.loads(_read_bytes(lp).decode('utf-8'))
+        self.assertEqual(owner, {'pid': os.getpid(), 'token': token})
+        self.assertEqual(storage_locks.HELD_TOKEN_LOCKS.get(lp), token)
+        self.assertEqual(clock.sleeps, [])
+        self.assertTrue(storage_locks.release_checkpoint_lock(
+            lp, token=token, clock=clock))
+
+
 class CheckpointReleaseOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='p55r1_release_')
