@@ -36,6 +36,15 @@ def emit(*parts):
     print(' '.join(str(p) for p in parts), flush=True)
 
 
+if mode == 'ready_attempt':
+    emit('READY')
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(3)
+    if line.strip() != 'START':
+        sys.exit(4)
+    mode = 'attempt'
+
 if mode == 'suspend':
     original_stale = tu._lock_stale
     state = {'armed': True}
@@ -233,23 +242,33 @@ class CheckpointLockIntegrationTests(unittest.TestCase):
         os.utime(lp, (old, old))
         orphan = _read_bytes(lp)
 
+        # Start B before A so B's heavy imports finish before A's acquisition
+        # deadline begins; B's timer and attempt start only on START.
+        contender = self._worker(P55_MODE='ready_attempt', P55_BASE=base, P55_TIMEOUT='0.35')
+        ready = contender.expect(lambda line: line == 'READY' or line.startswith(('ACQUIRED', 'RESUME_ERR')))
+        self.assertEqual(ready, 'READY', ready)
+        self.assertEqual(_read_bytes(lp), orphan)
+        self.assertFalse(os.path.exists(base))
+        self.assertFalse(os.path.exists(lp + '.guard'))
+
         holder = self._worker(P55_MODE='suspend', P55_BASE=base, P55_TIMEOUT='5.0')
         first = holder.expect(lambda line: line == 'STALE_VERDICT' or line.startswith(('ACQUIRED', 'RESUME_ERR')))
         self.assertEqual(first, 'STALE_VERDICT', first)
+        contender.send('START')
 
         # While A holds the short guard between stale verdict and reclamation, B must fail
         # within its own bounded budget and must not touch the orphaned lock file.
-        contender = self._worker(P55_MODE='attempt', P55_BASE=base, P55_TIMEOUT='0.35')
         loser = contender.expect(lambda line: line.startswith(('ACQUIRED', 'RESUME_ERR')))
         self.assertTrue(loser.startswith('RESUME_ERR 10 '), loser)
         self.assertLess(float(loser.split()[2]), 5.0, loser)
         self.assertEqual(_read_bytes(lp), orphan)
         self.assertFalse(os.path.exists(base))
-        contender.close()
 
         holder.send('GO')
         acquired = holder.expect(lambda line: line.startswith(('ACQUIRED', 'RESUME_ERR')))
         self.assertTrue(acquired.startswith('ACQUIRED '), acquired)
+        self.assertEqual(contender.wait(timeout=90.0), 10)
+        contender.close()
         holder_pid = int(acquired.split()[1])
         owner, winner_bytes = _read_owner(lp)
         self.assertEqual(owner['pid'], holder_pid)
