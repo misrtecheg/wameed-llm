@@ -13,7 +13,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wameed.config import paths  # noqa: E402
-from wameed.runtime.sessions import metrics, progress, registry, state  # noqa: E402
+from wameed.runtime.sessions import control, metrics, progress, registry, state  # noqa: E402
 
 
 class _Clock:
@@ -346,6 +346,122 @@ class SessionCollaboratorTests(unittest.TestCase):
             rows = [json.loads(line) for line in fh]
         self.assertEqual(rows, [row, val_row])
 
+    def test_control_lock_depth_unwind_and_request_priority(self):
+        runs_root = os.path.join(self.tmp, 'runs-priority')
+        rid, rdir, _published = registry.create_run(
+            runs_root, {'stage': 'pretrain'}, run_id='priority-run')
+        self.assertEqual(rid, 'priority-run')
+        abs_dir = os.path.abspath(rdir)
+        with control.ControlLock(rdir):
+            self.assertEqual(control.CONTROL_LOCAL.depths[abs_dir], 1)
+            with control.ControlLock(rdir):
+                self.assertEqual(control.CONTROL_LOCAL.depths[abs_dir], 2)
+            self.assertEqual(control.CONTROL_LOCAL.depths[abs_dir], 1)
+        self.assertNotIn(abs_dir, getattr(control.CONTROL_LOCAL, 'depths', {}) or {})
+        with self.assertRaises(state.ControlLockDeadline):
+            with control.ControlLock(rdir, deadline=0.0):
+                pass
+        self.assertNotIn(abs_dir, getattr(control.CONTROL_LOCAL, 'depths', {}) or {})
+
+        def req(request_id, command, **overrides):
+            payload = {'request_id': request_id, 'command': command,
+                       'run_id': 'run-1', 'target_attempt': 'att-1'}
+            payload.update(overrides)
+            return payload
+
+        self.assertEqual(
+            control.evaluate_request(req('a1', 'save'), 'run-1', 'att-1', 'running', {}),
+            ('accept', ''))
+        self.assertEqual(
+            control.evaluate_request(req('a2', 'bogus'), 'run-1', 'att-1', 'running', {}),
+            ('reject', 'unknown command'))
+        self.assertEqual(
+            control.evaluate_request(req('a3', 'save'), 'run-2', 'att-1', 'running', {}),
+            ('reject', 'command targets another run'))
+        self.assertEqual(
+            control.evaluate_request(req('a4', 'save', target_attempt='att-2'),
+                                     'run-1', 'att-1', 'running', {}),
+            ('reject', 'stale command for another attempt'))
+        self.assertEqual(
+            control.evaluate_request(req('a5', 'save'), 'run-1', 'att-1', 'stopped', {}),
+            ('reject', 'run is not running or paused'))
+        self.assertEqual(
+            control.evaluate_request(req('a6', 'resume'), 'run-1', 'att-1', 'running', {}),
+            ('reject', 'run is not paused'))
+        self.assertEqual(
+            control.evaluate_request(req('a7', 'pause'), 'run-1', 'att-1', 'paused', {}),
+            ('reject', 'run is already paused'))
+        pending = {'s1': req('s1', 'stop'), 'p1': req('p1', 'pause'),
+                   'v1': req('v1', 'save')}
+        self.assertEqual(
+            control.evaluate_request(req('p2', 'pause'), 'run-1', 'att-1', 'running', pending),
+            ('reject', 'stop takes precedence over pause'))
+        rejected = []
+        control.reject_superseded_pauses(
+            pending, lambda pid, preq: rejected.append((pid, preq['command'])))
+        self.assertEqual(rejected, [('p1', 'pause')])
+        self.assertEqual(sorted(pending), ['s1', 'v1'])
+
+    def test_control_reserves_settles_once_and_retries_by_observation(self):
+        runs_root = os.path.join(self.tmp, 'runs-control')
+        store = registry.JsonPersistence()
+        rid, rdir, _published = registry.create_run(
+            runs_root, {'stage': 'pretrain'}, run_id='control-run', store=store)
+        registry.write_status(
+            runs_root, rid,
+            {'stage': 'pretrain', 'state': 'stopped', 'attempt_id': 'att-old'}, store=store)
+        req, ack = control.reserve_restart_request(
+            rdir, rid, 'restart-1', 'att-new', previous_attempt='att-old', store=store)
+        self.assertEqual(req['operation'], state.RESTART_OPERATION)
+        self.assertEqual(req['previous_attempt'], 'att-old')
+        self.assertEqual((ack['status'], ack['target_attempt'], ack['ready']),
+                         ('accepted', 'att-new', False))
+        with self.assertRaises(state.SessionError) as ctx:
+            control.reserve_restart_request(rdir, rid, 'restart-1', 'att-new', store=store)
+        self.assertEqual(ctx.exception.code, 2)
+        op = control.read_resume_operation(rdir, rid, 'restart-1', store=store)
+        self.assertTrue(op['restart'])
+        self.assertEqual(op['target_attempt'], 'att-new')
+
+        # A retry of the retained id observes the original operation, never reissues it.
+        observed = control.wait_existing_request(
+            rdir, rid, 'restart-1', 'resume', 0.0, store=store)
+        self.assertFalse(observed['terminal'])
+        self.assertEqual(observed['target_attempt'], 'att-new')
+        with self.assertRaises(state.SessionError) as ctx:
+            control.wait_existing_request(rdir, rid, 'restart-1', 'save', 0.0, store=store)
+        self.assertEqual(ctx.exception.code, 2)
+
+        settled = control.settle_restart_request(
+            rdir, 'restart-1', 'att-new', 'applied', '',
+            ready=True, state='running', store=store)
+        self.assertEqual(settled['status'], 'applied')
+        stale = control.settle_restart_request(
+            rdir, 'restart-1', 'att-new', 'error', 'late failure', store=store)
+        self.assertEqual(stale['status'], 'applied')
+        wrong = control.settle_restart_request(
+            rdir, 'restart-1', 'att-other', 'error', 'wrong binding', store=store)
+        self.assertEqual(wrong['status'], 'applied')
+        result = control.retrieve_result(
+            rdir, rid, 'restart-1', 0.0, probe=lambda *a, **k: {}, store=store)
+        self.assertTrue(result['terminal'])
+        self.assertEqual(result['ack']['status'], 'applied')
+        self.assertEqual(result['restart'], True)
+        self.assertEqual(result['command'], 'resume')
+        self.assertEqual(result['target_attempt'], 'att-new')
+
+        retried = control.submit_command(
+            runs_root, rid, 'resume', target_attempt='att-new',
+            request_id='restart-1', timeout=0.0, store=store)
+        self.assertEqual(retried['status'], 'applied')
+        self.assertEqual(
+            sorted(os.listdir(os.path.join(rdir, 'control', 'requests'))),
+            ['restart-1.json'])
+        with self.assertRaises(state.SessionError) as ctx:
+            control.retrieve_result(rdir, rid, 'missing-id', 0.0, store=store)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn('no request with id missing-id', ctx.exception.msg)
+
     def test_sessions_modules_import_lightweight_without_writes(self):
         probe = (
             "import os, sys\n"
@@ -355,6 +471,7 @@ class SessionCollaboratorTests(unittest.TestCase):
             "import wameed.runtime.sessions.registry\n"
             "import wameed.runtime.sessions.progress\n"
             "import wameed.runtime.sessions.metrics\n"
+            "import wameed.runtime.sessions.control\n"
             "forbidden = sorted(name for name in sys.modules\n"
             "    if name.split('.')[0] in {'torch', 'datasets', 'transformers',\n"
             "                              'trainer', 'scripts', 'model', 'dataset'})\n"

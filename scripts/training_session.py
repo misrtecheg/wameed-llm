@@ -579,125 +579,58 @@ def _emit_ack(ack):
 
 
 def _wait_existing_control(rdir, run_id, request_id, command, deadline, runs_root=None):
-    """Handle a duplicate request id without issuing a second action.
-
-    Returns (handled, exit_code).  A request id is bound to the run, command and
-    recorded target attempt; reusing it for another command/run is refused and a
-    retained id always returns its recorded outcome or pending evidence.
-    """
-    ack = sm.read_ack(rdir, request_id)
-    req = sm.read_request(rdir, request_id)
-    if not isinstance(ack, dict) and not isinstance(req, dict):
+    """Handle a duplicate request id without issuing a second action."""
+    result = sm.wait_existing_request(rdir, run_id, request_id, command, deadline)
+    if result is None:
         return False, None
-    cmd_seen = ack.get('command') if isinstance(ack, dict) else req.get('command')
-    target_seen = (ack.get('target_attempt') if isinstance(ack, dict)
-                   else req.get('target_attempt'))
-    if cmd_seen != command or (isinstance(req, dict) and req.get('run_id') != run_id) \
-            or (isinstance(ack, dict) and ack.get('run_id') not in (None, run_id)):
-        raise sm.SessionError(
-            'request id %s was already used for another command/run / معرف الطلب مستخدم سابقًا'
-            % request_id, 2)
-    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return True, _emit_ack(ack)
-    terminal = sm.wait_for_terminal_ack(rdir, request_id, deadline)
-    if isinstance(terminal, dict) and terminal.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return True, _emit_ack(terminal)
-    last = terminal if isinstance(terminal, dict) else (ack if isinstance(ack, dict) else None)
+    if result['terminal']:
+        return True, _emit_ack(result['ack'])
     return True, _emit(
-        _unresolved_payload(run_id, request_id, command, target_seen, last_ack=last,
-                            runs_root=runs_root),
+        _unresolved_payload(run_id, request_id, command, result['target_attempt'],
+                            last_ack=result['ack'], runs_root=runs_root),
         sm.UNRESOLVED_EXIT)
 
 
 def _read_resume_operation(rdir, run_id, request_id):
     """Return an already-bound resume operation for request_id, or None."""
-    ack = sm.read_ack(rdir, request_id)
-    req = sm.read_request(rdir, request_id)
-    if not isinstance(ack, dict) and not isinstance(req, dict):
-        return None
-    cmd_seen = ack.get('command') if isinstance(ack, dict) else req.get('command')
-    if cmd_seen != 'resume':
-        raise sm.SessionError(
-            'request id %s was already used for command %r; cannot resume / '
-            'معرف الطلب مستخدم سابقًا' % (request_id, cmd_seen), 2)
-    if isinstance(req, dict) and req.get('run_id') != run_id:
-        raise sm.SessionError(
-            'request id %s belongs to another run / معرف الطلب لتشغيل آخر' % request_id, 2)
-    if isinstance(ack, dict) and ack.get('run_id') not in (None, run_id):
-        raise sm.SessionError(
-            'request id %s belongs to another run / معرف الطلب لتشغيل آخر' % request_id, 2)
-    target = (ack.get('target_attempt') if isinstance(ack, dict) else None) or \
-        (req.get('target_attempt') if isinstance(req, dict) else None)
-    if not isinstance(target, str) or not target:
-        raise sm.SessionError(
-            'request id %s has no bound attempt / معرف الطلب بلا محاولة مرتبطة' % request_id, 2)
-    operation = ((ack.get('operation') if isinstance(ack, dict) else None) or
-                 (req.get('operation') if isinstance(req, dict) else None))
-    return {'ack': ack if isinstance(ack, dict) else None,
-            'req': req if isinstance(req, dict) else None,
-            'target_attempt': target, 'restart': operation == sm.RESTART_OPERATION}
+    return sm.read_resume_operation(rdir, run_id, request_id)
 
 
 def _settle_restart_from_outcome(rdir, request_id, attempt_id, outcome, proc=None,
                                  deadline=None):
     """Persist the terminal outcome for a reserved restart, if it is terminal."""
-    if outcome.get('ready'):
-        status, reason = 'applied', ''
-    elif outcome.get('outcome') == 'unresolved':
-        return None
-    else:
-        status = 'error'
-        reason = str(outcome.get('error') or outcome.get('reason') or
-                     outcome.get('outcome') or 'startup failed')
-    status_doc = outcome.get('status') if isinstance(outcome.get('status'), dict) else {}
-    pid = status_doc.get('pid') or (proc.pid if proc is not None else None)
-    return sm.settle_restart_request(
-        rdir, request_id, attempt_id, status, reason,
-        ready=status == 'applied', outcome=outcome.get('outcome'),
-        state=outcome.get('state'), pid=pid, resumed=True, deadline=deadline)
+    return sm.settle_restart_from_outcome(
+        rdir, request_id, attempt_id, outcome, proc, deadline=deadline)
+
+
+_RESTART_UNRESOLVED_REASON = (
+    'restart startup evidence unresolved; retry resume or result '
+    'with the same request id (no second worker was started) / '
+    'دليل بدء إعادة التشغيل غير محسوم ولم تبدأ عملية ثانية')
 
 
 def _wait_restart_operation(rdir, run_id, request_id, attempt_id, deadline, runs_root=None):
     """Resolve a reserved restart from recorded request/ack and attempt evidence."""
-    while True:
-        ack = sm.read_ack(rdir, request_id)
-        if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
-            return _emit_ack(ack)
-        outcome = sm.attempt_start_outcome(rdir, attempt_id, proc=None,
-                                           deadline=time.monotonic())
-        if outcome.get('ready') or outcome.get('outcome') in ('failed', 'stopped'):
-            settled = _settle_restart_from_outcome(
-                rdir, request_id, attempt_id, outcome, deadline=deadline)
-            if isinstance(settled, dict):
-                return _emit_ack(settled)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            last = ack if isinstance(ack, dict) else None
-            return _emit(
-                _unresolved_payload(
-                    run_id, request_id, 'resume', attempt_id, last_ack=last,
-                    reason='restart startup evidence unresolved; retry resume or result '
-                           'with the same request id (no second worker was started) / '
-                           'دليل بدء إعادة التشغيل غير محسوم ولم تبدأ عملية ثانية',
-                    runs_root=runs_root),
-                sm.UNRESOLVED_EXIT)
-        time.sleep(min(0.05, remaining))
+    result = sm.wait_restart_operation(
+        rdir, request_id, attempt_id, deadline, sm.attempt_start_outcome)
+    if result['terminal']:
+        return _emit_ack(result['ack'])
+    return _emit(
+        _unresolved_payload(run_id, request_id, 'resume', attempt_id,
+                            last_ack=result['ack'], reason=_RESTART_UNRESOLVED_REASON,
+                            runs_root=runs_root),
+        sm.UNRESOLVED_EXIT)
 
 
 def _resolve_existing_resume(rdir, run_id, request_id, op, deadline, runs_root=None):
-    ack = op['ack']
-    target = op['target_attempt']
-    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return _emit_ack(ack)
-    if op['restart']:
-        return _wait_restart_operation(rdir, run_id, request_id, target, deadline, runs_root)
-    terminal = sm.wait_for_terminal_ack(rdir, request_id, deadline)
-    if isinstance(terminal, dict) and terminal.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return _emit_ack(terminal)
-    last = terminal if isinstance(terminal, dict) else (ack if isinstance(ack, dict) else None)
+    result = sm.resolve_existing_resume(
+        rdir, run_id, request_id, op, deadline, sm.attempt_start_outcome)
+    if result['terminal']:
+        return _emit_ack(result['ack'])
+    reason = _RESTART_UNRESOLVED_REASON if op['restart'] else None
     return _emit(
-        _unresolved_payload(run_id, request_id, 'resume', target, last_ack=last,
-                            runs_root=runs_root),
+        _unresolved_payload(run_id, request_id, 'resume', op['target_attempt'],
+                            last_ack=result['ack'], reason=reason, runs_root=runs_root),
         sm.UNRESOLVED_EXIT)
 
 
@@ -749,26 +682,14 @@ def cmd_result(args):
     runs_root = _resolve_runs_root(args)
     sm.load_run(runs_root, args.run_id)
     rdir = sm.run_path(runs_root, args.run_id)
-    sm.validate_request_id(args.request_id)
-    ack = sm.read_ack(rdir, args.request_id)
-    req = sm.read_request(rdir, args.request_id)
-    if not isinstance(ack, dict) and not isinstance(req, dict):
-        raise sm.SessionError('no request with id %s for run %s / لا يوجد طلب بهذا المعرف'
-                              % (args.request_id, args.run_id), 2)
-    command = (ack or {}).get('command') or (req or {}).get('command')
-    attempt = (ack or {}).get('target_attempt') or (req or {}).get('target_attempt')
-    operation = (ack or {}).get('operation') or (req or {}).get('operation')
-    if isinstance(ack, dict) and ack.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return _emit_ack(ack)
-    if operation == sm.RESTART_OPERATION and isinstance(attempt, str) and attempt:
-        return _wait_restart_operation(rdir, args.run_id, args.request_id,
-                                       attempt, deadline, runs_root)
-    terminal = sm.wait_for_terminal_ack(rdir, args.request_id, deadline)
-    if isinstance(terminal, dict) and terminal.get('status') in sm.TERMINAL_ACK_STATUSES:
-        return _emit_ack(terminal)
-    last = terminal if isinstance(terminal, dict) else (ack if isinstance(ack, dict) else None)
+    result = sm.retrieve_result(
+        rdir, args.run_id, args.request_id, deadline, sm.attempt_start_outcome)
+    if result['terminal']:
+        return _emit_ack(result['ack'])
+    reason = _RESTART_UNRESOLVED_REASON if result.get('restart') else None
     return _emit(
-        _unresolved_payload(args.run_id, args.request_id, command, attempt, last_ack=last,
+        _unresolved_payload(args.run_id, args.request_id, result['command'],
+                            result['target_attempt'], last_ack=result['ack'], reason=reason,
                             runs_root=runs_root),
         sm.UNRESOLVED_EXIT)
 
