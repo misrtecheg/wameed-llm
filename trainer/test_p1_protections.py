@@ -11,13 +11,6 @@ from tests.integration.test_sft_certification import SftIntegration  # noqa: E40
 from tests.regression.test_resume_integrity import HelperUnit, PretrainIntegration  # noqa: E402
 
 
-class _ForcedFailure(unittest.TestCase):
-    """Never part of the normal suite; added only when P1_FORCE_FAIL is set, to prove the
-    runner exits nonzero on a real failure in both evidence modes."""
-    def test_deliberate_failure(self):
-        self.fail('deliberate failure to prove runner exit codes')
-
-
 CLASSES = (HelperUnit, PretrainIntegration, SftIntegration)
 
 if __name__ == '__main__':
@@ -28,6 +21,12 @@ if __name__ == '__main__':
     for cls in classes:
         suite.addTests(loader.loadTestsFromTestCase(cls))
     if os.environ.get('P1_FORCE_FAIL'):
+        class _ForcedFailure(unittest.TestCase):
+            """Never part of the normal suite; added only when P1_FORCE_FAIL is set, to prove the
+            runner exits nonzero on a real failure in both evidence modes."""
+            def test_deliberate_failure(self):
+                self.fail('deliberate failure to prove runner exit codes')
+
         suite.addTests(loader.loadTestsFromTestCase(_ForcedFailure))
     ev = os.environ.get('P1_EVIDENCE')
     if ev:

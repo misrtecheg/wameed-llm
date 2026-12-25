@@ -463,6 +463,79 @@ class EntrypointCompatibilityTests(unittest.TestCase):
                     self.assertEqual("1", ran.group(1), msg=output)
                     self.assertRegex(output, r"(?m)^OK\r?$")
 
+    def test_unittest_module_discovery_omits_p1_deliberate_failure(self) -> None:
+        probe = (
+            "import json, unittest\n"
+            "import trainer.test_p1_protections as runner\n"
+            "def flatten(suite):\n"
+            "    for item in suite:\n"
+            "        if isinstance(item, unittest.TestSuite):\n"
+            "            yield from flatten(item)\n"
+            "        else:\n"
+            "            yield item.id()\n"
+            "loader = unittest.TestLoader()\n"
+            "discovered = list(flatten(loader.loadTestsFromModule(runner)))\n"
+            "official = {}\n"
+            "for cls in (runner.HelperUnit, runner.PretrainIntegration, "
+            "runner.SftIntegration):\n"
+            "    official[cls.__name__] = list(flatten("
+            "loader.loadTestsFromTestCase(cls)))\n"
+            "print('P1_DISCOVERY_JSON=' + json.dumps("
+            "{'discovered': discovered, 'official': official}))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            cwd=str(PROJECT_ROOT),
+            env=_clean_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=LEGACY_TIMEOUT,
+            check=False,
+        )
+        output = f"stdout={result.stdout}\nstderr={result.stderr}"
+        self.assertEqual(0, result.returncode, msg=output)
+        payload = None
+        for line in result.stdout.splitlines():
+            if line.startswith("P1_DISCOVERY_JSON="):
+                payload = json.loads(line[len("P1_DISCOVERY_JSON="):])
+        self.assertIsNotNone(payload, msg=output)
+        official = payload["official"]
+        discovered = payload["discovered"]
+        self.assertEqual(
+            ["HelperUnit", "PretrainIntegration", "SftIntegration"],
+            list(official.keys()),
+            msg=output,
+        )
+        for name, expected in (
+            ("HelperUnit", 30),
+            ("PretrainIntegration", 11),
+            ("SftIntegration", 11),
+        ):
+            ids = official[name]
+            self.assertEqual(expected, len(ids), msg=name)
+            self.assertEqual(expected, len(set(ids)), msg=name)
+        official_ids = [
+            case_id
+            for name in ("HelperUnit", "PretrainIntegration", "SftIntegration")
+            for case_id in official[name]
+        ]
+        self.assertEqual(sorted(official_ids), sorted(discovered), msg=output)
+        self.assertEqual(52, len(discovered), msg=output)
+        self.assertEqual(52, len(set(discovered)), msg=output)
+        self.assertFalse(
+            [
+                case_id
+                for case_id in discovered
+                if "_ForcedFailure" in case_id
+                or "deliberate_failure" in case_id
+                or "_FailedTest" in case_id
+                or "ModuleImportFailure" in case_id
+            ],
+            msg=output,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
