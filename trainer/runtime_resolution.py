@@ -21,6 +21,7 @@ from transformers import AutoTokenizer
 from model.model_wameed import WameedConfig, WameedForCausalLM
 import trainer.trainer_utils as tu
 from wameed.runtime.loading import resolution as ld_resolution
+from wameed.runtime.loading import model_loader as ld_model_loader
 
 # Reviewed special tokens; ids are resolved from the loaded tokenizer, these names validate it.
 DOC_END_TOKEN = '<|endoftext|>'
@@ -356,19 +357,6 @@ def prepare_generation_inputs(tokenizer, text, max_new_tokens, *, model=None,
     return enc
 
 
-def _validate_state_dict(state, model):
-    if not isinstance(state, dict) or not state:
-        raise ResolutionError(E_DIMS, 'weight payload is not a non-empty tensor dict')
-    msd = model.state_dict()
-    for k, v in state.items():
-        if not torch.is_tensor(v):
-            raise ResolutionError(E_DIMS, 'non-tensor entry %r in weight file' % k)
-        if not bool(torch.isfinite(v).all()):
-            raise ResolutionError(E_DIMS, 'non-finite weight in %r' % k)
-        if k in msd and tuple(msd[k].shape) != tuple(v.shape):
-            raise ResolutionError(E_DIMS, 'shape mismatch on %r: ckpt %s model %s' % (k, tuple(v.shape), tuple(msd[k].shape)))
-
-
 def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
                          hidden_size=None, use_moe=None, expected_stage=None,
                          allow_legacy=False, strict=True, inference_rope_scaling=False,
@@ -379,72 +367,24 @@ def load_verified_native(save_dir, weight, *, device='cpu', tokenizer_path=None,
     with weights_only=True, validate against the tokenizer, then move to the device. The optional
     *_layers/*_heads overrides must agree with a verified record and apply to an explicit legacy
     (unrecorded, digest-pinned) weight. Unverified chat targets are always rejected."""
-    if tokenizer_path is None:
-        tokenizer_path = os.path.join(_ROOT, 'model')
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
-    now_identity = tu.tokenizer_identity(tokenizer)
-    resolved = resolve_native(save_dir, weight, hidden_size=hidden_size, use_moe=use_moe,
-                              expected_stage=expected_stage, allow_legacy=allow_legacy,
-                              expected_sha256=expected_sha256,
-                              expected_legacy_sha256=expected_legacy_sha256)
-    if resolved.verified:
-        selection = resolved.selection
-        if selection is None:
-            raise ResolutionError(E_INVALID, 'verified resolution did not expose an immutable selection')
-        run_meta = selection.run_meta
-        lm_config = ld_resolution.resolve_verified_config(
-            run_meta, len(tokenizer), now_identity,
-            inference_rope_scaling=inference_rope_scaling, config_factory=WameedConfig,
-            num_hidden_layers=num_hidden_layers,
-            num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads)
-    else:
-        run_meta = None
-        lm_config = ld_resolution.resolve_legacy_config(
-            resolved.weight_path, weight, len(tokenizer), hidden_size=hidden_size,
-            use_moe=use_moe, expected_stage=expected_stage,
-            require_full_sft_for_chat=require_full_sft_for_chat,
-            inference_rope_scaling=inference_rope_scaling, config_factory=WameedConfig,
-            num_hidden_layers=num_hidden_layers,
-            num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads)
-    model = WameedForCausalLM(lm_config)
-    if resolved.verified:
-        try:
-            state = selection.load_weight()
-        except tu.ResumeError as exc:
-            raise ResolutionError(E_MIXED,
-                'certified generation changed after verification: %s' % exc.msg)
-    else:
-        try:
-            state, actual = tu._load_legacy_pinned(
-                resolved.weight_path, expected_sha256=resolved.legacy_sha256, label='weight')
-        except tu.ResumeError as exc:
-            raise ResolutionError(E_MIXED,
-                'legacy weight could not be pinned to its verified digest: %s' % exc.msg)
-        if actual != resolved.legacy_sha256:
-            raise ResolutionError(E_MIXED,
-                'legacy weight changed after digest verification: %s' % resolved.weight_path)
-    _validate_state_dict(state, model)
-    model.load_state_dict(state, strict=strict)
-    del state
-    embed = model.get_input_embeddings().weight.shape[0]
-    if embed != len(tokenizer):
-        raise ResolutionError(E_DIMS,
-            'embedding rows %d != tokenizer length %d' % (embed, len(tokenizer)))
-    head = model.get_output_embeddings().weight.shape[0]
-    if head != len(tokenizer):
-        raise ResolutionError(E_DIMS, 'output-head rows %d != tokenizer length %d' % (head, len(tokenizer)))
-    special = resolve_special_ids(tokenizer, strict=True)
-    model = model.eval().to(device)
-    info = {
-        'resolved': resolved, 'state': resolved.state, 'verified': resolved.verified,
-        'run_meta': run_meta, 'weight_path': resolved.weight_path,
-        'tokenizer_path': tokenizer_path, 'tokenizer_identity_sha256': now_identity,
-        'vocab_size_used': lm_config.vocab_size, 'special': special,
-        'chat_stop_ids': special['chat_stop'], 'raw_stop_ids': special['raw_stop'],
-        'weight_sha256': selection.weight_sha256 if resolved.verified else resolved.legacy_sha256,
-    }
-    if resolved.verified:
-        info['selection'] = selection
-    return model, tokenizer, info
+    return ld_model_loader.load_verified_native(
+        save_dir, weight, device=device, tokenizer_path=tokenizer_path,
+        hidden_size=hidden_size, use_moe=use_moe, expected_stage=expected_stage,
+        allow_legacy=allow_legacy, strict=strict,
+        inference_rope_scaling=inference_rope_scaling,
+        require_full_sft_for_chat=require_full_sft_for_chat,
+        num_hidden_layers=num_hidden_layers, num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        expected_sha256=expected_sha256, expected_legacy_sha256=expected_legacy_sha256,
+        default_tokenizer_path=os.path.join(_ROOT, 'model'),
+        tokenizer_factory=AutoTokenizer.from_pretrained,
+        config_factory=WameedConfig,
+        model_factory=WameedForCausalLM,
+        tokenizer_identity_fn=tu.tokenizer_identity,
+        resolve_weight_path_fn=tu.resolve_weight_path,
+        inspect_completion_record_fn=tu.inspect_completion_record,
+        ref_path_fn=tu._ref_path,
+        load_legacy_pinned_fn=tu._load_legacy_pinned,
+        sha256_file_fn=tu.sha256_file,
+        resume_error=tu.ResumeError,
+        resolve_special_ids_fn=resolve_special_ids)
