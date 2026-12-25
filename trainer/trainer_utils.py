@@ -36,6 +36,7 @@ from wameed.runtime.checkpoints import writer as ck_writer
 from wameed.runtime.checkpoints import commit as ck_commit
 from wameed.runtime.checkpoints import retention as ck_retention
 from wameed.runtime.checkpoints import validation as ck_validation
+from wameed.runtime.checkpoints import reader as ck_reader
 
 # ======== Vocabulary size taken from the tokenizer / حجم المفردات من المجزّئ ========
 def load_tokenizer_vocab_size(tokenizer_json):
@@ -404,119 +405,7 @@ def _assert_pair_consistent(weight_file, resume_file):
     return ck_validation.assert_pair_consistent(weight_file, resume_file)
 
 
-class VerifiedSelection:
-    """Immutable, hash-pinned selection of ONE certified (weight, resume) pair.
-
-    Produced by inspect_completion_record after validating the record's bindings to
-    the real checkpoint metadata and terminal counters. Paths, sizes, SHA-256 digests,
-    generation id, record and run metadata are frozen at validation time. Loading
-    re-checks BOTH artifacts byte-for-byte against the pinned digests and deserialises
-    only from those verified bytes, so a later pointer switch, canonical alias rewrite
-    or metadata edit can never swap what is loaded.
-    اختيار غير قابل للتغيير لجيل موثّق واحد مع تثبيت البصمات والبيانات الوصفية."""
-    __slots__ = ('_weight_path', '_resume_path', '_weight_sha256', '_resume_sha256',
-                 '_weight_bytes', '_resume_bytes', '_record_json', '_run_meta_json',
-                 '_gid', '_frozen')
-
-    def __init__(self, weight_path, resume_path, weight_sha256, resume_sha256,
-                 weight_bytes, resume_bytes, record, run_meta, gid=None):
-        object.__setattr__(self, '_weight_path', os.path.abspath(weight_path))
-        object.__setattr__(self, '_resume_path', os.path.abspath(resume_path))
-        object.__setattr__(self, '_weight_sha256', str(weight_sha256))
-        object.__setattr__(self, '_resume_sha256', str(resume_sha256))
-        object.__setattr__(self, '_weight_bytes', int(weight_bytes))
-        object.__setattr__(self, '_resume_bytes', int(resume_bytes))
-        object.__setattr__(self, '_record_json', json.dumps(record, sort_keys=True, ensure_ascii=False, default=str))
-        object.__setattr__(self, '_run_meta_json', json.dumps(run_meta, sort_keys=True, ensure_ascii=False, default=str))
-        object.__setattr__(self, '_gid', gid)
-        object.__setattr__(self, '_frozen', True)
-
-    def __setattr__(self, name, value):
-        raise AttributeError('VerifiedSelection is immutable')
-
-    def __delattr__(self, name):
-        raise AttributeError('VerifiedSelection is immutable')
-
-    @property
-    def weight_path(self):
-        return self._weight_path
-
-    @property
-    def resume_path(self):
-        return self._resume_path
-
-    @property
-    def weight_sha256(self):
-        return self._weight_sha256
-
-    @property
-    def resume_sha256(self):
-        return self._resume_sha256
-
-    @property
-    def weight_bytes(self):
-        return self._weight_bytes
-
-    @property
-    def resume_bytes(self):
-        return self._resume_bytes
-
-    @property
-    def gid(self):
-        return self._gid
-
-    @property
-    def record(self):
-        return json.loads(self._record_json)
-
-    @property
-    def run_meta(self):
-        return json.loads(self._run_meta_json)
-
-    def _read_pinned(self, path, sha, size, label):
-        try:
-            with open(path, 'rb') as fh:
-                data = fh.read()
-        except OSError as exc:
-            raise ResumeError(10, f'[VERIFY] certified {label} disappeared after verification: {path} ({type(exc).__name__}) / اختفى الملف الموثّق')
-        if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
-            raise ResumeError(10, f'[VERIFY] certified {label} changed after verification: {path} / تغيّر الملف الموثّق')
-        return data
-
-    def verify_unchanged(self):
-        """Re-hash BOTH bound artifacts; raise code 10 on any missing/changed byte."""
-        for path, sha, size, label in (
-                (self._weight_path, self._weight_sha256, self._weight_bytes, 'weight artifact'),
-                (self._resume_path, self._resume_sha256, self._resume_bytes, 'resume artifact')):
-            if not os.path.exists(path):
-                raise ResumeError(10, f'[VERIFY] certified {label} disappeared after verification: {path} / اختفى الملف الموثّق')
-            if os.path.getsize(path) != size or sha256_file(path) != sha:
-                raise ResumeError(10, f'[VERIFY] certified {label} changed after verification: {path} / تغيّر الملف الموثّق')
-        return True
-
-    def load_weight(self):
-        """Verify BOTH artifacts are unchanged, then deserialise the weight from the
-        exact verified bytes (never reopening a mutable alias or current pointer)."""
-        self._read_pinned(self._resume_path, self._resume_sha256, self._resume_bytes, 'resume artifact')
-        data = self._read_pinned(self._weight_path, self._weight_sha256, self._weight_bytes, 'weight artifact')
-        try:
-            return torch.load(io.BytesIO(data), map_location='cpu', weights_only=True)
-        except Exception as exc:
-            raise ResumeError(10, f'[VERIFY] certified weight payload unreadable: {type(exc).__name__}: {exc} / تعذّر قراءة الوزن الموثّق')
-
-    def load_resume(self):
-        """Verify BOTH artifacts are unchanged, then deserialise the resume payload from
-        the exact verified bytes."""
-        self._read_pinned(self._weight_path, self._weight_sha256, self._weight_bytes, 'weight artifact')
-        data = self._read_pinned(self._resume_path, self._resume_sha256, self._resume_bytes, 'resume artifact')
-        try:
-            return torch.load(io.BytesIO(data), map_location='cpu', weights_only=True)
-        except Exception as exc:
-            raise ResumeError(10, f'[VERIFY] certified resume payload unreadable: {type(exc).__name__}: {exc} / تعذّر قراءة الاستئناف الموثّق')
-
-    def __repr__(self):
-        return 'VerifiedSelection(weight_path=%r, resume_path=%r, gid=%r, weight_sha256=%r)' % (
-            self._weight_path, self._resume_path, self._gid, self._weight_sha256)
+VerifiedSelection = ck_reader.VerifiedSelection
 
 
 class RecordResult:
@@ -1243,262 +1132,35 @@ def _prune_generations(weight_path, resume_path, keep_gid, keep_gids=(), owned_g
 
 
 def read_verified_member_bytes(path, ent, key='artifact'):
-    """Read an artifact once and prove its size and full SHA-256 against the mandatory
-    reference metadata. Returns the verified bytes so deserialization never re-reads a
-    mutable file. / قراءة وحدة التحقق مرة واحدة وإعادة البايتات الموثقة."""
-    if not isinstance(ent, dict) or not _valid_sha256(ent.get('sha256')) or not _valid_size(ent.get('bytes')):
-        raise ResumeError(10, f'[SAVE] committed reference {key} entry lacks a valid full digest/size / مرجع بلا بصمة أو حجم صالح')
-    if not os.path.exists(path):
-        raise ResumeError(10, f'[SAVE] committed {key} member is missing: {path} / عضو مرجع مفقود')
-    try:
-        with open(path, 'rb') as fh:
-            data = fh.read()
-    except OSError as exc:
-        raise ResumeError(10, f'[SAVE] committed {key} member cannot be read: {path}: {exc} / تعذّر قراءة عضو المرجع')
-    if len(data) != ent['bytes']:
-        raise ResumeError(10, f'[SAVE] committed {key} bytes changed versus committed generation (size mismatch) / تغيّر حجم الجيل')
-    if hashlib.sha256(data).hexdigest() != ent['sha256']:
-        raise ResumeError(10, f'[SAVE] committed {key} bytes changed versus committed generation (sha256 mismatch) / تغيّرت بايتات الجيل')
-    return data
+    return ck_reader.CheckpointReader().read_verified_member_bytes(path, ent, key=key)
 
 
 def resolve_committed(weight_path, resume_path, allow_legacy_uncommitted=False):
-    """Return the authoritative committed (weight, resume) paths. The destination binding
-    and generation reference are authoritative: a malformed binding/reference, a target
-    mismatch, a missing member or an unbound canonical resume is a hard refusal (never a
-    silent fallback). Only genuinely absent state with no bound destination falls back to
-    canonical names (so strict resume reports a missing checkpoint), and uncommitted/legacy
-    inputs require the explicit legacy compatibility path.
-    إرجاع ملفات الجيل المنشور؛ الربط والمرجع حاسمان ولا يوجد رجوع صامت."""
-    ck = check_destination_targets(weight_path, resume_path,
-                                   allow_legacy_uncommitted=allow_legacy_uncommitted)
-    rstate = ck['ref_state']
-    bstate = ck['binding_state']
-    if rstate == 'absent':
-        if bstate == 'ok':
-            raise ResumeError(10, f'[SAVE] committed generation reference is missing for bound destination {_ref_path(weight_path)}; refusing stale aliases / مرجع مفقود لوجهة مرتبطة')
-        if os.path.exists(resume_path):
-            if not allow_legacy_uncommitted:
-                raise ResumeError(10, f'[SAVE] uncommitted canonical resume {resume_path} has no destination binding or committed reference; use the explicit legacy path / استئناف غير ملتزم يحتاج مسارًا قديمًا صريحًا')
-            return weight_path, resume_path, None
-        return weight_path, resume_path, None
-    ref = ck['ref']
-    schema = ref.get('schema')
-    if schema == GENREF_LEGACY_SCHEMA and not allow_legacy_uncommitted:
-        raise ResumeError(10, f'[SAVE] legacy v1 generation reference requires the explicit legacy compatibility path: {_ref_path(weight_path)} / مرجع قديم يحتاج مسارًا صريحًا')
-    gid = ref.get('gid')
-    if not isinstance(gid, str) or not gid:
-        raise ResumeError(10, f'[SAVE] committed generation reference has no generation id: {_ref_path(weight_path)} / مرجع بلا معرّف جيل')
-    base = os.path.dirname(os.path.abspath(_ref_path(weight_path)))
-    w = os.path.normpath(os.path.join(base, ref['weight']['relpath']))
-    r = os.path.normpath(os.path.join(base, ref['resume']['relpath']))
-    if not os.path.exists(w) or not os.path.exists(r):
-        raise ResumeError(10, f'[SAVE] committed generation reference points to missing member(s): {w} / {r} / عضو مرجع مفقود')
-    expected_w = os.path.join(os.path.dirname(os.path.abspath(weight_path)),
-                              f'{os.path.splitext(os.path.basename(weight_path))[0]}.gen.{gid}.pth')
-    expected_r = os.path.join(os.path.dirname(os.path.abspath(resume_path)),
-                              f'{os.path.splitext(os.path.basename(resume_path))[0]}.gen.{gid}.pth')
-    if not paths_same(w, expected_w) or not paths_same(r, expected_r):
-        raise ResumeError(10, f'[SAVE] committed generation members do not match generation id {gid} and requested destinations: {w} / {r} / أعضاء الجيل لا تطابق المعرّف والوجهة')
-    if schema == GENREF_SCHEMA and not allow_legacy_uncommitted and bstate != 'ok':
-        raise ResumeError(10, f'[SAVE] committed generation reference has no valid destination binding: {_binding_path(resume_path)} / ربط الوجهة مفقود')
-    if schema == GENREF_SCHEMA:
-        read_verified_member_bytes(w, ref['weight'], 'weight')
-        read_verified_member_bytes(r, ref['resume'], 'resume')
-    return w, r, ref
+    return ck_reader.CheckpointReader().resolve_committed(
+        weight_path, resume_path, allow_legacy_uncommitted=allow_legacy_uncommitted)
 
 
 def validate_committed_loaded(ref, canonical_weight, canonical_resume, w_act, r_act, ckp,
                               allow_legacy=False):
-    """Validate the SELECTED bytes and payload of a loaded checkpoint against the committed
-    reference before any model/optimizer state is applied: member paths, generation id,
-    sha256/size, destination binding, payload generation/session/position and target paths.
-    Returns True; raises ResumeError(10) on any mismatch."""
-    if not isinstance(ckp, dict):
-        raise ResumeError(10, '[RESUME] loaded checkpoint payload is not a dict / حمولة الاستئناف غير صالحة')
-    if ref is None:
-        if not allow_legacy:
-            raise ResumeError(10, '[RESUME] uncommitted canonical checkpoint has no committed generation reference / استئناف غير ملتزم')
-        if not paths_same(w_act, canonical_weight) or not paths_same(r_act, canonical_resume):
-            raise ResumeError(10, '[RESUME] legacy selected paths do not match the canonical destinations / مسارات قديمة غير مطابقة')
-        return True
-    if not isinstance(ref, dict):
-        raise ResumeError(10, '[RESUME] committed generation reference is invalid / مرجع الجيل غير صالح')
-    schema = ref.get('schema')
-    strict_v2 = schema == GENREF_SCHEMA
-    if schema == GENREF_LEGACY_SCHEMA:
-        if not allow_legacy:
-            raise ResumeError(10, '[RESUME] legacy v1 generation reference requires the explicit legacy path / مرجع قديم يحتاج مسارًا صريحًا')
-    elif schema != GENREF_SCHEMA:
-        raise ResumeError(10, '[RESUME] unknown committed generation reference schema / مخطط مرجع غير معروف')
-    if strict_v2 and not _valid_genref_v2(ref):
-        raise ResumeError(10, '[RESUME] committed generation reference is malformed or incomplete / مرجع الجيل تالف أو ناقص')
-    gid = ref.get('gid')
-    if not isinstance(gid, str) or not gid:
-        raise ResumeError(10, '[RESUME] committed generation reference has no generation id / مرجع بلا معرّف جيل')
-    base = os.path.dirname(os.path.abspath(_ref_path(canonical_weight)))
-    for key, canon, act in (('weight', canonical_weight, w_act), ('resume', canonical_resume, r_act)):
-        ent = ref.get(key)
-        if not isinstance(ent, dict) or not isinstance(ent.get('relpath'), str) or not ent.get('relpath'):
-            raise ResumeError(10, f'[RESUME] committed reference is missing the {key} entry / مرجع ناقص')
-        member = os.path.normpath(os.path.join(base, ent['relpath']))
-        if not paths_same(member, act):
-            raise ResumeError(10, f'[RESUME] selected {key} path does not match the committed generation record / المسار المختار لا يطابق الجيل')
-        expected = os.path.join(os.path.dirname(os.path.abspath(canon)),
-                                f'{os.path.splitext(os.path.basename(canon))[0]}.gen.{gid}.pth')
-        if not paths_same(act, expected):
-            raise ResumeError(10, f'[RESUME] selected {key} file does not match generation id {gid} / ملف الجيل لا يطابق المعرّف')
-        if not os.path.exists(act):
-            raise ResumeError(10, f'[RESUME] selected {key} file is missing: {act} / ملف مفقود')
-        if strict_v2:
-            read_verified_member_bytes(act, ent, key)
-        else:
-            if ent.get('sha256') is not None and sha256_file(act) != ent.get('sha256'):
-                raise ResumeError(10, f'[RESUME] selected {key} bytes changed versus committed generation (sha256 mismatch) / تغيّرت بايتات الجيل')
-            if ent.get('bytes') is not None and os.path.getsize(act) != ent.get('bytes'):
-                raise ResumeError(10, f'[RESUME] selected {key} size changed versus committed generation / تغيّر حجم الجيل')
-    require_pb = strict_v2 and not allow_legacy
-    if require_pb:
-        try:
-            check_destination_targets(canonical_weight, canonical_resume)
-        except ResumeError as exc:
-            raise ResumeError(10, exc.msg)
-        bstate, _bind = _load_binding_readonly(canonical_resume)
-        if bstate != 'ok':
-            raise ResumeError(10, f'[RESUME] destination binding is missing/invalid for {canonical_resume} / ربط الوجهة مفقود')
-    pb = ckp.get('_wameed_binding')
-    if pb is not None:
-        if not isinstance(pb, dict) or pb.get('schema') != PAYLOADBIND_SCHEMA:
-            raise ResumeError(10, '[RESUME] payload generation binding is malformed / ربط حمولة الجيل تالف')
-        if pb.get('gid') != gid:
-            raise ResumeError(10, f'[RESUME] payload belongs to generation {pb.get("gid")!r}, not {gid!r} / حمولة الجيل لا تطابق المرجع')
-        if _is_int(ckp.get('epoch')) and _is_int(ckp.get('step')):
-            if pb.get('epoch') != int(ckp['epoch']) or pb.get('step') != int(ckp['step']):
-                raise ResumeError(10, '[RESUME] payload binding position does not match checkpoint counters / موضع ربط الحمولة لا يطابق')
-        rdir = os.path.dirname(os.path.abspath(r_act))
-        pwt, prt = pb.get('weight_target'), pb.get('resume_target')
-        if not isinstance(pwt, str) or not pwt or os.path.isabs(pwt) \
-                or not isinstance(prt, str) or not prt or os.path.isabs(prt):
-            raise ResumeError(10, '[RESUME] payload binding target paths are malformed / مسارات ربط الحمولة تالفة')
-        if not paths_same(os.path.normpath(os.path.join(rdir, pwt)), canonical_weight) or \
-                not paths_same(os.path.normpath(os.path.join(rdir, prt)), canonical_resume):
-            raise ResumeError(10, '[RESUME] payload is bound to different output destinations / حمولة الجيل مرتبطة بوجهة أخرى')
-        rmeta = ckp.get('run_meta') if isinstance(ckp.get('run_meta'), dict) else {}
-        sess = pb.get('session_id')
-        if require_pb and (not isinstance(sess, str) or not sess.strip()):
-            raise ResumeError(10, '[RESUME] payload binding lacks a nonempty session owner / جلسة ربط الحمولة مفقودة')
-        if sess is not None and rmeta.get('session_id') is not None and sess != rmeta.get('session_id'):
-            raise ResumeError(10, '[RESUME] payload binding session does not match checkpoint session / جلسة ربط الحمولة لا تطابق')
-    elif require_pb:
-        raise ResumeError(10, '[RESUME] committed generation payload lacks its binding record / الحمولة تفتقد ربط الجيل')
-    owner = ref.get('owner_session')
-    rmeta = ckp.get('run_meta') if isinstance(ckp.get('run_meta'), dict) else {}
-    if strict_v2:
-        saved_session = rmeta.get('session_id')
-        if not isinstance(saved_session, str) or not saved_session.strip():
-            raise ResumeError(10, '[RESUME] saved checkpoint lacks a nonempty session owner / جلسة الحمولة مفقودة')
-        if owner != saved_session:
-            raise ResumeError(10, f'[RESUME] committed owner {owner!r} != saved session {saved_session!r} / مالك الجيل لا يطابق الجلسة')
-    elif isinstance(owner, str) and owner and rmeta.get('session_id') is not None \
-            and owner != rmeta.get('session_id'):
-        raise ResumeError(10, f'[RESUME] committed owner {owner!r} != saved session {rmeta.get("session_id")!r} / مالك الجيل لا يطابق الجلسة')
-    pos = ref.get('position')
-    if strict_v2:
-        if not _valid_ref_position(pos):
-            raise ResumeError(10, '[RESUME] committed generation reference lacks a typed position / موضع الجيل غير صالح')
-        if not _is_int(ckp.get('epoch')) or not _is_int(ckp.get('step')):
-            raise ResumeError(10, '[RESUME] checkpoint counters are not typed ints / عدّادات الحمولة غير صالحة')
-        if (pos['epoch'], pos['step']) != (int(ckp['epoch']), int(ckp['step'])):
-            raise ResumeError(10, f'[RESUME] committed position {pos} does not match checkpoint counters / موضع الجيل لا يطابق')
-    elif isinstance(pos, dict) and _is_int(pos.get('epoch')) and _is_int(pos.get('step')) \
-            and _is_int(ckp.get('epoch')) and _is_int(ckp.get('step')):
-        if (int(pos['epoch']), int(pos['step'])) != (int(ckp['epoch']), int(ckp['step'])):
-            raise ResumeError(10, f'[RESUME] committed position {pos} does not match checkpoint counters / موضع الجيل لا يطابق')
-    return True
+    return ck_validation.validate_committed_loaded(
+        ref, canonical_weight, canonical_resume, w_act, r_act, ckp, allow_legacy=allow_legacy)
 
 
 def _record_files_entry(path, root):
-    return {'path': os.path.abspath(path),
-            'relpath': os.path.relpath(os.path.abspath(path), root),
-            'sha256': sha256_file(path), 'bytes': os.path.getsize(path)}
+    return ck_validation.record_files_entry(path, root)
 
 
 def _resolve_entry(ent, root):
-    """Resolve a record entry ONLY from its recorded location: the stored relpath
-    relative to the inspected artifact root (relocatable) or, for old records without a
-    relpath, the stored absolute path. A caller-supplied canonical/alias path is never
-    consulted, so a mutable alias can never stand in for the certified generation."""
-    if not isinstance(ent, dict):
-        return None
-    rel = ent.get('relpath')
-    if isinstance(rel, str) and rel:
-        cand = os.path.normpath(os.path.join(os.path.abspath(root), rel))
-        return cand if os.path.exists(cand) else None
-    absp = ent.get('path')
-    if isinstance(absp, str) and absp:
-        return absp if os.path.exists(absp) else None
-    return None
+    return ck_validation.resolve_entry(ent, root)
 
 
 def _entry_matches(ent, root):
-    target = _resolve_entry(ent, root)
-    if target is None:
-        return False, None
-    if sha256_file(target) != ent.get('sha256') or os.path.getsize(target) != ent.get('bytes'):
-        return False, target
-    return True, target
+    return ck_validation.entry_matches(ent, root)
 
 
 def _validate_record_binding(record, ckp, w_act, r_act, inspected_weight_path=None):
-    """Bind the record to the real checkpoint payload and terminal counters. Returns
-    (ok, reason). Rejects altered metadata/session/stage/position/generation/target."""
-    if not isinstance(ckp, dict):
-        return False, 'resume payload is not a dict'
-    rmeta = ckp.get('run_meta')
-    if not isinstance(rmeta, dict):
-        return False, 'checkpoint run_meta is missing or not a dict'
-    rec_meta = record.get('run_meta')
-    if not isinstance(rec_meta, dict) or rec_meta != rmeta:
-        return False, 'record metadata differs from committed checkpoint metadata'
-    if not _is_int(ckp.get('epoch')) or not _is_int(ckp.get('step')):
-        return False, 'checkpoint epoch/step are not plain ints'
-    E, B = rmeta.get('epochs'), rmeta.get('iters_per_epoch')
-    if not _is_int(E) or not _is_int(B) or E <= 0 or B <= 0:
-        return False, 'checkpoint plan counters (epochs/iters) are missing or invalid'
-    e, st = int(ckp['epoch']), int(ckp['step'])
-    if not (e == E - 1 and st == B):
-        return False, f'checkpoint position (epoch={e}, step={st}) is not terminal for plan {E}x{B}'
-    pos = record.get('final_position')
-    if not isinstance(pos, dict) or pos.get('epoch') != e or pos.get('step') != st \
-            or isinstance(pos.get('epoch'), bool) or isinstance(pos.get('step'), bool):
-        return False, 'record final_position does not match checkpoint counters'
-    if 'stage' in rmeta and record.get('stage') != rmeta.get('stage'):
-        return False, f'record stage {record.get("stage")!r} != checkpoint stage {rmeta.get("stage")!r}'
-    sid = rmeta.get('session_id')
-    if isinstance(sid, str) and sid and record.get('session_id') != sid:
-        return False, 'record session_id does not match checkpoint session metadata'
-    gen = record.get('generation')
-    if not isinstance(gen, dict):
-        return False, 'completion record lacks generation binding'
-    gid = gen.get('gid')
-    if gid is not None and (not isinstance(gid, str) or not gid):
-        return False, 'completion record generation id is invalid'
-    files = record.get('files') or {}
-    w_rel = (files.get('weight') or {}).get('relpath') if isinstance(files.get('weight'), dict) else None
-    r_rel = (files.get('resume') or {}).get('relpath') if isinstance(files.get('resume'), dict) else None
-    if gen.get('weight_relpath') != w_rel or gen.get('resume_relpath') != r_rel:
-        return False, 'record generation binding does not match recorded artifact relpaths'
-    if gid is not None:
-        tag = '.gen.' + gid + '.'
-        if tag not in os.path.basename(w_act) or tag not in os.path.basename(r_act):
-            return False, 'record generation id does not match bound artifact filenames'
-    tgt = record.get('target')
-    if not isinstance(tgt, dict) or not isinstance(tgt.get('weight'), str) or not tgt.get('weight'):
-        return False, 'completion record lacks target binding'
-    if inspected_weight_path is not None and \
-            os.path.basename(os.path.abspath(inspected_weight_path)) != tgt.get('weight'):
-        return False, 'completion record target does not match inspected weight path'
-    return True, 'bound to checkpoint metadata and terminal counters'
+    return ck_validation.validate_record_binding(
+        record, ckp, w_act, r_act, inspected_weight_path=inspected_weight_path)
 
 
 def inspect_completion_record(weight_path, expected_stage=None, expected_session_id=None, artifacts_root=None):
